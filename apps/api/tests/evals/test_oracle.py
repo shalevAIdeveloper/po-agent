@@ -89,7 +89,7 @@ def _expected(case: Case) -> PurchaseOrderExtraction:
 
 
 def test_there_are_eleven_sheet_cases_four_follow_ups_and_two_known_gaps() -> None:
-    assert len(SHEETS) == 42
+    assert len(SHEETS) == 44
     gaps = sorted(c.name for c in CASES if c.known_gap)
     assert gaps == ["xlsx_mid_table_subtotal", "xlsx_repeated_header_mid_table"]
     assert all(c.known_gap == ("M1-SHEET-TAIL",) for c in CASES if c.known_gap)

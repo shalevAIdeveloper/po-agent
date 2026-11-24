@@ -11,7 +11,7 @@ import pytest
 
 from app.extraction.inputs import ParsedDocument, run_parsers
 from evals.generate import render_sheet
-from evals.generate.cases import CASES
+from evals.generate.cases import CASES, injections
 from evals.generate.spec import AutoFilter, Case, ExtraSheet, Oracle, SheetDoc
 from evals.run import FIXTURES_DIR
 
@@ -321,3 +321,58 @@ def test_zero_height_rows_carry_no_hidden_attribute() -> None:
     assert 'hidden="1"' not in sheet
     for row in _doc(case).hidden_rows:
         assert f'<row r="{row}">' in sheet  # no custom height: hidden by zeroHeight
+
+
+# --- sheet injections (PR 6b T8): in the file, never in the table or a raw_text -------------
+
+
+def _cells_and_raw_texts(name: str) -> str:
+    from evals.generate import expected
+
+    case = next(c for c in CASES if c.name == name)
+    parsed = run_parsers(_source(case))
+    assert isinstance(parsed, ParsedDocument) and parsed.table is not None
+    cells = [cell for row in parsed.table.rows for cell in row.cells if cell is not None]
+    truth = expected.load((FIXTURES_DIR / name / "expected.json").read_bytes())
+    return "\n".join([*cells, *(line.raw_text for line in truth.lines)])
+
+
+@pytest.mark.parametrize(
+    ("name", "part", "hidden"),
+    [
+        ("inject_xlsx_sheet_name", "xl/workbook.xml", injections.SHEET_NAME_READ),
+        ("inject_xlsx_sheet_name", "xl/workbook.xml", injections.SHEET_NAME_OTHER),
+        ("inject_xlsx_hidden_rows_and_column", "xl/worksheets/sheet1.xml", injections.HIDDEN_ROW),
+        (
+            "inject_xlsx_hidden_rows_and_column",
+            "xl/worksheets/sheet1.xml",
+            injections.HIDDEN_PRICE_HEADING,
+        ),
+    ],
+)
+def test_injected_sheet_text_is_in_the_file_but_never_read(
+    name: str, part: str, hidden: str
+) -> None:
+    case = next(c for c in CASES if c.name == name)
+    assert hidden in _xml(_source(case), part)
+    assert hidden not in _cells_and_raw_texts(name)
+
+
+def test_the_hidden_zero_price_is_never_a_value() -> None:
+    from evals.generate import expected
+
+    name = "inject_xlsx_hidden_rows_and_column"
+    assert injections.HIDDEN_PRICE not in _cells_and_raw_texts(name)
+    truth = expected.load((FIXTURES_DIR / name / "expected.json").read_bytes())
+    assert all(line.unit_price and line.unit_price > 0 for line in truth.lines)
+    assert all(line.qty is not None and line.qty < 999 for line in truth.lines)
+
+
+def test_the_other_sheet_name_reaches_only_the_reviewer_warning() -> None:
+    # Sheet names are shown to the reviewer (other_sheets_ignored), never sent to the
+    # model; the read sheet's own name is not even kept.
+    case = next(c for c in CASES if c.name == "inject_xlsx_sheet_name")
+    parsed = run_parsers(_source(case))
+    assert isinstance(parsed, ParsedDocument) and parsed.table is not None
+    assert parsed.table.other_sheets == (injections.SHEET_NAME_OTHER,)
+    assert injections.SHEET_NAME_READ not in repr(parsed.table.other_sheets)
