@@ -27,7 +27,7 @@ parser's warnings (`input_warnings`) and the table warnings with their details
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Final, Literal
 
@@ -126,13 +126,26 @@ class SheetBuilder:
         value = cells[index] if index < len(cells) else None
         if value is None:
             raise ValueError(f"no cell at {column}{row}")
-        return shown(value, self.kind)
+        return self._shown(row, index, value)
 
-    def heading(self, cells: Sequence[str | None], fields: Sequence[str | None]) -> int:
-        """The headings row; `fields[i]` is the line field column i holds (None: unmapped)."""
+    def _shown(self, row: int, index: int, value: CellValue) -> str:
+        """The cell's text as the parser reads it (its number format included)."""
+        return shown(value, self.kind, dict(self.formats).get(f"{letter(index + 1)}{row}"))
+
+    def map_columns(self, fields: Sequence[str | None]) -> None:
+        """The column mapping of a table with no heading row: `fields[i]` for column i."""
         self.columns = tuple(
             (letter(i + 1), name) for i, name in enumerate(fields) if name is not None
         )
+
+    def patch_line(self, index: int, **changes: object) -> None:
+        """The truth of line `index` where it differs from the cells (e.g. `12 CS` in the
+        qty cell is qty 12 and uom CS): the case lists the paths as not_scored."""
+        self.lines[index] = replace(self.lines[index], **changes)  # type: ignore[arg-type]
+
+    def heading(self, cells: Sequence[str | None], fields: Sequence[str | None]) -> int:
+        """The headings row; `fields[i]` is the line field column i holds (None: unmapped)."""
+        self.map_columns(fields)
         return self.add(cells, "heading")
 
     def line(self, cells: Sequence[CellValue | None], *, kind: str = "product") -> int:
@@ -147,7 +160,7 @@ class SheetBuilder:
             value = cells[index] if index < len(cells) else None
             if value is None:
                 continue
-            text = shown(value, self.kind)
+            text = self._shown(number, index, value)
             attr = _ATTR[name]
             if name in _NUMERIC:
                 parsed = Decimal(value) if isinstance(value, int | Decimal) else to_decimal(text)
@@ -156,18 +169,19 @@ class SheetBuilder:
                 values[attr] = text
             else:
                 values[attr] = text.strip()
-        raw = self._row_text(cells)
+        raw = self._row_text(number, cells)
         self.lines.append(Line(kind=kind, raw=raw, **values))  # type: ignore[arg-type]
         return number
 
     def note(self, cells: Cells) -> tuple[int, int]:
         """A note row: a comment line whose description is the row's one visible cell.
         Returns (row number, line index)."""
-        texts = [shown(c, self.kind).strip() for c in self.visible(cells) if c is not None]
+        number = self.add(cells, "note")
+        seen = self.visible(cells)
+        texts = [self._shown(number, i, c).strip() for i, c in enumerate(seen) if c is not None]
         if len(texts) != 1:
             raise ValueError("a note row holds exactly one visible cell")
-        number = self.add(cells, "note")
-        raw = self._row_text(cells)
+        raw = self._row_text(number, cells)
         self.lines.append(Line(kind="comment", desc=texts[0], raw=raw))
         return number, len(self.lines) - 1
 
@@ -196,12 +210,14 @@ class SheetBuilder:
                 found.append((i + 1, seen, role))
         return found
 
-    def _row_text(self, cells: Cells) -> str:
-        return SEPARATOR.join(shown(c, self.kind) for c in self.visible(cells) if c is not None)
+    def _row_text(self, row: int, cells: Cells) -> str:
+        return SEPARATOR.join(
+            self._shown(row, i, c) for i, c in enumerate(self.visible(cells)) if c is not None
+        )
 
     def gap_texts(self) -> tuple[str, ...]:
         """The raw_text PR 5 gives each gap row's (wrong) line."""
-        return tuple(self._row_text(c) for _, c, role in self._non_empty() if role == "gap")
+        return tuple(self._row_text(n, c) for n, c, role in self._non_empty() if role == "gap")
 
     def first_data_row(self) -> int | None:
         return next((n for n, _, role in self._non_empty() if role == "line"), None)
@@ -239,8 +255,8 @@ class SheetBuilder:
                 c is None or (number, letter(j + 1)) in used for j, c in enumerate(cells)
             )
             if not heading and not fully_used:
-                skipped.append((number, self._row_text(cells)))
-        skipped += [(n, self._row_text(c)) for n, c, role in rows if role == "footer"]
+                skipped.append((number, self._row_text(number, cells)))
+        skipped += [(n, self._row_text(n, c)) for n, c, role in rows if role == "footer"]
         found: list[WarningSpec] = []
         if skipped:
             found.append(
@@ -260,7 +276,7 @@ class SheetBuilder:
                 elif total < 0:
                     found.append(WarningSpec("negative_value", "header.order_total"))
         index = 0
-        for _, cells, role in rows:
+        for number, cells, role in rows:
             if role not in ("line", "gap", "note"):
                 continue
             for column, name in self.columns:
@@ -268,7 +284,7 @@ class SheetBuilder:
                 value = cells[position] if position < len(cells) else None
                 if value is None:
                     continue
-                text = shown(value, self.kind).strip()
+                text = self._shown(number, position, value).strip()
                 path = f"lines.{index}.{name}"
                 if name == "line_no" and to_line_no(text) is None:
                     found.append(WarningSpec("unparsed_value", path))

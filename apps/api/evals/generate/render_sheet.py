@@ -43,17 +43,22 @@ VBA_PART: Final = "xl/vbaProject.bin"
 INERT_VBA: Final = b"evals.generate: an inert placeholder, not a VBA project."
 _BOMS: Final = {"utf-8": codecs.BOM_UTF8, "utf-16-le": codecs.BOM_UTF16_LE}
 _ZIP_TIME: Final = (2026, 11, 1, 0, 0, 0)
+_ZERO_PAD_RE: Final = re.compile(r"0+")
 _CORE_TIME_RE: Final = re.compile(
     r"(<dcterms:(?:created|modified)[^>]*>)[^<]*(</dcterms:(?:created|modified)>)"
 )
 
 
-def shown(value: CellValue, kind: str) -> str:
-    """The cell's text as the parser renders it (XLSX numbers lose trailing zeros)."""
+def shown(value: CellValue, kind: str, number_format: str | None = None) -> str:
+    """The cell's text as the parser renders it (XLSX numbers lose trailing zeros; a
+    whole number formatted all zeros, e.g. `00000`, is zero-padded to that width)."""
     if isinstance(value, str):
         return value
     if isinstance(value, date):
         return value.isoformat()
+    pad = len(number_format) if number_format and _ZERO_PAD_RE.fullmatch(number_format) else 0
+    if kind == "xlsx" and pad and value >= 0 and value == int(value):
+        return f"{int(value):0{pad}d}"
     if isinstance(value, int) or kind == "csv":
         return str(value)
     number = float(value)
@@ -211,12 +216,13 @@ def visible_grid(doc: SheetDoc) -> dict[int, dict[int, str]]:
     """Row -> column -> the text the parser reads: hidden rows and columns left out, the
     source numbering kept (as PR 5 does)."""
     hidden = {_column(c) for c in (*doc.hidden_columns, *doc.zero_width)}
+    formats = dict(doc.formats)
     grid: dict[int, dict[int, str]] = {}
     for number, row in enumerate(doc.rows, start=1):
         if number in doc.hidden_rows:
             continue
         cells = {
-            column: shown(value, doc.kind)
+            column: shown(value, doc.kind, formats.get(f"{letter(column)}{number}"))
             for column, value in enumerate(row, start=1)
             if value is not None and column not in hidden
         }
