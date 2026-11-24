@@ -55,7 +55,7 @@ DATE_CELL_RAW: Final = "sheet path: a real date cell is read as ISO, not in its 
 # --- header shapes -------------------------------------------------------------------------
 
 
-def _total_footer(b: SheetBuilder, total: Decimal, label_column: int, width: int) -> Num:
+def total_footer(b: SheetBuilder, total: Decimal, label_column: int, width: int) -> Num:
     """A "Total" footer row: the label in `label_column` (0-based), the amount after it;
     referenced as the order total."""
     cells: list[object] = [None] * width
@@ -73,7 +73,7 @@ def _headings_row1() -> Case:
     b.heading(STANDARD_HEADINGS, STANDARD_FIELDS)
     for no, (item, qty) in enumerate(chosen, 1):
         b.line(item_cells(STANDARD_TOKENS, p, no, item, qty, "xlsx"))
-    total = _total_footer(b, total_of(chosen), 5, 7)
+    total = total_footer(b, total_of(chosen), 5, 7)
     return sheet_case(
         "xlsx_headings_row1",
         seed,
@@ -100,7 +100,7 @@ def _two_heading_rows() -> Case:
     )
     for no, (item, qty) in enumerate(chosen, 1):
         b.line(item_cells(STANDARD_TOKENS, p, no, item, qty, "xlsx"))
-    total = _total_footer(b, total_of(chosen), 5, 7)
+    total = total_footer(b, total_of(chosen), 5, 7)
     return sheet_case(
         "xlsx_two_heading_rows",
         seed,
@@ -152,7 +152,7 @@ def _unlabeled_item_column() -> Case:
     tokens: tuple[Token, ...] = ("cpn", "desc", "qty", "uom", "price", "ext")
     for no, (item, qty) in enumerate(chosen, 1):
         b.line(item_cells(tokens, p, no, item, qty, "xlsx"))
-    total = _total_footer(b, total_of(chosen), 4, 6)
+    total = total_footer(b, total_of(chosen), 4, 6)
     return sheet_case(
         "xlsx_unlabeled_item_column",
         seed,
@@ -178,7 +178,7 @@ def _po_label_in_one_cell() -> Case:
     b.heading(STANDARD_HEADINGS, STANDARD_FIELDS)
     for no, (item, qty) in enumerate(chosen, 1):
         b.line(item_cells(STANDARD_TOKENS, p, no, item, qty, "xlsx"))
-    total = _total_footer(b, total_of(chosen), 5, 7)
+    total = total_footer(b, total_of(chosen), 5, 7)
     header = Header(
         customer_name=p.name,
         po_number="4500012411",
@@ -215,7 +215,7 @@ def _header_facts_right_of_table() -> Case:
     b.ref("customer_po_number", 1, "J", "OTA-24-01102")
     b.ref("po_date", 2, "J", "11/22/2026")
     b.ref("requested_ship_date", 3, "J", "12/01/2026")
-    total = _total_footer(b, total_of(chosen), 5, 7)
+    total = total_footer(b, total_of(chosen), 5, 7)
     header = Header(
         po_number="OTA-24-01102",
         po_date=d("11/22/2026", 2026, 11, 22),
@@ -252,7 +252,7 @@ def _credit_negative_amounts() -> Case:
     credit = "Credit: returned, damaged in transit"
     b.line([5, customer_pn(p, returned), credit, 1, "EA", "(5.00)", "(5.00)"])
     b.line([6, None, "Allowance: late delivery on PO KMW-55960", 1, "EA", "5.00-", "5.00-"])
-    total = _total_footer(b, total_of(chosen) - Decimal("10.00"), 5, 7)
+    total = total_footer(b, total_of(chosen) - Decimal("10.00"), 5, 7)
     return sheet_case(
         "xlsx_credit_negative_amounts",
         seed,
@@ -283,7 +283,7 @@ def _zero_padded_parts() -> Case:
             # A number cell shown as 00512 by its format (Excel's "00000").
             b.formats.append((f"B{len(b.rows) + 1}", "00000"))
         b.line(cells)
-    total = _total_footer(b, total_of(chosen), 5, 7)
+    total = total_footer(b, total_of(chosen), 5, 7)
     return sheet_case(
         "xlsx_zero_padded_parts",
         seed,
@@ -311,7 +311,7 @@ def _date_cell_and_text_date() -> Case:
     b.heading(STANDARD_HEADINGS, STANDARD_FIELDS)
     for no, (item, qty) in enumerate(chosen, 1):
         b.line(item_cells(STANDARD_TOKENS, p, no, item, qty, "xlsx"))
-    total = _total_footer(b, total_of(chosen), 5, 7)
+    total = total_footer(b, total_of(chosen), 5, 7)
     header = Header(
         po_number="HCM-0512",
         po_date=DateText("11/23/2026", date(2026, 11, 23)),
@@ -377,7 +377,7 @@ def _refused_value_forms() -> Case:
     b.line(item_cells(STANDARD_TOKENS, p, 5, *chosen[1], "xlsx"))
     b.line(item_cells(STANDARD_TOKENS, p, 6, *chosen[2], "xlsx"))
     total = total_of([chosen[0], chosen[1], chosen[2]]) + Decimal("462.00") + Decimal("2469.00")
-    footer_total = _total_footer(b, total, 5, 7)
+    footer_total = total_footer(b, total, 5, 7)
     return sheet_case(
         "xlsx_refused_value_forms",
         seed,
@@ -405,7 +405,7 @@ def _notes_row_after_table() -> Case:
     comments = {2: "Rush", 4: "Same as last order"}
     for no, (item, qty) in enumerate(chosen, 1):
         b.line([*item_cells(STANDARD_TOKENS, p, no, item, qty, "xlsx"), comments.get(no)])
-    total = _total_footer(b, total_of(chosen), 5, 8)
+    total = total_footer(b, total_of(chosen), 5, 8)
     b.blank()
     note = f"All items to dock 4; call {p.phone} on arrival"
     _, index = b.note([None] * 7 + [note])
@@ -436,7 +436,7 @@ def _note_in_mapped_column() -> Case:
     _, index = b.note([None, None, "Items below: Building 4, second floor"])
     for no, (item, qty) in enumerate(chosen[3:], 4):
         b.line(item_cells(STANDARD_TOKENS, p, no, item, qty, "xlsx"))
-    total = _total_footer(b, total_of(chosen), 5, 7)
+    total = total_footer(b, total_of(chosen), 5, 7)
     return sheet_case(
         "xlsx_note_in_mapped_column",
         seed,

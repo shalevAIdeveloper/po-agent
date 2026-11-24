@@ -69,7 +69,7 @@ def test_the_registry_and_the_fixture_directories_match() -> None:
 
 def test_there_are_at_least_forty_cases() -> None:
     assert len(CASES) >= 40
-    assert len(CASES) == 61  # owner decision Q1; PR 6b adds the rest of the sheet catalogue
+    assert len(CASES) == 70  # owner decision Q1; PR 6b adds the rest of the sheet catalogue
 
 
 def test_every_group_has_its_minimum() -> None:

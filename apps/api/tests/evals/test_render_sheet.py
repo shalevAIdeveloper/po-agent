@@ -284,3 +284,40 @@ def test_a_bom_for_another_encoding_is_refused() -> None:
     doc = SheetDoc("csv", (("a", "b"),), Oracle(None, ()), encoding="cp1252", bom=True)
     with pytest.raises(ValueError, match="byte order mark"):
         render_sheet.render(doc)
+
+
+# --- the committed hidden-cell and workbook cases carry the real XML (PR 6b T5) --------------
+
+_CASE_XML = [
+    ("xlsx_hidden_row_line", "xl/worksheets/sheet1.xml", r'<row r="6" hidden="1">'),
+    ("xlsx_hidden_price_column", "xl/worksheets/sheet1.xml", r'<col hidden="1"[^>]* min="6"'),
+    ("xlsx_hidden_price_column", "xl/worksheets/sheet1.xml", r'<col hidden="1"[^>]* min="7"'),
+    ("xlsx_autofilter_hidden_rows", "xl/worksheets/sheet1.xml", r'<autoFilter ref="A2:G11">'),
+    ("xlsx_autofilter_hidden_rows", "xl/worksheets/sheet1.xml", r'<row r="\d+" hidden="1">'),
+    ("xlsx_zero_width_column", "xl/worksheets/sheet1.xml", r'<col width="0"[^>]* min="4"'),
+    ("xlsx_zero_height_default_rows", "xl/worksheets/sheet1.xml", r'zeroHeight="1"'),
+    ("xlsx_second_visible_sheet", "xl/workbook.xml", r'name="Delivery schedule"[^>]*"visible"'),
+    ("xlsx_hidden_first_sheet", "xl/workbook.xml", r'<sheet name="Lookup"[^>]* state="hidden"'),
+    ("xlsx_macro_enabled_workbook", "[Content_Types].xml", r"macroEnabled\.main\+xml"),
+    ("xlsx_macro_enabled_workbook", "xl/vbaProject.bin", r"inert placeholder"),
+    (
+        "xlsx_formula_cached_and_uncached",
+        "xl/worksheets/sheet1.xml",
+        r"<f>D3\*F3</f><v>[0-9.]+</v>",
+    ),
+    ("xlsx_formula_cached_and_uncached", "xl/worksheets/sheet1.xml", r"<f>D6\*F6</f><v />"),
+]
+
+
+@pytest.mark.parametrize(("name", "part", "pattern"), _CASE_XML)
+def test_each_hidden_or_workbook_case_has_its_xml(name: str, part: str, pattern: str) -> None:
+    case = next(c for c in CASES if c.name == name)
+    assert re.search(pattern, _xml(_source(case), part)), (name, part, pattern)
+
+
+def test_zero_height_rows_carry_no_hidden_attribute() -> None:
+    case = next(c for c in CASES if c.name == "xlsx_zero_height_default_rows")
+    sheet = _xml(_source(case))
+    assert 'hidden="1"' not in sheet
+    for row in _doc(case).hidden_rows:
+        assert f'<row r="{row}">' in sheet  # no custom height: hidden by zeroHeight

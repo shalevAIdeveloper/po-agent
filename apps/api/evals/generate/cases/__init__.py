@@ -1,6 +1,14 @@
 """The registry: every committed case, once. `fixtures/<name>/` must match it exactly."""
 
-from evals.generate.cases import emails, pdf_clean, pdf_special, scans, sheets, sheets_layout
+from evals.generate.cases import (
+    emails,
+    pdf_clean,
+    pdf_special,
+    scans,
+    sheets,
+    sheets_hidden,
+    sheets_layout,
+)
 from evals.generate.spec import Case
 
 CASES: tuple[Case, ...] = (
@@ -10,6 +18,7 @@ CASES: tuple[Case, ...] = (
     *emails.CASES,
     *sheets.CASES,
     *sheets_layout.CASES,
+    *sheets_hidden.CASES,
 )
 
 
