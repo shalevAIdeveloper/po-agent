@@ -201,6 +201,8 @@ def test_every_xlsx_feature_renders_the_same_bytes_twice() -> None:
         zero_width=("D",),
         autofilter=AutoFilter("A1:D6", 0, ("A2",)),
         sheets=(ExtraSheet("Rates", (("x",),), state="hidden", first=True),),
+        macros=True,
+        formulas=(("C2", "A2"),),
     )
     assert render_sheet.render(doc) == render_sheet.render(doc)
 

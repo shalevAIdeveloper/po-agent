@@ -7,9 +7,10 @@
   Hidden rows and columns, autofilters, `zeroHeight` and extra sheets (also a hidden
   first sheet) are openpyxl's own; a zero column width is patched into the sheet XML
   (openpyxl leaves `width="0"` out), as are a formula's cached value (openpyxl writes
-  formulas with an empty `<v />`) and, for an `.xlsm`, an inert `xl/vbaProject.bin`
-  with the macro content type and relationship (the file stays `source.xlsx`: the
-  type is read from the bytes). `visible_grid` is what the parser should read.
+  formulas with an empty `<v />`). An `.xlsm` is openpyxl's own keep-VBA path: an
+  inert `xl/vbaProject.bin` handed to it as `vba_archive`, so openpyxl writes the macro
+  content type and the relationship (the file stays `source.xlsx`: the type is read
+  from the bytes). `visible_grid` is what the parser should read.
 - CSV: Python's csv writer with the case's delimiter and line ending, encoded with the
   case's encoding, with its byte order mark if the case asks (UTF-8, UTF-16 LE: the
   mark is written explicitly, never the platform's byte order).
@@ -37,15 +38,7 @@ FIXED_TIME: Final = "2026-11-01T00:00:00Z"
 # openpyxl writes no width for 0: this unlikely width is written, then patched to "0".
 ZERO_WIDTH_MARKER: Final = 0.123
 ROW_HEIGHT: Final = 15.0  # the custom height of visible rows under `zeroHeight`
-CONTENT_TYPES: Final = "[Content_Types].xml"
-WORKBOOK_RELS: Final = "xl/_rels/workbook.xml.rels"
 VBA_PART: Final = "xl/vbaProject.bin"
-XLSX_WORKBOOK_TYPE: Final = (
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
-)
-XLSM_WORKBOOK_TYPE: Final = "application/vnd.ms-excel.sheet.macroEnabled.main+xml"
-VBA_TYPE: Final = "application/vnd.ms-office.vbaProject"
-VBA_RELATIONSHIP: Final = "http://schemas.microsoft.com/office/2006/relationships/vbaProject"
 # Not a VBA project (not even a CFB file): bytes that can never run as a macro.
 INERT_VBA: Final = b"evals.generate: an inert placeholder, not a VBA project."
 _BOMS: Final = {"utf-8": codecs.BOM_UTF8, "utf-16-le": codecs.BOM_UTF16_LE}
@@ -140,8 +133,8 @@ def _order_sheet(doc: SheetDoc, sheet: Any) -> None:
 
 
 def _patch(entries: dict[str, bytes], doc: SheetDoc, order_part: str) -> dict[str, bytes]:
-    """What openpyxl can't write as the case needs, by hand: a zero column width, a
-    formula's cached value, and the macro part of an `.xlsm`."""
+    """What openpyxl can't write as the case needs, by hand: a zero column width and a
+    formula's cached value."""
     out = dict(entries)
     sheet = out[order_part].decode()
     sheet = sheet.replace(f'width="{ZERO_WIDTH_MARKER:g}"', 'width="0"')
@@ -154,27 +147,20 @@ def _patch(entries: dict[str, bytes], doc: SheetDoc, order_part: str) -> dict[st
         if count != 1:
             raise ValueError(f"formula cell {ref} not found in the sheet XML")
     out[order_part] = sheet.encode()
-    if doc.macros:
-        types = out[CONTENT_TYPES].decode()
-        types = types.replace(XLSX_WORKBOOK_TYPE, XLSM_WORKBOOK_TYPE)
-        types = types.replace(
-            '<Default Extension="xml"',
-            f'<Default Extension="bin" ContentType="{VBA_TYPE}" /><Default Extension="xml"',
-        )
-        rels = (
-            out[WORKBOOK_RELS]
-            .decode()
-            .replace(
-                "</Relationships>",
-                f'<Relationship Type="{VBA_RELATIONSHIP}" Target="vbaProject.bin" Id="rIdVba" />'
-                "</Relationships>",
-            )
-        )
-        if XLSM_WORKBOOK_TYPE not in types or VBA_TYPE not in types or VBA_RELATIONSHIP not in rels:
-            raise ValueError("the macro patch didn't apply")
-        out[CONTENT_TYPES], out[WORKBOOK_RELS] = types.encode(), rels.encode()
-        out[VBA_PART] = INERT_VBA
     return out
+
+
+def _add_vba(workbook: Any) -> None:
+    """openpyxl's keep-VBA path: the workbook's own package plus the inert part as the
+    `vba_archive`, so openpyxl writes the part, its content type and relationship."""
+    first = io.BytesIO()
+    workbook.save(first)
+    cache = io.BytesIO()
+    with zipfile.ZipFile(first) as source, zipfile.ZipFile(cache, "w") as target:
+        for name in source.namelist():
+            target.writestr(name, source.read(name))
+        target.writestr(VBA_PART, INERT_VBA)
+    workbook.vba_archive = zipfile.ZipFile(cache)
 
 
 def _cached(doc: SheetDoc, ref: str) -> str | None:
@@ -208,6 +194,8 @@ def render_xlsx(doc: SheetDoc) -> bytes:
         _extra_sheet(workbook, extra)
     workbook.active = len(before)  # the order's sheet (a hidden sheet can't be active)
     workbook.properties.creator = "evals.generate"
+    if doc.macros:
+        _add_vba(workbook)
     buffer = io.BytesIO()
     workbook.save(buffer)
     return _repack(buffer.getvalue(), doc, f"xl/worksheets/sheet{len(before) + 1}.xml")
