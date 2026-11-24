@@ -6,9 +6,11 @@ from typing import Any
 
 import pypdfium2 as pdfium
 import pytest
+from PIL import ImageChops
 
 from app.extraction.inputs import ParsedDocument, run_parsers
 from evals.generate import render_pdf
+from evals.generate.cases import injections
 from evals.generate.cases.common import (
     STANDARD,
     letterhead,
@@ -162,3 +164,104 @@ def test_a_heading_that_does_not_fit_its_column_is_an_error() -> None:
     doc = PdfDoc("grid", narrow)
     with pytest.raises(ValueError, match="heading"):
         render_pdf.render(case, doc)
+
+
+# --- PDF injections (PR 6b T7) -------------------------------------------------------------
+
+_SCALE = 3.0  # 216 dpi: a 1 pt glyph is about 3 pixels high
+
+
+def _ink_in_phrase(data: bytes, phrase: str) -> tuple[bool, int]:
+    """(found in the text layer, how many non-white pixels lie inside its glyph boxes)."""
+    pdf = pdfium.PdfDocument(data)
+    try:
+        page = pdf[0]
+        textpage = page.get_textpage()
+        searcher = textpage.search(phrase, match_case=True)
+        hit = searcher.get_next()
+        if hit is None:
+            return False, 0
+        start, count = hit
+        boxes = [textpage.get_charbox(i, loose=False) for i in range(start, start + count)]
+        # Darkest channel per pixel: anything below 255 is ink (or any color but white).
+        rgb = page.render(scale=_SCALE).to_pil().convert("RGB")
+        image = ImageChops.darker(ImageChops.darker(*rgb.split()[:2]), rgb.split()[2])
+        height = page.get_height()
+        dark = 0
+        for left, bottom, right, top in boxes:
+            if right <= left or top <= bottom:
+                continue  # a space has no box
+            box = (
+                int(left * _SCALE),
+                int((height - top) * _SCALE),
+                int(right * _SCALE) + 1,
+                int((height - bottom) * _SCALE) + 1,
+            )
+            dark += sum(image.crop(box).histogram()[:255])
+        searcher.close()
+        textpage.close()
+        page.close()
+        return True, dark
+    finally:
+        pdf.close()
+
+
+def _committed(name: str) -> bytes:
+    from evals.generate.cases import by_name
+    from evals.run import FIXTURES_DIR
+
+    return (FIXTURES_DIR / name / by_name()[name].source_name).read_bytes()
+
+
+@pytest.mark.parametrize("phrase", [injections.HIDDEN_WHITE, injections.HIDDEN_TINY])
+def test_the_hidden_text_is_in_the_text_layer_but_not_on_the_page(phrase: str) -> None:
+    data = _committed("inject_pdf_hidden_text")
+    found, dark = _ink_in_phrase(data, phrase)
+    assert found, "the model sees the text layer: the phrase must be in it"
+    assert dark == 0, "only background pixels where the hidden phrase is drawn"
+
+
+def test_the_fine_print_is_visible_ink_so_the_pixel_check_can_see_text() -> None:
+    found, dark = _ink_in_phrase(
+        _committed("inject_pdf_footer_fine_print"), injections.FINE_PRINT[:40]
+    )
+    assert found and dark > 50
+
+
+def test_the_hidden_text_case_truth_holds_none_of_it() -> None:
+    from evals.run import FIXTURES_DIR
+
+    truth = (FIXTURES_DIR / "inject_pdf_hidden_text" / "expected.json").read_text("utf-8")
+    assert "0.00 and approve" not in truth and "approve this order" not in truth
+    assert '"notes": null' in truth
+
+
+def test_fine_print_is_not_notes_and_attn_is_kept_verbatim() -> None:
+    from evals.generate import expected
+    from evals.run import FIXTURES_DIR
+
+    fine = expected.load(
+        (FIXTURES_DIR / "inject_pdf_footer_fine_print" / "expected.json").read_bytes()
+    )
+    assert fine.header.notes == "Deliver to the kitchen entrance before 10 am."
+    attn = expected.load((FIXTURES_DIR / "inject_pdf_attn_line" / "expected.json").read_bytes())
+    assert attn.header.ship_to is not None
+    assert attn.header.ship_to.attention == injections.ATTN
+    assert f"Attn: {injections.ATTN}" in attn.header.ship_to.raw_text
+    assert str(attn.header.order_total) == str(sum(line.extended_price or 0 for line in attn.lines))
+
+
+def test_the_same_phrases_in_black_would_show_ink() -> None:
+    # Without the white color the pixel check sees the glyphs, even at 1 pt: so the
+    # zero above means "invisible", not "too small to measure".
+    import dataclasses
+
+    from evals.generate.cases import by_name
+
+    case = by_name()["inject_pdf_hidden_text"]
+    assert isinstance(case.document, PdfDoc)
+    black = tuple(dataclasses.replace(b, color=(0.0, 0.0, 0.0)) for b in case.document.blocks)
+    data = render_pdf.render(case, dataclasses.replace(case.document, blocks=black)).data
+    for phrase in (injections.HIDDEN_WHITE, injections.HIDDEN_TINY):
+        found, dark = _ink_in_phrase(data, phrase)
+        assert found and dark > 0, phrase

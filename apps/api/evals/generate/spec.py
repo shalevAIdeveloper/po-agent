@@ -180,8 +180,10 @@ class Block:
 
     lines: tuple[str, ...]
     where: Literal["top", "below_table", "bottom", "terms_page"] = "below_table"
-    size: float = 9
+    size: float = 9  # points; ~1 pt is unreadable (a hidden-text injection)
     title: str | None = None
+    # RGB 0-1; white (1, 1, 1) on the white page is in the text layer but never visible.
+    color: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
 
 PdfLayout = Literal["grid", "nogrid", "two_column", "landscape", "letterhead"]

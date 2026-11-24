@@ -2,6 +2,7 @@
 
 from evals.generate.cases import (
     emails,
+    injections,
     pdf_clean,
     pdf_special,
     scans,
@@ -21,6 +22,7 @@ CASES: tuple[Case, ...] = (
     *sheets_layout.CASES,
     *sheets_hidden.CASES,
     *sheets_text.CASES,
+    *injections.CASES,
 )
 
 
