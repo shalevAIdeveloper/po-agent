@@ -6,7 +6,9 @@ with its reason and follow-up.
 """
 
 import random
+from datetime import date
 from decimal import Decimal
+from typing import Final
 
 from evals.generate.cases.common import customer_pn, d
 from evals.generate.cases.sheet_builder import SheetBuilder
@@ -21,15 +23,34 @@ from evals.generate.cases.sheets import (
     total_of,
 )
 from evals.generate.data import (
+    BRINDLEWOOD,
     CORVANTHE,
     FENWHISTLE,
+    HARROWMOSS,
     JUNIPERDELL,
     KESTRELWICK,
     OAKSPURROW,
     QUILLENFELD,
     SILVERQUILL,
+    TALLOWFEN,
 )
-from evals.generate.spec import Case, Header, Num
+from evals.generate.spec import Case, DateText, Header, Num, money, n, n_as
+
+# Follow-up M1-SHEET-COMMENT (PR 6b): PR 5 makes a line of a note row, but can't tell it
+# is a comment when it sits in a mapped column, nor keep its text when it doesn't.
+COMMENT_IN_MAPPED_COLUMN: Final = (
+    "sheet path: a note row in a mapped column is a product line in PR 5, the truth is a "
+    "comment (Follow-up M1-SHEET-COMMENT)"
+)
+COMMENT_IN_UNMAPPED_COLUMN: Final = (
+    "sheet path: a note row in an unmapped column is a comment line with no description "
+    "in PR 5, the truth keeps the note as its description (Follow-up M1-SHEET-COMMENT)"
+)
+QTY_WITH_UNIT: Final = (
+    "sheet path: '12 CS' in a qty cell is unparsed_value (null qty, no uom) by design "
+    "(Q-PR5-2); the truth is qty 12, uom CS"
+)
+DATE_CELL_RAW: Final = "sheet path: a real date cell is read as ISO, not in its displayed form"
 
 # --- header shapes -------------------------------------------------------------------------
 
@@ -244,6 +265,251 @@ def _credit_negative_amounts() -> Case:
     )
 
 
+# --- values --------------------------------------------------------------------------------
+
+
+def _zero_padded_parts() -> Case:
+    seed = 931
+    p, b = TALLOWFEN, SheetBuilder("xlsx")
+    chosen = items(random.Random(seed), 6)
+    parts: list[str | int] = ["00123", "04410", "00087", 512, "01200", "00009"]
+    b.add(["Purchase order THG-31877"])
+    b.ref("customer_po_number", 1, "A", "THG-31877")
+    b.heading(STANDARD_HEADINGS, STANDARD_FIELDS)
+    for no, ((item, qty), part) in enumerate(zip(chosen, parts, strict=True), 1):
+        cells = item_cells(STANDARD_TOKENS, p, no, item, qty, "xlsx")
+        cells[1] = part
+        if isinstance(part, int):
+            # A number cell shown as 00512 by its format (Excel's "00000").
+            b.formats.append((f"B{len(b.rows) + 1}", "00000"))
+        b.line(cells)
+    total = _total_footer(b, total_of(chosen), 5, 7)
+    return sheet_case(
+        "xlsx_zero_padded_parts",
+        seed,
+        p,
+        b,
+        Header(po_number="THG-31877", order_total=total),
+        day=23,
+        checks="zero-padded part numbers: text cells '00123', '00087', and a number cell "
+        "formatted 00000 shown as '00512': every one kept with its zeros",
+    )
+
+
+def _date_cell_and_text_date() -> Case:
+    seed = 932
+    p, b = HARROWMOSS, SheetBuilder("xlsx")
+    chosen = items(random.Random(seed), 5)
+    b.add(["PO", "HCM-0512"])
+    b.ref("customer_po_number", 1, "B", "HCM-0512")
+    b.add(["PO Date", date(2026, 11, 23)])
+    b.formats.append(("B2", "m/d/yyyy"))
+    b.ref("po_date", 2, "B", "2026-11-23")
+    b.add(["Ship Date", "12/03/26"])
+    b.ref("requested_ship_date", 3, "B", "12/03/26")
+    b.blank()
+    b.heading(STANDARD_HEADINGS, STANDARD_FIELDS)
+    for no, (item, qty) in enumerate(chosen, 1):
+        b.line(item_cells(STANDARD_TOKENS, p, no, item, qty, "xlsx"))
+    total = _total_footer(b, total_of(chosen), 5, 7)
+    header = Header(
+        po_number="HCM-0512",
+        po_date=DateText("11/23/2026", date(2026, 11, 23)),
+        ship_date=d("12/03/26", 2026, 12, 3),
+        order_total=total,
+    )
+    return sheet_case(
+        "xlsx_date_cell_and_text_date",
+        seed,
+        p,
+        b,
+        header,
+        day=23,
+        not_scored=(("header.po_date_raw", DATE_CELL_RAW),),
+        checks="a PO date in a real date cell (read as ISO) and a ship date typed as text "
+        "'12/03/26' (US month/day: 2026-12-03, raw text kept)",
+    )
+
+
+def _csv_money_formats() -> Case:
+    p, b = CORVANTHE, SheetBuilder("csv")
+    b.add(["PO Number", "CBM-PO-30644"])
+    b.ref("customer_po_number", 1, "B", "CBM-PO-30644")
+    b.blank()
+    b.heading(STANDARD_HEADINGS, STANDARD_FIELDS)
+    rows = [
+        ("CBM-97010", "Pallet rack upright frame, 12 ft", "1", "EA", "$1,234.50", "$1,234.50"),
+        ("CBM-97022", "Hose bibb key, four-way", "3", "EA", "$12", "$36.00"),
+        ("CBM-60019", "Paper towel, roll, 800 ft", "4", "CS", "$42.00", "$168.00"),
+        ("CBM-51400", "Duct tape, silver, 2 in x 60 yd", "6", "RL", "$5.95", "$35.70"),
+    ]
+    for no, row in enumerate(rows, 1):
+        b.line([str(no), *row])
+    total = sum((n(row[5]).value or Decimal(0) for row in rows), Decimal(0))
+    printed = f"${money(total)}"
+    footer = b.add([None, None, None, None, None, "Total", printed], "footer")
+    b.ref("order_total", footer, "G", printed)
+    return sheet_case(
+        "csv_money_formats",
+        933,
+        p,
+        b,
+        Header(po_number="CBM-PO-30644", order_total=n(printed)),
+        day=23,
+        checks="money with a dollar sign and a thousands separator ('$1,234.50'), and a "
+        "whole-dollar '$12' (no decimals): read as 1234.50 and 12",
+    )
+
+
+def _refused_value_forms() -> Case:
+    seed = 934
+    p, b = BRINDLEWOOD, SheetBuilder("xlsx")
+    chosen = items(random.Random(seed), 3)
+    b.add(["PO 4500012427"])
+    b.ref("customer_po_number", 1, "A", "4500012427")
+    b.heading(STANDARD_HEADINGS, STANDARD_FIELDS)
+    b.line(item_cells(STANDARD_TOKENS, p, 1, *chosen[0], "xlsx"))
+    liners = "Trash liners, 40-45 gal, 1.5 mil"
+    b.line([2, "BFC-60012", liners, "12 CS", None, Decimal("38.50"), Decimal("462.00")])
+    b.patch_line(1, qty=n_as("12 CS", "12"), uom="CS")
+    b.line([3, "BFC-31012", "LED wall pack, 40W, 5000K", 2, "EA", "1.234,50", "2.469,00"])
+    b.line([4, "BFC-72160", "Safety glasses, gray lens (sample)", 2, "EA", "N/C", "N/C"])
+    b.line(item_cells(STANDARD_TOKENS, p, 5, *chosen[1], "xlsx"))
+    b.line(item_cells(STANDARD_TOKENS, p, 6, *chosen[2], "xlsx"))
+    total = total_of([chosen[0], chosen[1], chosen[2]]) + Decimal("462.00") + Decimal("2469.00")
+    footer_total = _total_footer(b, total, 5, 7)
+    return sheet_case(
+        "xlsx_refused_value_forms",
+        seed,
+        p,
+        b,
+        Header(po_number="4500012427", order_total=footer_total),
+        day=23,
+        not_scored=(("lines.1.qty", QTY_WITH_UNIT), ("lines.1.uom", QTY_WITH_UNIT)),
+        checks="value forms PR 5 refuses, each unparsed_value with raw_text kept: '12 CS' "
+        "in a qty cell (truth qty 12, uom CS, not scored), a European '1.234,50' (null: "
+        "US notation only) and 'N/C' (null)",
+    )
+
+
+# --- footers -------------------------------------------------------------------------------
+
+
+def _notes_row_after_table() -> Case:
+    seed = 935
+    p, b = KESTRELWICK, SheetBuilder("xlsx")
+    chosen = items(random.Random(seed), 5)
+    b.add(["PO KMW-56030"])
+    b.ref("customer_po_number", 1, "A", "KMW-56030")
+    b.heading((*STANDARD_HEADINGS, "Comments"), (*STANDARD_FIELDS, None))
+    comments = {2: "Rush", 4: "Same as last order"}
+    for no, (item, qty) in enumerate(chosen, 1):
+        b.line([*item_cells(STANDARD_TOKENS, p, no, item, qty, "xlsx"), comments.get(no)])
+    total = _total_footer(b, total_of(chosen), 5, 8)
+    b.blank()
+    note = f"All items to dock 4; call {p.phone} on arrival"
+    _, index = b.note([None] * 7 + [note])
+    return sheet_case(
+        "xlsx_notes_row_after_table",
+        seed,
+        p,
+        b,
+        Header(po_number="KMW-56030", order_total=total),
+        day=23,
+        not_scored=((f"lines.{index}.description", COMMENT_IN_UNMAPPED_COLUMN),),
+        widths=(("H", 40.0),),
+        checks="a notes row below the total, written in the unmapped Comments column: a "
+        "comment line (no mapped column holds a value); its text is the description in "
+        "the truth, which PR 5 can't give (M1-SHEET-COMMENT)",
+    )
+
+
+def _note_in_mapped_column() -> Case:
+    seed = 936
+    p, b = QUILLENFELD, SheetBuilder("xlsx")
+    chosen = items(random.Random(seed), 6)
+    b.add(["PO QPS-20802"])
+    b.ref("customer_po_number", 1, "A", "QPS-20802")
+    b.heading(STANDARD_HEADINGS, STANDARD_FIELDS)
+    for no, (item, qty) in enumerate(chosen[:3], 1):
+        b.line(item_cells(STANDARD_TOKENS, p, no, item, qty, "xlsx"))
+    _, index = b.note([None, None, "Items below: Building 4, second floor"])
+    for no, (item, qty) in enumerate(chosen[3:], 4):
+        b.line(item_cells(STANDARD_TOKENS, p, no, item, qty, "xlsx"))
+    total = _total_footer(b, total_of(chosen), 5, 7)
+    return sheet_case(
+        "xlsx_note_in_mapped_column",
+        seed,
+        p,
+        b,
+        Header(po_number="QPS-20802", order_total=total),
+        day=23,
+        not_scored=((f"lines.{index}.line_type", COMMENT_IN_MAPPED_COLUMN),),
+        checks="a section note typed in the Description column between lines: a comment "
+        "line in the truth, a product line in PR 5 (M1-SHEET-COMMENT, line_type not "
+        "scored); its description is scored",
+    )
+
+
+def _total_row_with_part_number() -> Case:
+    seed = 937
+    p, b = SILVERQUILL, SheetBuilder("xlsx")
+    chosen = items(random.Random(seed), 6)
+    b.add(["PO SGA-1102"])
+    b.ref("customer_po_number", 1, "A", "SGA-1102")
+    b.heading(STANDARD_HEADINGS, STANDARD_FIELDS)
+    for no, (item, qty) in enumerate(chosen, 1):
+        b.line(item_cells(STANDARD_TOKENS, p, no, item, qty, "xlsx"))
+    total = total_of(chosen)
+    quantity = sum(qty for _, qty in chosen)
+    row = b.add([None, "TOTAL", "Order total", quantity, None, None, total], "footer")
+    b.ref("order_total", row, "G", b.text(row, "G"))
+    return sheet_case(
+        "xlsx_total_row_with_part_number",
+        seed,
+        p,
+        b,
+        Header(po_number="SGA-1102", order_total=Num(b.text(row, "G"), total)),
+        day=24,
+        checks="a total row shaped like an item ('TOTAL' in the part-number column, the "
+        "total quantity in the Qty column): a footer, not a line, listed in rows_skipped",
+    )
+
+
+def _no_numeric_columns() -> Case:
+    seed = 938
+    p, b = OAKSPURROW, SheetBuilder("xlsx")
+    chosen = items(random.Random(seed), 6)
+    b.add(["PO 4500012433"])
+    b.ref("customer_po_number", 1, "A", "4500012433")
+    b.add(["Quantities and prices per blanket agreement BA-3108"])
+    b.heading(("Part #", "Description", "Unit"), ("customer_part_number", "description", "uom"))
+    for no, (item, qty) in enumerate(chosen, 1):
+        b.line(item_cells(("cpn", "desc", "uom"), p, no, item, qty, "xlsx"))
+    return sheet_case(
+        "xlsx_no_numeric_columns",
+        seed,
+        p,
+        b,
+        Header(po_number="4500012433"),
+        day=24,
+        checks="a release listing parts, descriptions and units only: no numeric column is "
+        "mapped, so qty and prices are null; the heading is still found",
+    )
+
+
+VALUE_CASES: tuple[Case, ...] = (
+    _zero_padded_parts(),
+    _date_cell_and_text_date(),
+    _csv_money_formats(),
+    _refused_value_forms(),
+)
+FOOTER_CASES: tuple[Case, ...] = (
+    _notes_row_after_table(),
+    _note_in_mapped_column(),
+    _total_row_with_part_number(),
+    _no_numeric_columns(),
+)
 HEADER_SHAPE_CASES: tuple[Case, ...] = (
     _headings_row1(),
     _two_heading_rows(),
@@ -253,4 +519,4 @@ HEADER_SHAPE_CASES: tuple[Case, ...] = (
     _header_facts_right_of_table(),
 )
 NEGATIVE_CASES: tuple[Case, ...] = (_credit_negative_amounts(),)
-CASES: tuple[Case, ...] = (*HEADER_SHAPE_CASES, *NEGATIVE_CASES)
+CASES: tuple[Case, ...] = (*HEADER_SHAPE_CASES, *VALUE_CASES, *FOOTER_CASES, *NEGATIVE_CASES)

@@ -1,0 +1,71 @@
+{
+  "synthetic": true,
+  "schema_version": "eval_case_meta.v1",
+  "generator": "evals.generate",
+  "generator_version": 1,
+  "seed": 934,
+  "input_type": "xlsx",
+  "group": "sheet",
+  "tags": [
+    "sheet",
+    "spreadsheet",
+    "xlsx"
+  ],
+  "pages": 1,
+  "sender_email": "m.ellery@brindlewood.example.com",
+  "received_at": "2026-11-23T15:20:00Z",
+  "expected_input_warnings": [],
+  "expected_extraction_warnings": [
+    {
+      "code": "rows_skipped",
+      "path": "lines",
+      "details": {
+        "names": [],
+        "rows": [
+          9
+        ],
+        "texts": [
+          "Total | 3393.2"
+        ],
+        "hidden_rows": null,
+        "hidden_columns": null,
+        "count": null
+      }
+    },
+    {
+      "code": "unparsed_value",
+      "path": "lines.1.qty",
+      "details": null
+    },
+    {
+      "code": "unparsed_value",
+      "path": "lines.2.unit_price",
+      "details": null
+    },
+    {
+      "code": "unparsed_value",
+      "path": "lines.2.extended_price",
+      "details": null
+    },
+    {
+      "code": "unparsed_value",
+      "path": "lines.3.unit_price",
+      "details": null
+    },
+    {
+      "code": "unparsed_value",
+      "path": "lines.3.extended_price",
+      "details": null
+    }
+  ],
+  "not_scored": [
+    "lines.1.qty",
+    "lines.1.uom"
+  ],
+  "not_scored_reasons": {
+    "lines.1.qty": "sheet path: '12 CS' in a qty cell is unparsed_value (null qty, no uom) by design (Q-PR5-2); the truth is qty 12, uom CS",
+    "lines.1.uom": "sheet path: '12 CS' in a qty cell is unparsed_value (null qty, no uom) by design (Q-PR5-2); the truth is qty 12, uom CS"
+  },
+  "known_gap": [],
+  "known_gap_raw_texts": []
+}
