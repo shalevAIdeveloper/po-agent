@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 
+from app.extraction.inputs.csvfile import decode as decode_csv
 from evals.generate.cases import CASES, by_name
 from evals.generate.meta import allowed_domain
 from evals.generate.spec import GROUP_MINIMUMS, GROUPS
@@ -69,7 +70,7 @@ def test_the_registry_and_the_fixture_directories_match() -> None:
 
 def test_there_are_at_least_forty_cases() -> None:
     assert len(CASES) >= 40
-    assert len(CASES) == 70  # owner decision Q1; PR 6b adds the rest of the sheet catalogue
+    assert len(CASES) == 77  # owner decision Q1; PR 6b adds the rest of the sheet catalogue
 
 
 def test_every_group_has_its_minimum() -> None:
@@ -137,8 +138,11 @@ def _fixture_texts() -> Iterator[tuple[str, str]]:
     for case in CASES:
         folder = FIXTURES_DIR / case.name
         source = (folder / case.source_name).read_bytes()
-        if case.input_type in ("eml", "csv"):
+        if case.input_type == "eml":
             yield f"{case.name}/source", source.decode("utf-8")
+        elif case.input_type == "csv":
+            # PR 6b: UTF-16 and Windows-1252 sources too, decoded as the parser does.
+            yield f"{case.name}/source", decode_csv(source).text
         elif case.input_type == "xlsx":
             yield f"{case.name}/source", _xlsx_text(source)
         text = document_text(case.name)

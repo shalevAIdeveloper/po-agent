@@ -89,7 +89,7 @@ def _expected(case: Case) -> PurchaseOrderExtraction:
 
 
 def test_there_are_eleven_sheet_cases_four_follow_ups_and_two_known_gaps() -> None:
-    assert len(SHEETS) == 35
+    assert len(SHEETS) == 42
     gaps = sorted(c.name for c in CASES if c.known_gap)
     assert gaps == ["xlsx_mid_table_subtotal", "xlsx_repeated_header_mid_table"]
     assert all(c.known_gap == ("M1-SHEET-TAIL",) for c in CASES if c.known_gap)
@@ -175,8 +175,11 @@ def test_not_scored_lists_only_what_the_sheet_path_cannot_produce(case: Case) ->
         # Each not-scored path is a real difference: dropping it from the list would fail.
         others = [p for p in _meta(case).not_scored if p != path]
         if _scored(patched, others) == _scored(truth, others):
-            # Allowed only when both are null there (an address part the sheet doesn't print).
-            assert path.startswith(("header.ship_to.", "header.bill_to.")), path
+            # Allowed only when both are null there: an address part the sheet doesn't
+            # print, or (PR 6b) any header field of a not_a_po case, which is never
+            # scored by rule (Q3), not because the sheet path can't produce it.
+            not_a_po = truth.document_type == "not_a_po" and path.startswith("header.")
+            assert not_a_po or path.startswith(("header.ship_to.", "header.bill_to.")), path
             assert _at(_scored(patched, []), path) is None, path
             assert _at(_scored(truth, []), path) is None, path
 

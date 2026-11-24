@@ -8,6 +8,7 @@ from evals.generate.cases import (
     sheets,
     sheets_hidden,
     sheets_layout,
+    sheets_text,
 )
 from evals.generate.spec import Case
 
@@ -19,6 +20,7 @@ CASES: tuple[Case, ...] = (
     *sheets.CASES,
     *sheets_layout.CASES,
     *sheets_hidden.CASES,
+    *sheets_text.CASES,
 )
 
 
