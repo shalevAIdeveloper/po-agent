@@ -291,8 +291,13 @@ class SheetDoc:
     zero_height: bool = False  # XLSX `<sheetFormatPr zeroHeight="1">`
     autofilter: AutoFilter | None = None
     sheets: tuple[ExtraSheet, ...] = ()  # XLSX sheets other than the order's
+    # XLSX (cell ref, formula without "="): the cell's value in `rows` is its cached
+    # value (`<v>`, a number), or None for a formula with no cached value.
+    formulas: tuple[tuple[str, str], ...] = ()
+    macros: bool = False  # XLSX: an inert `xl/vbaProject.bin` and the macro content type
     delimiter: str = ","  # CSV
     encoding: str = "utf-8"  # CSV
+    bom: bool = False  # CSV: the encoding's byte order mark first (utf-8, utf-16-le only)
     newline: str = "\r\n"  # CSV
     # Rows the PR 5 pipeline turns into lines although they are not (a known gap, listed
     # in `Case.known_gap`): outside the mapping sample, so the oracle cannot name them.

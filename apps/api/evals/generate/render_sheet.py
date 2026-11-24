@@ -6,14 +6,19 @@
   compared by ZIP entries (owner decision Q2), so the platform's zlib doesn't matter.
   Hidden rows and columns, autofilters, `zeroHeight` and extra sheets (also a hidden
   first sheet) are openpyxl's own; a zero column width is patched into the sheet XML
-  (openpyxl leaves `width="0"` out). `visible_grid` is what the parser should read.
+  (openpyxl leaves `width="0"` out), as are a formula's cached value (openpyxl writes
+  formulas with an empty `<v />`) and, for an `.xlsm`, an inert `xl/vbaProject.bin`
+  with the macro content type and relationship (the file stays `source.xlsx`: the
+  type is read from the bytes). `visible_grid` is what the parser should read.
 - CSV: Python's csv writer with the case's delimiter and line ending, encoded with the
-  case's encoding; the bytes are exactly what the case asks for.
+  case's encoding, with its byte order mark if the case asks (UTF-8, UTF-16 LE: the
+  mark is written explicitly, never the platform's byte order).
 
 `shown(value)` is the text the PR 5 parser reads for a cell, used for `raw_text` and
 the oracle's header values; the fixture tests check it against the parsed table.
 """
 
+import codecs
 import csv
 import io
 import re
@@ -32,6 +37,18 @@ FIXED_TIME: Final = "2026-11-01T00:00:00Z"
 # openpyxl writes no width for 0: this unlikely width is written, then patched to "0".
 ZERO_WIDTH_MARKER: Final = 0.123
 ROW_HEIGHT: Final = 15.0  # the custom height of visible rows under `zeroHeight`
+CONTENT_TYPES: Final = "[Content_Types].xml"
+WORKBOOK_RELS: Final = "xl/_rels/workbook.xml.rels"
+VBA_PART: Final = "xl/vbaProject.bin"
+XLSX_WORKBOOK_TYPE: Final = (
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
+)
+XLSM_WORKBOOK_TYPE: Final = "application/vnd.ms-excel.sheet.macroEnabled.main+xml"
+VBA_TYPE: Final = "application/vnd.ms-office.vbaProject"
+VBA_RELATIONSHIP: Final = "http://schemas.microsoft.com/office/2006/relationships/vbaProject"
+# Not a VBA project (not even a CFB file): bytes that can never run as a macro.
+INERT_VBA: Final = b"evals.generate: an inert placeholder, not a VBA project."
+_BOMS: Final = {"utf-8": codecs.BOM_UTF8, "utf-16-le": codecs.BOM_UTF16_LE}
 _ZIP_TIME: Final = (2026, 11, 1, 0, 0, 0)
 _CORE_TIME_RE: Final = re.compile(
     r"(<dcterms:(?:created|modified)[^>]*>)[^<]*(</dcterms:(?:created|modified)>)"
@@ -56,14 +73,17 @@ def _xlsx_value(value: CellValue) -> object:
     return float(value) if isinstance(value, Decimal) else value
 
 
-def _repack(data: bytes) -> bytes:
+def _repack(data: bytes, doc: SheetDoc | None = None, order_part: str = "") -> bytes:
     out = io.BytesIO()
     with (
         zipfile.ZipFile(io.BytesIO(data)) as source,
         zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as target,
     ):
-        for name in sorted(source.namelist()):
-            payload = _patch(name, source.read(name))
+        entries = {name: source.read(name) for name in source.namelist()}
+        if doc is not None:
+            entries = _patch(entries, doc, order_part)
+        for name in sorted(entries):
+            payload = entries[name]
             if name == "docProps/core.xml":
                 payload = _CORE_TIME_RE.sub(rf"\g<1>{FIXED_TIME}\g<2>", payload.decode()).encode()
             info = zipfile.ZipInfo(name, date_time=_ZIP_TIME)
@@ -119,12 +139,55 @@ def _order_sheet(doc: SheetDoc, sheet: Any) -> None:
         sheet.merge_cells(cells)
 
 
-def _patch(name: str, payload: bytes) -> bytes:
-    """Worksheet XML openpyxl can't write as the case needs: a zero column width."""
-    if not name.startswith("xl/worksheets/sheet"):
-        return payload
-    marker = f'width="{ZERO_WIDTH_MARKER:g}"'.encode()
-    return payload.replace(marker, b'width="0"')
+def _patch(entries: dict[str, bytes], doc: SheetDoc, order_part: str) -> dict[str, bytes]:
+    """What openpyxl can't write as the case needs, by hand: a zero column width, a
+    formula's cached value, and the macro part of an `.xlsm`."""
+    out = dict(entries)
+    sheet = out[order_part].decode()
+    sheet = sheet.replace(f'width="{ZERO_WIDTH_MARKER:g}"', 'width="0"')
+    cached = {ref: _cached(doc, ref) for ref, _ in doc.formulas}
+    for ref, value in cached.items():
+        if value is None:
+            continue
+        pattern = re.compile(rf'(<c r="{ref}"[^>]*>)(<f>[^<]*</f>)<v ?/>')
+        sheet, count = pattern.subn(rf"\g<1>\g<2><v>{value}</v>", sheet)
+        if count != 1:
+            raise ValueError(f"formula cell {ref} not found in the sheet XML")
+    out[order_part] = sheet.encode()
+    if doc.macros:
+        types = out[CONTENT_TYPES].decode()
+        types = types.replace(XLSX_WORKBOOK_TYPE, XLSM_WORKBOOK_TYPE)
+        types = types.replace(
+            '<Default Extension="xml"',
+            f'<Default Extension="bin" ContentType="{VBA_TYPE}" /><Default Extension="xml"',
+        )
+        rels = (
+            out[WORKBOOK_RELS]
+            .decode()
+            .replace(
+                "</Relationships>",
+                f'<Relationship Type="{VBA_RELATIONSHIP}" Target="vbaProject.bin" Id="rIdVba" />'
+                "</Relationships>",
+            )
+        )
+        if XLSM_WORKBOOK_TYPE not in types or VBA_TYPE not in types or VBA_RELATIONSHIP not in rels:
+            raise ValueError("the macro patch didn't apply")
+        out[CONTENT_TYPES], out[WORKBOOK_RELS] = types.encode(), rels.encode()
+        out[VBA_PART] = INERT_VBA
+    return out
+
+
+def _cached(doc: SheetDoc, ref: str) -> str | None:
+    """The cached value written as `<v>` (a number), or None (an uncached formula)."""
+    letters = ref.rstrip("0123456789")
+    row = doc.rows[int(ref[len(letters) :]) - 1]
+    index = _column(letters) - 1
+    value = row[index] if index < len(row) else None
+    if value is None:
+        return None
+    if not isinstance(value, int | Decimal) or isinstance(value, bool):
+        raise ValueError(f"formula {ref}: a cached value is a number here")
+    return shown(value, "xlsx")
 
 
 def render_xlsx(doc: SheetDoc) -> bytes:
@@ -137,14 +200,17 @@ def render_xlsx(doc: SheetDoc) -> bytes:
     after = [s for s in doc.sheets if not s.first]
     for extra in before:
         _extra_sheet(workbook, extra)
-    _order_sheet(doc, workbook.create_sheet())
+    order = workbook.create_sheet()
+    _order_sheet(doc, order)
+    for ref, formula in doc.formulas:
+        order[ref] = f"={formula}"
     for extra in after:
         _extra_sheet(workbook, extra)
     workbook.active = len(before)  # the order's sheet (a hidden sheet can't be active)
     workbook.properties.creator = "evals.generate"
     buffer = io.BytesIO()
     workbook.save(buffer)
-    return _repack(buffer.getvalue())
+    return _repack(buffer.getvalue(), doc, f"xl/worksheets/sheet{len(before) + 1}.xml")
 
 
 def _extra_sheet(workbook: Any, extra: ExtraSheet) -> None:
@@ -183,7 +249,12 @@ def render_csv(doc: SheetDoc) -> bytes:
         while cells and cells[-1] == "":
             cells.pop()
         writer.writerow(cells)
-    return buffer.getvalue().encode(doc.encoding)
+    data = buffer.getvalue().encode(doc.encoding)
+    if doc.bom:
+        if doc.encoding not in _BOMS:
+            raise ValueError(f"no byte order mark for {doc.encoding}")
+        data = _BOMS[doc.encoding] + data
+    return data
 
 
 def render(doc: SheetDoc) -> bytes:

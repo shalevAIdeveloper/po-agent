@@ -1,8 +1,10 @@
 """Spreadsheet cases (M1 PR 6 T7): the parser reads exactly the grid the spec holds."""
 
+import codecs
 import io
 import re
 import zipfile
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -76,8 +78,8 @@ def test_csv_bytes_use_the_case_delimiter_and_crlf(case: Case) -> None:
     data = _source(case)
     doc = _doc(case)
     text = data.decode(doc.encoding)
-    assert not data.startswith(b"\xef\xbb\xbf")
-    records = text.split("\r\n")
+    assert data.startswith((codecs.BOM_UTF8, codecs.BOM_UTF16_LE)) is doc.bom
+    records = text.removeprefix("﻿").split("\r\n")
     assert records[-1] == ""
     assert doc.delimiter in records[0]
 
@@ -201,3 +203,82 @@ def test_every_xlsx_feature_renders_the_same_bytes_twice() -> None:
         sheets=(ExtraSheet("Rates", (("x",),), state="hidden", first=True),),
     )
     assert render_sheet.render(doc) == render_sheet.render(doc)
+
+
+# --- macros, cached formulas, CSV encodings (PR 6b T1b) -------------------------------------
+
+
+def test_a_macro_workbook_has_an_inert_vba_part_and_is_still_read() -> None:
+    data = render_sheet.render(_unit_doc(macros=True))
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        names = archive.namelist()
+        types = archive.read("[Content_Types].xml").decode()
+        rels = archive.read("xl/_rels/workbook.xml.rels").decode()
+        vba = archive.read("xl/vbaProject.bin")
+
+    assert names == sorted(names)
+    assert "application/vnd.ms-excel.sheet.macroEnabled.main+xml" in types
+    assert "spreadsheetml.sheet.main+xml" not in types
+    assert '<Default Extension="bin" ContentType="application/vnd.ms-office.vbaProject" />' in types
+    assert 'Target="vbaProject.bin"' in rels and "relationships/vbaProject" in rels
+    assert vba == render_sheet.INERT_VBA and not vba.startswith(bytes.fromhex("d0cf11e0"))
+    parsed, grid = _read(data)
+    assert parsed.kind == "xlsx"
+    assert parsed.warnings == ("macros_ignored",)
+    assert grid == render_sheet.visible_grid(_unit_doc())
+
+
+def test_formulas_with_and_without_a_cached_value() -> None:
+    rows = (("Qty", "Price", "Amount"), (3, Decimal("2.5"), Decimal("7.5")), (4, 2, None))
+    doc = SheetDoc(
+        "xlsx",
+        rows,
+        Oracle(first_data_row=2, columns=()),
+        formulas=(("C2", "A2*B2"), ("C3", "A3*B3")),
+    )
+    data = render_sheet.render(doc)
+    sheet = _xml(data)
+
+    assert '<c r="C2"><f>A2*B2</f><v>7.5</v></c>' in sheet
+    assert '<c r="C3"><f>A3*B3</f><v /></c>' in sheet
+    parsed, grid = _read(data)
+    assert grid == render_sheet.visible_grid(doc)
+    assert grid[2][3] == "7.5" and 3 not in grid[3]
+    assert parsed.warnings == ("formula_without_value",)
+    assert parsed.table is not None and parsed.table.formulas_without_value == 1
+
+
+def test_a_cached_formula_value_must_be_a_number() -> None:
+    doc = SheetDoc(
+        "xlsx", (("a", "b"),), Oracle(first_data_row=1, columns=()), formulas=(("B1", "A1"),)
+    )
+    with pytest.raises(ValueError, match="a number"):
+        render_sheet.render(doc)
+
+
+@pytest.mark.parametrize(
+    ("encoding", "bom", "prefix", "warnings"),
+    [
+        ("utf-8", True, codecs.BOM_UTF8, ()),
+        ("utf-16-le", True, codecs.BOM_UTF16_LE, ()),
+        ("cp1252", False, b"", ("encoding_guessed",)),
+    ],
+)
+def test_csv_encodings_and_byte_order_marks(
+    encoding: str, bom: bool, prefix: bytes, warnings: tuple[str, ...]
+) -> None:
+    rows = (("Item", "Description", "Qty"), ("A-1", "Café sink ½ in, 90°", "2"))
+    doc = SheetDoc("csv", rows, Oracle(first_data_row=2, columns=()), encoding=encoding, bom=bom)
+    data = render_sheet.render(doc)
+
+    assert data.startswith(prefix) and data[len(prefix) :].decode(encoding).startswith("Item")
+    assert data == render_sheet.render(doc)
+    parsed, grid = _read(data)
+    assert parsed.warnings == warnings
+    assert grid == render_sheet.visible_grid(doc)
+
+
+def test_a_bom_for_another_encoding_is_refused() -> None:
+    doc = SheetDoc("csv", (("a", "b"),), Oracle(None, ()), encoding="cp1252", bom=True)
+    with pytest.raises(ValueError, match="byte order mark"):
+        render_sheet.render(doc)
