@@ -253,6 +253,28 @@ class Oracle:
 
 
 @dataclass(frozen=True, slots=True)
+class ExtraSheet:
+    """Another XLSX sheet: never read by the parser (`other_sheets_ignored` when visible,
+    `hidden_sheets_ignored` when hidden); `first` puts it before the order's sheet."""
+
+    title: str
+    rows: tuple[tuple[CellValue | None, ...], ...]
+    state: Literal["visible", "hidden"] = "visible"
+    first: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class AutoFilter:
+    """An XLSX autofilter over `ref`; the rows it filters out are in `SheetDoc.hidden_rows`
+    (Excel writes them `hidden="1"`). `column` is 0-based within `ref`, `values` the
+    shown values the filter keeps."""
+
+    ref: str
+    column: int
+    values: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class SheetDoc:
     kind: Literal["xlsx", "csv"]
     rows: tuple[tuple[CellValue | None, ...], ...]  # row 1 first; all-None = blank row
@@ -261,6 +283,14 @@ class SheetDoc:
     formats: tuple[tuple[str, str], ...] = ()  # XLSX (cell ref, number format)
     widths: tuple[tuple[str, float], ...] = ()  # XLSX (column letter, width)
     sheet_title: str = "Order"
+    # XLSX rows the parser never reads (1-based): `<row hidden="1">`, or with
+    # `zero_height` simply no custom height (every other row gets one).
+    hidden_rows: tuple[int, ...] = ()
+    hidden_columns: tuple[str, ...] = ()  # XLSX `<col hidden="1">`
+    zero_width: tuple[str, ...] = ()  # XLSX `<col width="0">` (no hidden attribute)
+    zero_height: bool = False  # XLSX `<sheetFormatPr zeroHeight="1">`
+    autofilter: AutoFilter | None = None
+    sheets: tuple[ExtraSheet, ...] = ()  # XLSX sheets other than the order's
     delimiter: str = ","  # CSV
     encoding: str = "utf-8"  # CSV
     newline: str = "\r\n"  # CSV
