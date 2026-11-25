@@ -6,7 +6,8 @@
   under `fixtures/private/` is tracked (docs/plans/m1.md, "Real customer documents");
 - fictional data (owner rule, PR 6): every email address and URL host in the fixtures,
   the generator and its README is `example.com` or a subdomain of it; every phone number
-  is 555-01xx; no number is printed as "1,234" (Q-PR5-7 open);
+  is 555-01xx (the PR 6 guard against a bare "1,234" went with Q-PR5-7, closed
+  2026-11-24: it reads as 1234);
 - sizes: every file under 2 MB (test_fixtures), the whole set under 8 MB.
 """
 
@@ -36,8 +37,6 @@ _THIS_FILE = "test_fixture_set.py"
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)")
 _URL_RE = re.compile(r"(?:https?://|www\.)([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)", re.IGNORECASE)
 _PHONE_RE = re.compile(r"(?<![\d-])(?:\(?\d{3}\)?[ .-]?)?(\d{3})[ .-](\d{4})(?![\d-])")
-# A thousands separator with no decimals after it ("1,234"), which Q-PR5-7 leaves open.
-_BARE_THOUSANDS_RE = re.compile(r"(?<![\d.,])\d{1,3}(?:,\d{3})+(?![\d,]|\.\d)")
 # Reserved names (RFC 2606 / 6761) allowed in tests only, where a refusal test needs a
 # domain that is not example.com; plus two made-up lookalikes that prove suffix matching.
 _TEST_ONLY_RESERVED = (".invalid", ".test", ".example", ".localhost")
@@ -70,7 +69,7 @@ def test_the_registry_and_the_fixture_directories_match() -> None:
 
 def test_there_are_at_least_forty_cases() -> None:
     assert len(CASES) >= 40
-    assert len(CASES) == 82  # owner decision Q1; PR 6b adds the rest of the sheet catalogue
+    assert len(CASES) == 82  # owner decision Q1: PR 6's 46 and PR 6b's 36
 
 
 def test_every_group_has_its_minimum() -> None:
@@ -239,30 +238,6 @@ def test_every_phone_number_is_555_01xx() -> None:
 )
 def test_the_phone_scan_itself(text: str, found: set[str]) -> None:
     assert _phones(text) == found
-
-
-def test_no_document_prints_a_thousands_separator_without_decimals() -> None:
-    bad = []
-    for case in CASES:
-        text = document_text(case.name)
-        if text is not None:
-            bad += [(case.name, m) for m in _BARE_THOUSANDS_RE.findall(text)]
-    assert bad == []
-
-
-@pytest.mark.parametrize(
-    ("text", "found"),
-    [
-        ("1,234", ["1,234"]),
-        ("1,234.50", []),
-        ("12,345,678", ["12,345,678"]),
-        ("0.82", []),
-        ("Fernhill, OH 45991", []),
-        ("3,796.00 and 2.469,00", []),
-    ],
-)
-def test_the_thousands_scan_itself(text: str, found: list[str]) -> None:
-    assert _BARE_THOUSANDS_RE.findall(text) == found
 
 
 def test_each_case_writes_its_seed_once() -> None:

@@ -46,18 +46,19 @@ GROUPS: tuple[Group, ...] = (
     "injection",
     "not_a_po",
 )
-# The plan's minimum number of cases per group (PR 6 plan, owner decision Q1).
+# The plan's minimum number of cases per group (PR 6 plan, owner decision Q1; PR 6b:
+# the rest of the sheet catalogue, the sheet not-a-PO cases, the `sec` injections).
 GROUP_MINIMUMS: dict[Group, int] = {
     "clean_pdf": 8,
     "multipage": 4,
     "scan": 7,
-    "sheet": 10,
+    "sheet": 38,
     "eml": 4,
     "missing": 4,
     "traps": 3,
     "dates": 1,
-    "injection": 4,
-    "not_a_po": 1,
+    "injection": 9,
+    "not_a_po": 4,
 }
 LineType = Literal["product", "charge", "comment"]
 # The extra keys are columns that map to no schema field (cost center, need-by date...):
@@ -87,7 +88,7 @@ def n_as(printed: str, value: str | None) -> Num:
 
 
 def money(value: Decimal) -> str:
-    """Two decimals, thousands separators only with decimals (never "1,234": Q-PR5-7)."""
+    """Two decimals with thousands separators ("1,234.50"), as the cases print money."""
     return f"{value:,.2f}"
 
 

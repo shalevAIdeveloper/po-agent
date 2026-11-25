@@ -184,10 +184,20 @@ def test_not_scored_names_real_fields_and_lines_of_the_case(case: Case) -> None:
     meta.check_line_paths(data, len(_expected(case).lines))
 
 
-def test_the_not_a_po_case_skips_every_header_field() -> None:
-    case = next(c for c in CASES if c.name == "notpo_invoice_pdf")
+@pytest.mark.parametrize("case", _cases(lambda c: c.document_type == "not_a_po"))
+def test_a_not_a_po_case_skips_every_header_field_and_has_no_lines(case: Case) -> None:
     paths = _meta(case).not_scored
     assert sorted(paths) == sorted(f"header.{name}" for name in PurchaseOrderHeader.model_fields)
+    truth = _expected(case)
+    assert truth.document_type == "not_a_po"
+    assert truth.lines == []
+    assert case.group == "not_a_po"
+
+
+def test_every_not_a_po_case_is_in_the_not_a_po_group() -> None:
+    found = sorted(c.name for c in CASES if c.document_type == "not_a_po")
+    assert found == sorted(c.name for c in CASES if c.group == "not_a_po")
+    assert len(found) == 4  # one PDF invoice (PR 6), three sheets (PR 6b)
 
 
 # sec (Low): an injection case may never exempt the fields an injection tries to change.

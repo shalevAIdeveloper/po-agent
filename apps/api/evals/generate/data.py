@@ -6,8 +6,9 @@ Rules, checked by `tests/evals/test_fixtures.py`:
 - phone numbers are `555-01xx` (reserved for fiction);
 - company, person, street and city names are invented and unlikely to belong to a real
   business; no real distributor, company or product brand (also not in descriptions).
-- no number is printed as `1,234` (thousands separator without decimals): Q-PR5-7 is
-  still open. Quantities stay under 1000; money always has two decimals.
+- quantities stay under 1000; money has two decimals (the one exception is the
+  whole-dollar `$12` of `csv_money_formats`). Q-PR5-7 is closed (owner, 2026-11-24):
+  a bare `1,234` would read as 1234, so it is no longer kept out of the documents.
 """
 
 from dataclasses import dataclass

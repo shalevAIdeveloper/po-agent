@@ -88,8 +88,15 @@ def _expected(case: Case) -> PurchaseOrderExtraction:
     return expected.load((FIXTURES_DIR / case.name / EXPECTED_NAME).read_bytes())
 
 
-def test_there_are_eleven_sheet_cases_four_follow_ups_and_two_known_gaps() -> None:
+def test_there_are_44_sheet_documents_and_two_known_gaps() -> None:
+    # 38 in the sheet group, 3 not-a-PO sheets, 3 injection sheets (PR 6 + PR 6b).
     assert len(SHEETS) == 44
+    groups = [c.group for c in CASES if isinstance(c.document, SheetDoc)]
+    assert (groups.count("sheet"), groups.count("not_a_po"), groups.count("injection")) == (
+        38,
+        3,
+        3,
+    )
     gaps = sorted(c.name for c in CASES if c.known_gap)
     assert gaps == ["xlsx_mid_table_subtotal", "xlsx_repeated_header_mid_table"]
     assert all(c.known_gap == ("M1-SHEET-TAIL",) for c in CASES if c.known_gap)
