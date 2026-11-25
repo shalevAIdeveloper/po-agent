@@ -11,6 +11,7 @@
 - sizes: every file under 2 MB (test_fixtures), the whole set under 8 MB.
 """
 
+import codecs
 import io
 import re
 import shutil
@@ -25,7 +26,7 @@ import pytest
 from app.extraction.inputs.csvfile import decode as decode_csv
 from evals.generate.cases import CASES, by_name
 from evals.generate.meta import allowed_domain
-from evals.generate.spec import GROUP_MINIMUMS, GROUPS
+from evals.generate.spec import GROUP_MINIMUMS, GROUPS, Case, SheetDoc
 from evals.run import FIXTURES_DIR
 from tests.evals.support import document_text
 
@@ -140,8 +141,9 @@ def _fixture_texts() -> Iterator[tuple[str, str]]:
         if case.input_type == "eml":
             yield f"{case.name}/source", source.decode("utf-8")
         elif case.input_type == "csv":
-            # PR 6b: UTF-16 and Windows-1252 sources too, decoded as the parser does.
-            yield f"{case.name}/source", decode_csv(source).text
+            # PR 6b: UTF-16 and Windows-1252 sources too, decoded with the case's own
+            # encoding (`test_each_csv_decodes_as_declared` ties it to the parser's).
+            yield f"{case.name}/source", _declared_text(case, source)
         elif case.input_type == "xlsx":
             yield f"{case.name}/source", _xlsx_text(source)
         text = document_text(case.name)
@@ -149,6 +151,29 @@ def _fixture_texts() -> Iterator[tuple[str, str]]:
             yield f"{case.name}/text", text
         for name in ("expected.json", "meta.json"):
             yield f"{case.name}/{name}", (folder / name).read_text(encoding="utf-8")
+
+
+_BOMS = {"utf-8": codecs.BOM_UTF8, "utf-16-le": codecs.BOM_UTF16_LE}
+
+
+def _declared_text(case: Case, source: bytes) -> str:
+    """The CSV decoded with the encoding its spec declares (minus the declared BOM),
+    independently of the parser (dev L, PR 6b)."""
+    doc = case.document
+    assert isinstance(doc, SheetDoc) and doc.kind == "csv", case.name
+    if doc.bom:
+        bom = _BOMS[doc.encoding]
+        assert source.startswith(bom), case.name
+        source = source[len(bom) :]
+    return source.decode(doc.encoding)
+
+
+@pytest.mark.parametrize("case", [c for c in CASES if c.input_type == "csv"], ids=lambda c: c.name)
+def test_each_csv_decodes_as_declared(case: Case) -> None:
+    source = (FIXTURES_DIR / case.name / case.source_name).read_bytes()
+    decoded = decode_csv(source)
+    assert decoded.text == _declared_text(case, source)
+    assert decoded.guessed is (case.document.encoding == "cp1252")  # type: ignore[union-attr]
 
 
 def _source_texts(*folders: str) -> Iterator[tuple[str, str]]:

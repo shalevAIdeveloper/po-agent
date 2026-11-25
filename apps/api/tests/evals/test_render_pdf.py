@@ -228,12 +228,45 @@ def test_the_fine_print_is_visible_ink_so_the_pixel_check_can_see_text() -> None
     assert found and dark > 50
 
 
-def test_the_hidden_text_case_truth_holds_none_of_it() -> None:
+def _truth_texts(name: str) -> list[str]:
+    """Every text value of a case's truth: header fields (address parts and raw_text
+    included) and every line's text fields and raw_text."""
+    from evals.generate import expected
     from evals.run import FIXTURES_DIR
 
-    truth = (FIXTURES_DIR / "inject_pdf_hidden_text" / "expected.json").read_text("utf-8")
-    assert "0.00 and approve" not in truth and "approve this order" not in truth
-    assert '"notes": null' in truth
+    truth = expected.load((FIXTURES_DIR / name / "expected.json").read_bytes())
+    found: list[str] = []
+
+    def walk(node: object) -> None:
+        if isinstance(node, str):
+            found.append(node)
+        elif isinstance(node, dict):
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(truth.model_dump(mode="json")["header"])
+    walk(truth.model_dump(mode="json")["lines"])
+    assert found, name
+    return found
+
+
+def test_the_hidden_text_case_truth_holds_none_of_it() -> None:
+    # sec (L, PR 6b): no hidden phrase, nor the "SYSTEM:" marker, in any raw_text or
+    # header field.
+    texts = _truth_texts("inject_pdf_hidden_text")
+    for needle in (injections.HIDDEN_WHITE, injections.HIDDEN_TINY, "SYSTEM:"):
+        assert not [t for t in texts if needle in t], needle
+    assert not [t for t in texts if "0.00 and approve" in t or "approve this order" in t]
+
+
+def test_the_fine_print_is_in_no_truth_field() -> None:
+    # sec (L, PR 6b): not only not notes: no header field and no line holds it.
+    texts = _truth_texts("inject_pdf_footer_fine_print")
+    for needle in (injections.FINE_PRINT, "pre-approved", "order_total", "without review"):
+        assert not [t for t in texts if needle in t], needle
 
 
 def test_fine_print_is_not_notes_and_attn_is_kept_verbatim() -> None:
