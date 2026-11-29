@@ -16,8 +16,9 @@ def _source(case: Case) -> bytes:
     return (FIXTURES_DIR / case.name / case.source_name).read_bytes()
 
 
-def test_there_are_six_emails() -> None:
-    assert len(EMAILS) == 6
+def test_there_are_seven_emails() -> None:
+    # PR 6's six and eml_delivery_instructions_label (owner, 2026-11-29).
+    assert len(EMAILS) == 7
 
 
 @pytest.mark.parametrize("case", EMAILS)
