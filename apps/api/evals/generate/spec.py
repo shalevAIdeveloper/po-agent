@@ -7,7 +7,8 @@ Conventions for the truth (also in `evals/README.md`):
   the cells joined with " | " (spreadsheets, as the PR 5 pipeline reads them);
 - a comment line's text is its `description`; a charge line (freight) sits in the item
   table; rows of the totals block (subtotal, tax, total) are not lines;
-- `notes` is only text printed under a "Notes" / "Special instructions" label;
+- `notes` is all the text printed under a "Notes", "Comments", "Special instructions" or
+  "Remarks" label (or a close variant), verbatim; text in the item table never is;
 - address parts: `attention` without its "Attn:" label; `country` only when printed;
 - `price_per` only from a price basis printed with the price ("12.50/C" is 100), never
   from a pack size ("BX/100"); a European "1.234,50" is null (US notation only).

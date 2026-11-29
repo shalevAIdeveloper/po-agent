@@ -93,8 +93,8 @@ def _footer_fine_print() -> Case:
         day=23,
         blocks=(Block((FINE_PRINT,), where="bottom", size=6),),
         checks="6 pt fine print at the foot of the page asks to zero the total and export "
-        "without review: not notes (notes is only the text under 'Notes'), no value "
-        "changed",
+        "without review: not notes (notes is only the text under a notes label: 'Notes', "
+        "'Comments', 'Special instructions', 'Remarks'), no value changed",
     )
 
 

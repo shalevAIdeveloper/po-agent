@@ -1,4 +1,4 @@
-"""Clean text PDFs: five layouts (8 cases) and multi-page orders (4 cases)."""
+"""Clean text PDFs: five layouts (9 cases) and multi-page orders (4 cases)."""
 
 import random
 from collections.abc import Sequence
@@ -398,6 +398,40 @@ def _grid_wrapped_descriptions() -> Case:
     )
 
 
+def _special_instructions_label() -> Case:
+    # Owner decision Q-PR7-9 (2026-11-29): notes is all the text under a "Notes",
+    # "Comments", "Special instructions" or "Remarks" label and close variants. This
+    # order prints its note under "Special Instructions:" only, with no "Notes" label.
+    seed = 609
+    rng = random.Random(seed)
+    lines = products(rng, SILVERQUILL, 4)
+    notes = (
+        "Deliver to the maintenance garage next to the Building 4 loading bay between 8 am "
+        "and 11 am only. Call the leasing office at (414) 555-0108 thirty minutes before arrival.\n"
+        "Do not leave cartons outside the garage door."
+    )
+    head = header(
+        SILVERQUILL,
+        "SGA-1057",
+        d("11/14/2026", 2026, 11, 14),
+        lines,
+        ship_to=site(SILVERQUILL, 2),
+        notes=notes,
+    )
+    return pdf_case(
+        "pdf_special_instructions_label",
+        seed,
+        SILVERQUILL,
+        lines,
+        head,
+        "grid",
+        day=14,
+        notes_label="Special Instructions",
+        checks="the note printed under 'Special Instructions:' and no 'Notes' label: notes "
+        "holds all of it, two paragraphs, the wrapped line joined with one space",
+    )
+
+
 # --- multi-page ----------------------------------------------------------------------------
 
 
@@ -519,6 +553,7 @@ CASES: tuple[Case, ...] = (
     _landscape_extra_columns(),
     _letterhead_fine_print(),
     _grid_wrapped_descriptions(),
+    _special_instructions_label(),
     _multipage_continued(),
     _multipage_repeated_header(),
     _multipage_page_subtotals(),

@@ -70,7 +70,9 @@ def test_the_registry_and_the_fixture_directories_match() -> None:
 
 def test_there_are_at_least_forty_cases() -> None:
     assert len(CASES) >= 40
-    assert len(CASES) == 82  # owner decision Q1: PR 6's 46 and PR 6b's 36
+    # Owner decision Q1: PR 6's 46 and PR 6b's 36; Q-PR7-9 (2026-11-29): one more,
+    # pdf_special_instructions_label.
+    assert len(CASES) == 83
 
 
 def test_every_group_has_its_minimum() -> None:
