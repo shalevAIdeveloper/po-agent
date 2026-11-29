@@ -204,20 +204,29 @@ def test_evals_job_runs_a_strict_replay(workflow: str) -> None:
     assert "    needs: changes\n" in job
 
 
-def test_evals_path_filter_covers_the_engine_but_not_workflows_yet(workflow: str) -> None:
+def test_evals_path_filter_covers_the_engine_and_the_workflows(workflow: str) -> None:
     changes_job = workflow.split("\n  changes:\n", 1)[1].split("\n  api:\n", 1)[0]
-    match = re.search(r"^            evals: \[([^\]]*)\]$", changes_job, re.MULTILINE)
+    matches = re.findall(r"^            evals: \[([^\]]*)\]$", changes_job, re.MULTILINE)
 
-    assert match
-    paths = {p.strip().strip("'") for p in match.group(1).split(",")}
-    assert paths == {
+    assert len(matches) == 1
+    paths = [p.strip().strip("'") for p in matches[0].split(",")]
+    assert len(paths) == len(set(paths))
+    assert set(paths) == {
         "apps/api/app/prompts/**",
         "apps/api/app/extraction/**",
         "apps/api/app/llm/**",
         "apps/api/evals/**",
+        # Q-PR8-7: a dependency bump can change the request text and so every fingerprint.
+        "apps/api/pyproject.toml",
+        "apps/api/uv.lock",
+        # G2 (M1 PR 8): a workflow change re-runs the replay.
+        ".github/workflows/**",
     }
-    # G2 (`.github/workflows/**`) waits for PR 8: PRs into dev have no evals exception.
-    assert not [p for p in paths if p.startswith(".github")]
+
+
+def test_ci_does_not_depend_on_the_live_eval_workflow(workflow: str) -> None:
+    # evals-live is manual and holds the key; it is never a PR check (M1 PR 8, D8).
+    assert "evals-live" not in workflow
 
 
 def test_evals_stays_a_required_part_of_ci_ok(workflow: str) -> None:
