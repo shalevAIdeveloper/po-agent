@@ -114,6 +114,7 @@ def _isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv("LLM_API_KEY", raising=False)
     monkeypatch.setattr(run, "RECORDINGS_DIR", tmp_path / "recordings")
     monkeypatch.setattr(run, "BASELINE_PATH", tmp_path / "baseline.json")
+    monkeypatch.setattr(run, "REPORTS_DIR", tmp_path / "reports")
     # In-process parsing keeps these tests fast; test_replay_e2e runs the child process.
     monkeypatch.setattr(run, "parse_source", parse_document)
 
@@ -656,10 +657,15 @@ def test_a_scored_replay_passes_without_a_baseline_when_not_gating(
     _case(fixtures, "clean_pdf")
     _record("clean_pdf")
 
-    code, _, err = _run(capsys, "--replay", "--fixtures", str(fixtures))
+    code, out, err = _run(capsys, "--replay", "--fixtures", str(fixtures))
 
     assert (code, err) == (0, "")
     assert not run.BASELINE_PATH.exists()
+    assert out.startswith("evals: 1 case(s) scored (0 private), 0 failed extraction(s)\n")
+    assert "  header accuracy           100.00 %  (2 / 2)\n" in out
+    assert out.endswith("gate: not run (no --fail-on-regression)\n")
+    assert len(list(run.REPORTS_DIR.glob("*-extract_po-v1-claude-test-extract.json"))) == 1
+    assert len(list(run.REPORTS_DIR.glob("*-extract_po-v1-claude-test-extract.md"))) == 1
 
 
 def test_write_baseline_then_the_gate_passes_and_a_changed_answer_fails(
@@ -677,15 +683,17 @@ def test_write_baseline_then_the_gate_passes_and_a_changed_answer_fails(
     assert _DOC_MARKER not in run.BASELINE_PATH.read_text(encoding="utf-8")
     assert "clean_pdf" not in run.BASELINE_PATH.read_text(encoding="utf-8")
 
-    code, _, err = _run(capsys, "--replay", "--fail-on-regression", "--fixtures", str(fixtures))
+    code, out, err = _run(capsys, "--replay", "--fail-on-regression", "--fixtures", str(fixtures))
     assert (code, err) == (0, "")
+    assert out.endswith("gate: passed\n")
 
     # The model now invents a payment term: one more invented value fails.
     shutil.rmtree(run.RECORDINGS_DIR / "clean_pdf")
     _record("clean_pdf", answer=_truth(payment_terms="Net 30"))
-    code, _, err = _run(capsys, "--replay", "--fail-on-regression", "--fixtures", str(fixtures))
+    code, out, err = _run(capsys, "--replay", "--fail-on-regression", "--fixtures", str(fixtures))
     assert code == run.EXIT_REGRESSION
     assert err == "evals: regression against the baseline: invented\n"
+    assert out.endswith("gate: FAILED: invented\n")
 
 
 def test_a_failed_extraction_is_scored_not_skipped(
@@ -827,6 +835,7 @@ def test_only_a_scored_replay_that_passes_returns_zero(
         root.mkdir()
         monkeypatch.setattr(run, "RECORDINGS_DIR", root / "recordings")
         monkeypatch.setattr(run, "BASELINE_PATH", root / "baseline.json")
+        monkeypatch.setattr(run, "REPORTS_DIR", root / "reports")
         monkeypatch.delenv("LLM_API_KEY", raising=False)
         fixtures = _build_fixtures(root, state)
         if recorded:

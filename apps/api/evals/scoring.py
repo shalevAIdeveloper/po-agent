@@ -477,7 +477,8 @@ def score_case(
     input_warnings: Iterable[str],
     source_text: str | None,
 ) -> CaseScore:
-    """`meta` None: a private case without a meta.json (nothing excluded, tag `private`).
+    """`meta` None: a private case without a meta.json (nothing excluded). Every private
+    case has the single tag `private`, whatever its meta says.
     `source_text`: the text the raw_text grounded rate is checked against (the text
     layer, or the sheet's cells as `spreadsheet.source_text` joins them); None for
     image-only inputs."""
@@ -517,7 +518,8 @@ def score_case(
         else:
             counts.cost_usd += call.result.cost_usd
 
-    tags = tuple(meta.tags) if meta else ("private",)
+    # A private case's own tags could name its customer: it is only ever "private".
+    tags = ("private",) if private or meta is None else tuple(meta.tags)
     return CaseScore(
         name=name,
         private=private,

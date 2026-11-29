@@ -22,6 +22,8 @@ Exit codes (also in evals/README.md), checked in this order:
     24 --fail-on-regression and the baseline is unusable (malformed, other version, other
        scoring or schema version, other fixture set)
     40 --fail-on-regression and a regression against the baseline
+
+A scored run prints its summary on stdout and writes its report files to REPORTS_DIR.
 """
 
 from __future__ import annotations
@@ -50,6 +52,8 @@ FIXTURES_DIR: Final = _PACKAGE / "fixtures"
 RECORDINGS_DIR: Final = _PACKAGE / "recordings"
 # ci.yml's `changes.baseline` step checks this same file (m1/engine evals exception).
 BASELINE_PATH: Final = _PACKAGE / "baseline.json"
+# Gitignored: report files can hold document values (public synthetic cases only).
+REPORTS_DIR: Final = _PACKAGE / "reports"
 PRIVATE_DIRNAME: Final = "private"
 
 EXIT_USAGE: Final = 2
@@ -330,6 +334,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     from evals import scoring
 
     run = scoring.aggregate(replay.scores)
+    created_at = datetime.now(UTC).replace(microsecond=0)
+    regressions = () if reference is None else tuple(baselines.gate(reference, run.totals))
+
+    from evals import report
+
+    prompts = baselines.prompt_refs()
+    info = report.RunInfo(
+        created_at=created_at,
+        extraction_model=run_settings.extraction.model,
+        mapping_model=run_settings.mapping.model,
+        prompts={p.prompt_version: p.sha256 for p in prompts},
+        fixture_set_sha256=fixture_hash,
+        gated=reference is not None,
+        regressions=regressions,
+    )
+    report.write(REPORTS_DIR, run, info)
+    print(report.summary(run, info), end="")
 
     if args.write_baseline:
         models = baselines.Models(
@@ -342,15 +363,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 fixture_set_sha256=fixture_hash,
                 models=models,
                 mode="replay",
-                created_at=datetime.now(UTC).replace(microsecond=0),
+                created_at=created_at,
+                prompts=prompts,
             ),
         )
 
-    if reference is not None:
-        regressions = baselines.gate(reference, run.totals)
-        if regressions:
-            metrics = ", ".join(r.metric for r in regressions)
-            return _fail(EXIT_REGRESSION, f"regression against the baseline: {metrics}")
+    if regressions:
+        metrics = ", ".join(r.metric for r in regressions)
+        return _fail(EXIT_REGRESSION, f"regression against the baseline: {metrics}")
     return 0
 
 
