@@ -147,21 +147,26 @@ def test_an_unreadable_or_foreign_baseline_is_unusable(
 @pytest.mark.parametrize(
     "change",
     [
-        {"surprise": 1},
-        {"header_accuracy": {"numerator": 11, "denominator": 10}},
+        {"surprise": "SECRET-VALUE"},  # an unknown key (B13)
+        {"header_accuracy": {"numerator": 11, "denominator": 10}},  # B9
+        {"invented": {"numerator": 2, "denominator": 1}},  # B9
         {"header_accuracy": {"numerator": -1, "denominator": 10}},
         {"case_count": 0},
-        {"created_at": "2026-11-29T12:00:00+02:00"},
+        {"created_at": "2026-11-29T12:00:00+02:00"},  # not UTC (B10)
+        {"created_at": "2026-11-29T12:00:00"},  # naive (B10)
         {"fixture_set_sha256": "not-a-hash"},
         {"cost_usd": "1e3"},
+        {"models": {"extraction": "SECRET-VALUE", "mapping": "claude-test-map"}},
     ],
 )
 def test_a_malformed_baseline_is_unusable_and_its_content_is_never_echoed(
     change: dict[str, Any], tmp_path: Path
 ) -> None:
+    # Only the one change: the rest of the file is a valid baseline, so each case fails
+    # for its own reason (a second planted fault hid B9, B10 and B13).
     data = _baseline().model_dump(mode="json")
+    bl.Baseline.model_validate(data)
     data.update(change)
-    data["models"] = {"extraction": "SECRET-VALUE", "mapping": "claude-test-map"}
     path = tmp_path / "baseline.json"
     path.write_text(json.dumps(data), encoding="utf-8")
 

@@ -3,6 +3,7 @@
 from datetime import date
 from decimal import Decimal
 from fractions import Fraction
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -370,8 +371,13 @@ def test_a_failed_extraction_misses_everything() -> None:
     assert counts.lines_matched == 0
     assert counts.line_recall == 0
     assert counts.invented == 0
+    # dev L2: a failure never earns a correct null; the null truths are not compared, but
+    # still counted, so the invented-rate denominator comes from the truth only.
     outcomes = {r.outcome for r in results if r.section != "document_type"}
-    assert outcomes == {"missed", "correct_null"}
+    assert outcomes == {"missed", "not_compared"}
+    assert counts.correct_null == 0
+    assert counts.correct_null_rate == 0
+    assert counts.null_truth == builders.HEADER_NULL + 3 * builders.LINE_NULL
 
 
 def test_a_missed_line_counts_each_of_its_non_null_fields_as_missed() -> None:
@@ -387,6 +393,30 @@ def test_a_missed_line_counts_each_of_its_non_null_fields_as_missed() -> None:
     assert counts.line_field_accuracy == Fraction(2, 3)
     assert counts.line_recall == Fraction(2, 3)
     assert counts.line_precision() == 1
+    # The missed line's null truths are not compared: never correct nulls.
+    unmatched = {r.path: r.outcome for r in results if r.path.startswith("lines.1.")}
+    assert unmatched["lines.1.price_per"] == "not_compared"
+    assert unmatched["lines.1.vendor_part_number"] == "not_compared"
+    assert counts.correct_null == builders.HEADER_NULL + 2 * builders.LINE_NULL
+    assert counts.null_truth == builders.HEADER_NULL + 3 * builders.LINE_NULL
+
+
+def test_a_null_address_on_both_sides_is_still_compared() -> None:
+    # A prediction exists and says "no bill_to": that is a real correct null.
+    truth = builders.extraction()
+    results, _ = _score(truth, truth.model_copy(deep=True))
+    outcomes = {r.outcome for r in results if r.path.startswith("header.bill_to.")}
+    assert outcomes == {"correct_null"}
+
+
+def test_an_address_part_compares_case_insensitively() -> None:
+    # S21: address parts are "text" (case-insensitive), not exact.
+    truth = builders.extraction()
+    shouted = {**builders.ADDRESS, "name": "FENWICK HOLLOW SUPPLY", "city": "millbrook"}
+    results, _ = _score(truth, builders.extraction(ship_to=shouted))
+    by_path = {r.path: r.outcome for r in results}
+    assert by_path["header.ship_to.name"] == "correct"
+    assert by_path["header.ship_to.city"] == "correct"
 
 
 def test_field_results_never_show_values_in_a_repr() -> None:
@@ -497,7 +527,14 @@ def test_per_field_precision_and_recall() -> None:
     run = scoring.aggregate([_case(truth=truth, predicted=guess)])
 
     qty = run.by_field["lines.qty"]
-    assert qty == {"correct": 1, "wrong": 1, "missed": 1, "invented": 0, "correct_null": 0}
+    assert qty == {
+        "correct": 1,
+        "wrong": 1,
+        "missed": 1,
+        "invented": 0,
+        "correct_null": 0,
+        "not_compared": 0,
+    }
     assert scoring.field_precision(qty) == Fraction(1, 2)
     assert scoring.field_recall(qty) == Fraction(1, 3)
     notes = run.by_field["header.notes"]
@@ -527,6 +564,48 @@ def _meta_warning(
             "count": None,
         }
     return {"code": code, "path": "lines", "details": details}
+
+
+def _kw(field: str, value: int | None) -> dict[str, Any]:
+    return {field: value}
+
+
+@pytest.mark.parametrize(
+    ("field", "meta_value", "found_value"),
+    [("count", 1, 2), ("hidden_rows", 2, 3), ("hidden_columns", 1, None)],
+)
+def test_warning_counts_are_part_of_the_comparison(
+    field: str, meta_value: int, found_value: int | None
+) -> None:
+    # S15: a table warning whose count differs is missing + unexpected, never matched.
+    details: dict[str, object] = {
+        "names": [],
+        "rows": [],
+        "texts": [],
+        "hidden_rows": None,
+        "hidden_columns": None,
+        "count": None,
+    }
+    meta = builders.meta(
+        expected_extraction_warnings=[
+            {
+                "code": "hidden_cells_ignored",
+                "path": "table",
+                "details": {**details, field: meta_value},
+            }
+        ]
+    )
+    found = ExtractionWarning(
+        code="hidden_cells_ignored", path="table", details=WarningDetails(**_kw(field, found_value))
+    )
+    same = ExtractionWarning(
+        code="hidden_cells_ignored", path="table", details=WarningDetails(**_kw(field, meta_value))
+    )
+
+    assert _case(meta=meta, warnings=(same,)).warnings.matched == 1
+    case = _case(meta=meta, warnings=(found,))
+    assert case.warnings.matched == 0
+    assert len(case.warnings.missing) == len(case.warnings.unexpected) == 1
 
 
 def test_warnings_are_compared_as_a_multiset_with_their_details() -> None:

@@ -11,7 +11,9 @@ Rules (docs/plans/m1-pr7.md "Scoring rules", owner decisions Q-PR7-4 and Q8):
   and `page` are exact by value (`12` equals `12.0`); `unit_price` within 0.005 and
   `extended_price` / `order_total` within 0.01, both inclusive. `null` equals only `null`.
 - **Outcomes**: `correct`, `wrong`, `missed` (a value expected, null predicted),
-  `invented` (null expected, a value predicted), `correct_null` (both null).
+  `invented` (null expected, a value predicted), `correct_null` (both null),
+  `not_compared` (null expected and nothing predicted to compare: a failed extraction,
+  or an expected line with no partner; counted as a null truth, never as correct).
 
 The schema refuses `""` and blank strings, so "absent" is always `null` here.
 """
@@ -40,8 +42,18 @@ if TYPE_CHECKING:
 
 SCORING_VERSION: Final = "eval_scoring.v1"
 
-Outcome = Literal["correct", "wrong", "missed", "invented", "correct_null"]
-OUTCOMES: Final[tuple[Outcome, ...]] = ("correct", "wrong", "missed", "invented", "correct_null")
+# `not_compared`: a null truth with nothing to compare it with (a failed extraction, or
+# an expected line no predicted line matched). It counts in the null-truth denominator
+# (which comes from the truth only) but is never a correct null (dev review L2).
+Outcome = Literal["correct", "wrong", "missed", "invented", "correct_null", "not_compared"]
+OUTCOMES: Final[tuple[Outcome, ...]] = (
+    "correct",
+    "wrong",
+    "missed",
+    "invented",
+    "correct_null",
+    "not_compared",
+)
 
 # How a field's two values are compared.
 Kind = Literal["text", "folded", "exact", "uom", "code", "date", "number", "price", "total"]
@@ -204,13 +216,26 @@ def score_fields(
     not_scored: NotScored | None = None,
 ) -> list[FieldResult]:
     """Every scored field of the case. `predicted` None is a failed extraction: every
-    expected value is missed, every expected line is missed, `document_type` is wrong."""
+    expected value is missed, every expected line is missed, `document_type` is wrong.
+    A null truth with nothing to compare it with (no prediction, or no matched line) is
+    `not_compared`, never `correct_null`."""
     skip = not_scored or NotScored()
     results: list[FieldResult] = []
 
-    def add(path: str, field: str, section: Section, kind: Kind, exp: Value, pred: Value) -> None:
+    def add(
+        path: str,
+        field: str,
+        section: Section,
+        kind: Kind,
+        exp: Value,
+        pred: Value,
+        *,
+        compared: bool = True,
+    ) -> None:
         if not skip.skips(path):
-            outcome = compare(kind, exp, pred)
+            outcome: Outcome = compare(kind, exp, pred)
+            if outcome == "correct_null" and not compared:
+                outcome = "not_compared"
             results.append(FieldResult(path, field, section, outcome, exp, pred))
 
     doc_pred = None if predicted is None else predicted.document_type
@@ -237,6 +262,7 @@ def score_fields(
             kind,
             _field_value(exp_header, name),
             _field_value(pred_header, name),
+            compared=predicted is not None,
         )
     for address in ADDRESS_FIELDS:
         exp_address = getattr(exp_header, address)
@@ -250,6 +276,7 @@ def score_fields(
                 kind,
                 _field_value(exp_address, part),
                 _field_value(pred_address, part),
+                compared=predicted is not None,
             )
 
     partner = dict(alignment.pairs)
@@ -264,6 +291,7 @@ def score_fields(
                 kind,
                 _field_value(line, name),
                 _field_value(pred_line, name),
+                compared=pred_line is not None,
             )
     return results
 
