@@ -37,3 +37,5 @@ supabase/signing_keys.json
 # real customer POs used for local evals are PII, and so are their recorded answers
 apps/api/evals/fixtures/private/
 apps/api/evals/recordings/private/
+# eval report files hold document values (expected vs predicted, M1 PR 7)
+apps/api/evals/reports/

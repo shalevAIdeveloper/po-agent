@@ -1,4 +1,5 @@
 import json
+import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -119,6 +120,123 @@ async def test_tampered_cassette_misses(tmp_path: Path) -> None:
     cassette = json.loads(path.read_text(encoding="utf-8"))
     cassette["extra"] = "smuggled"
     path.write_text(json.dumps(cassette), encoding="utf-8")
+
+    with pytest.raises(LLMError) as raised:
+        await ReplayLLMClient(tmp_path).extract(request)
+    assert raised.value.code == "llm_replay_miss"
+
+
+async def test_an_oversized_cassette_is_a_miss_read_once_up_to_the_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = make_request()
+    await RecordingLLMClient(adapter(lambda _r: ok_response()), tmp_path).extract(request)
+    size = cassette_path(tmp_path, request).stat().st_size
+    from app.llm import fake
+
+    monkeypatch.setattr(fake, "MAX_CASSETTE_BYTES", size - 1)
+    # One capped read through the open handle: no separate size check a writer could
+    # outrun, and never a whole-file read (`sec` delta L).
+    monkeypatch.setattr(Path, "read_text", lambda *_a, **_k: pytest.fail("whole-file read"))
+    monkeypatch.setattr(Path, "read_bytes", lambda *_a, **_k: pytest.fail("whole-file read"))
+
+    with pytest.raises(LLMError) as raised:
+        await ReplayLLMClient(tmp_path).extract(request)
+    assert raised.value.code == "llm_replay_miss"
+    monkeypatch.setattr(fake, "MAX_CASSETTE_BYTES", size)
+    assert (await ReplayLLMClient(tmp_path).extract(request)).outcome == "ok"
+
+
+def test_read_capped_reads_at_most_the_cap_plus_one(tmp_path: Path) -> None:
+    from app.llm import fake
+
+    path = tmp_path / "f.json"
+    path.write_bytes(b"x" * 10)
+    assert fake.read_capped(path, 10) == b"x" * 10
+    with pytest.raises(fake.TooLargeError):
+        fake.read_capped(path, 9)
+
+
+async def test_a_hard_linked_cassette_is_a_miss(tmp_path: Path) -> None:
+    request = make_request()
+    await RecordingLLMClient(adapter(lambda _r: ok_response()), tmp_path).extract(request)
+    path = cassette_path(tmp_path, request)
+    try:
+        os.link(path, tmp_path / "twin.json")
+    except OSError:
+        pytest.skip("this file system has no hard links")
+
+    with pytest.raises(LLMError) as raised:
+        await ReplayLLMClient(tmp_path).extract(request)
+    assert raised.value.code == "llm_replay_miss"
+    (tmp_path / "twin.json").unlink()
+    assert (await ReplayLLMClient(tmp_path).extract(request)).outcome == "ok"
+
+
+@pytest.mark.parametrize("where", ["open", "lstat", "fstat"])
+async def test_a_cassette_that_vanishes_is_a_miss_without_its_path(
+    where: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = make_request()
+    folder = tmp_path / "SECRET-CUSTOMER-FOLDER"
+    await RecordingLLMClient(adapter(lambda _r: ok_response()), folder).extract(request)
+
+    def gone(*_args: object, **_kwargs: object) -> None:
+        raise FileNotFoundError(2, "gone", str(folder))
+
+    from app.llm import fake
+
+    if where == "open":
+        monkeypatch.setattr(Path, "open", gone)
+    else:
+        # Only fake.py's view of `os`: the event loop and pytest keep the real one.
+        class _Os:
+            def __getattr__(self, name: str) -> object:
+                return gone if name == where else getattr(os, name)
+
+        monkeypatch.setattr(fake, "os", _Os())
+
+    with pytest.raises(LLMError) as raised:
+        await ReplayLLMClient(folder).extract(request)
+    assert raised.value.code == "llm_replay_miss"
+    assert "SECRET-CUSTOMER-FOLDER" not in str(raised.value)
+    assert raised.value.__cause__ is None
+
+
+async def test_a_symlinked_cassette_is_a_miss(tmp_path: Path) -> None:
+    request = make_request()
+    elsewhere = tmp_path / "elsewhere"
+    await RecordingLLMClient(adapter(lambda _r: ok_response()), elsewhere).extract(request)
+    folder = tmp_path / "case"
+    folder.mkdir()
+    try:
+        cassette_path(folder, request).symlink_to(cassette_path(elsewhere, request))
+    except OSError:
+        pytest.skip("this account cannot create symlinks")
+
+    with pytest.raises(LLMError) as raised:
+        await ReplayLLMClient(folder).extract(request)
+    assert raised.value.code == "llm_replay_miss"
+
+
+async def test_a_cassette_swapped_after_it_was_opened_is_a_miss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The path now names another file (e.g. a symlink put in place after the checks):
+    # its lstat no longer matches the open handle, so the bytes are never used.
+    request = make_request()
+    await RecordingLLMClient(adapter(lambda _r: ok_response()), tmp_path).extract(request)
+    other = tmp_path / "other.bin"
+    other.write_bytes(b"x")
+    from app.llm import fake
+
+    class _Os:
+        def __getattr__(self, name: str) -> object:
+            if name == "lstat":
+                return lambda _path: os.lstat(other)
+            return getattr(os, name)
+
+    monkeypatch.setattr(fake, "os", _Os())
 
     with pytest.raises(LLMError) as raised:
         await ReplayLLMClient(tmp_path).extract(request)

@@ -7,14 +7,22 @@ Measures extraction accuracy on a fixed set of purchase orders. Plan and metrics
 ```
 evals/
   run.py            the runner: uv run python -m evals.run ...
+  cases.py          loads and validates a case; the fixture set hash
+  scoring.py        normalization, field outcomes, counts, per tag, warnings (PR 7)
+  align.py          line alignment (PR 7)
+  baseline.py       the baseline format (eval_baseline.v1) and the regression gate (PR 7)
+  recordings.py     the recording layout, run.json, the record guard (PR 7)
+  report.py         the console summary and the report files (PR 7)
   generate/         the fixture generator: uv run python -m evals.generate (PR 6)
   fixtures/<case>/  one directory per case
     source.<ext>    the document: pdf | png | jpg | xlsx | csv | eml (exactly one source.*)
     expected.json   ground truth; validates against extraction schema v1
     meta.json       synthetic: true, generator + seed, tags, input type, ... (see below)
   fixtures/private/ real POs, local only: gitignored, never committed
-  recordings/       recorded LLM answers that CI replays (from PR 9)
-  recordings/private/  recordings of private cases: gitignored, never committed
+  recordings/run.json             the settings the recording run used (from PR 9)
+  recordings/<case>/<fp>.json     a case's recorded LLM answers, one per request (from PR 9)
+  recordings/private/<case>/      recordings of private cases: gitignored, never committed
+  reports/          report files of each scored run: gitignored
   baseline.json     the committed reference scores (from PR 9)
 ```
 Case names are lowercase letters, digits, `-` and `_` (max 64 characters). The runner
@@ -26,17 +34,33 @@ prints case names, so a name must never carry customer data.
 in the root `.gitignore`, and a test checks that git ignores them.
 
 Private cases:
-- **What counts as private:** a case inside a `private` folder (any letter case). Also any
-  case when a part of the `--fixtures` path is named `private`, or when the case resolves
-  into `evals/fixtures/private/`, for example through a symlinked alias.
+- **What counts as private:** every case that is not public. A case is **public only**
+  when it resolves inside the committed `evals/fixtures/` and outside
+  `evals/fixtures/private/`, and no folder on its `--fixtures` path is named `private`
+  (any letter case). So a case inside a `private` folder, one that resolves into
+  `evals/fixtures/private/` (for example through a symlinked alias), and **any case of a
+  `--fixtures` folder elsewhere** (real POs in folders named after their customer, `sec`
+  review M) are private.
 - **Skipped by default:** `fixtures/private/` is only read with `--include-private`.
 - **Names never printed:** the runner only counts private cases.
 - **Recordings:** a private case looks for its recording only under `recordings/private/`,
   and a public case only outside it.
+- **No baseline:** `--include-private` (or any private case) with `--fail-on-regression` or
+  `--write-baseline` is a usage error (2): the baseline holds public cases only (Q-PR7-5).
+  Either flag with a `--fixtures` folder other than the committed `evals/fixtures` is a
+  usage error too.
+- **Reports:** a private case is `private-<n>`, with its outcomes only (no value), and its
+  only tag is `private`. It may have no `meta.json` (a real PO can't claim
+  `synthetic: true`); it is then scored with nothing excluded.
 
-**Symlinks are not followed.** Symlinked case directories are skipped. A case's directory,
-its `source.*` and its `expected.json` must resolve inside the fixtures root, or the case
-is invalid (21). The link target is never printed.
+**Symlinks are not followed.** Symlinked case directories and Windows junctions are
+skipped, and so are recording folders that are links. A case's directory, its `source.*`,
+its `expected.json` and its `meta.json` must resolve inside the fixtures root, or the case
+is invalid (21). The link target is never printed. A cassette is read only if it is a plain
+file (not a symlink, not a hard link) directly in its case folder, reached through no
+linked folder, and at most 2 MiB; `run.json` only if it is a plain file of at most 64 KiB;
+`expected.json`, `meta.json` and `baseline.json` are refused over 5 MiB. Each is read
+once with its cap, and a file that vanishes is refused with a fixed message.
 
 ## Generating the fixtures (PR 6)
 ```powershell
@@ -92,7 +116,7 @@ Validated by `generate/meta.py` (`CaseMeta`, unknown keys refused):
 | `known_gap` | follow-up ids (`M1-SHEET-TAIL`) whose effect the case shows: PR 5 is expected to differ from the truth there |
 | `known_gap_raw_texts` | the `raw_text` of each extra line the known gap makes the pipeline add (e.g. `Subtotal page 1 \| 27120.7`); only with a `known_gap` |
 
-**How PR 7 must use this** (dev M2): score against `expected.json` minus the `not_scored` paths; a predicted line whose `raw_text` is in `known_gap_raw_texts` is a known-gap line: it is scored and reported (as an extra line, per tag and in its own count), but it is **excluded from the regression gate**, so fixing or worsening a known gap never passes or fails `--fail-on-regression` by itself. Compare the predicted warnings with `expected_extraction_warnings` and report the difference. Report every metric per tag (`meta.tags`).
+**How the runner uses this** (dev M2, built in PR 7): it scores against `expected.json` minus the `not_scored` paths; a predicted line whose `raw_text` is in `known_gap_raw_texts` is a known-gap line: it is taken out before alignment and reported (per tag and in its own count), but it is **excluded from the regression gate**, so fixing or worsening a known gap never passes or fails `--fail-on-regression` by itself. The predicted warnings are compared with `expected_extraction_warnings`, the parser's with `expected_input_warnings` (reported, never gated). Every metric is reported per tag (`meta.tags`). See "Scoring" below.
 
 ## Truth conventions
 `expected.json` is what the document says, validated as `po_extraction.v1`:
@@ -323,28 +347,102 @@ Generator notes:
 ```powershell
 cd apps/api
 uv run python -m evals.run --replay --fail-on-regression   # what CI runs: no key, no network
-uv run python -m evals.run --live                          # your key in $env:LLM_API_KEY (PR 9)
+uv run python -m evals.run --replay                        # score and report, no gate (local)
+uv run python -m evals.run --replay --write-baseline       # score, then write evals/baseline.json
+uv run python -m evals.run --live                          # your key in $env:LLM_API_KEY (PR 8)
 ```
-Options: exactly one of `--replay` / `--live`; `--fail-on-regression`; `--fixtures DIR`
-(default `evals/fixtures`); `--include-private`.
+Options: exactly one of `--replay` / `--live`; `--fail-on-regression` or `--write-baseline`
+(not both); `--fixtures DIR` (default `evals/fixtures`); `--include-private` (never with
+`--fail-on-regression` or `--write-baseline`).
+
+A replay parses every `source.*` in the worker's child process (`parse_isolated`), runs the
+same dispatch the worker uses (`app/extraction/pipeline.py`: a sheet goes to the column
+mapping, anything else to `extract_po`) with `ReplayLLMClient`, and scores the result.
+It opens no socket and never builds the provider adapter. A scored run prints a summary
+on stdout and writes `reports/<utc>-extract_po-v1-<model>.json` and `.md`.
+
+## Recordings
+Owner decision Q-PR7-6 (instead of `recordings/<prompt_version>/<model>/`):
+- `recordings/<case>/<fingerprint>.json` is one recorded answer (a cassette, `app/llm/fake.py`:
+  the model's output, usage, model, latency, provider request id; never the prompt, a
+  header or the key). `<fingerprint>` is `StructuredRequest.fingerprint()`: prompt version,
+  schema hash, model, effort, max tokens, the full system text and the content (images by
+  hash). Any change to one of them is a miss. A schema retry is its own request and has its
+  own cassette, if the recording run made one.
+- `recordings/run.json` is the settings the recording run used; replay reads its models
+  from here, never from the environment, so CI needs no variable:
+  ```json
+  {"recordings_version": 1,
+   "extraction": {"model": "...", "max_output_tokens": 16000, "effort": "medium"},
+   "mapping": {"model": "...", "max_output_tokens": 4000, "effort": null}}
+  ```
+- **Only synthetic cases are recorded where git sees them** (Follow-up M1-REC):
+  `recordings.check_recordable(case, meta, cassette)` uses the runner's own roots
+  (`run.FIXTURES_DIR`, `run.RECORDINGS_DIR`), never paths from its caller. It refuses a
+  cassette that is not directly in the case's own folder (`recordings/<case>/`, or
+  `recordings/private/<case>/` for a private case), any symlink or junction below
+  `recordings/` on the way there, and a public case without
+  `synthetic: true` or outside the committed `fixtures/` (or inside `fixtures/private/`).
+  The `--record` flag (PR 8) must call it before every write.
+
+## Scoring
+ADR 0015 has the rules and their reasons; in short:
+- **Normalization**: whitespace collapsed everywhere; names, terms, notes, address parts and
+  raw dates case-insensitive; `description` and address `raw_text` also
+  punctuation-folded; part numbers and the PO number exact; `uom` upper-cased; codes
+  exact; dates ISO; `qty`, `price_per`, `line_no`, `page` exact; `unit_price` within 0.005,
+  `extended_price` and `order_total` within 0.01.
+- **Outcomes**: correct, wrong, missed, invented, correct_null, not_compared. A failed
+  extraction counts every expected value as missed and `document_type` as wrong. A null
+  truth with nothing to compare it with (a failed extraction, or an expected line no
+  predicted line matched) is `not_compared`: still a null truth, never a correct null.
+- **Alignment**: known-gap lines out first, then unique `line_no` pairs, then an optimal
+  assignment on part number + description + qty; a pair needs a similarity of 1.0 (a shared
+  part number, the same description, or most of it with the same qty), and the most pairs
+  win before the highest total. Last, leftover lines sharing a unique `line_no` pair when
+  their similarity is at least 0.5 and each is the other's single best leftover (an
+  OCR-damaged line). `not_scored` never changes the alignment.
+- **Headline metrics (gated)**: header accuracy, line field accuracy (both over non-null
+  truths only, Q8), line F1 without known-gap lines, `document_type` accuracy.
+  **Gated counts**: invented values, extra lines (not known gaps).
+- **Reported only**: correct-null rate, line precision / recall, F1 with known-gap lines,
+  per-field precision / recall, raw_text grounded rate (text inputs), warnings and input
+  warnings vs the meta, failed extractions, calls, latency, cost. Every metric per tag.
+
+## Baseline
+`baseline.json` (`eval_baseline.v1`, `evals/baseline.py`) holds counts only: versions
+(baseline, scoring, schema), the prompts with their SHA-256, the models from `run.json`,
+the fixture set hash (every case's name and the SHA-256 of its `source.*`, `expected.json`
+and `meta.json`), the case count, the UTC time, the mode, the headline numerators and
+denominators, the line counts (expected, matched, extra, known gap), the invented and
+correct-null ratios, failed cases, calls, latency and cost. No rate, no value, no case
+name, no private case. **PR 9 commits it**: its existence ends the `m1/engine` evals
+exception.
+
+`--fail-on-regression` fails (40) when a headline metric drops by more than 0.5 percentage
+points, or the invented count or the extra line count rises. When only `expected.json` /
+`meta.json` change and the recordings still match, `--replay --write-baseline` produces the
+new baseline, reviewed in the PR diff (Q-PR7-11); a prompt or model change needs a live run.
 
 ## Exit codes
-The runner never passes silently (owner rule, M1 PR 0b). Until scoring (PR 7) and the
-baseline (PR 9) exist, **every run exits non-zero**. It writes one line to stderr, with no
-document content, key values or private case names. The checks run in this order:
+The runner never passes silently (owner rule, M1 PR 0b): **0 only after a scored replay**
+of every case, and with `--fail-on-regression` only against a usable baseline with no
+regression. Every failure writes one line to stderr, with no document content, field
+values, key values or private case names. The checks run in this order:
 
 | Code | Meaning |
 |---|---|
-| 2 | Bad usage, or `--help` (no exit 0 in this PR) |
+| 2 | Bad usage, or `--help`; `--write-baseline` with `--fail-on-regression`; `--include-private` (or any private case, e.g. a `--fixtures` path through a `private` folder) with either; either with a `--fixtures` folder other than the committed `evals/fixtures` |
 | 10 | `--live` without a non-empty `LLM_API_KEY` |
-| 11 | `--live` with a key: not implemented until PR 9 (no network call is made) |
+| 11 | `--live` with a key: not implemented until PR 8 (no network call is made) |
 | 20 | No fixture cases found (what CI saw until PR 6) |
-| 21 | A case is invalid: unsafe name, missing `expected.json`, not exactly one `source.*`, or a path resolving outside the fixtures root |
-| 22 | A case has no recording (what CI sees from PR 6 until PR 9). For now, a recording is a file named `<case>.<ext>` (exact stem); PR 2/7 define the real key. Private cases need it under `recordings/private/`, public cases outside it |
-| 23 | No `baseline.json` |
-| 30 | Everything is present, but scoring is not implemented (PR 7) |
+| 21 | A case is invalid: unsafe name, missing `expected.json`, not exactly one `source.*`, a path resolving outside the fixtures root, an `expected.json` or `meta.json` that doesn't validate (a public case needs its `meta.json`), or, during the replay, a source that doesn't parse |
+| 22 | A recording is missing: a case without its folder (what CI sees from PR 6 until PR 9; private cases need `recordings/private/<case>/`), no usable `recordings/run.json`, or, during the replay, a request with no cassette (the cases are listed) |
+| 23 | `--fail-on-regression` and no `baseline.json` |
+| 24 | `--fail-on-regression` and the baseline is unusable: malformed, another `baseline_version`, `scoring_version` or `schema_version`, or another fixture set |
+| 40 | `--fail-on-regression` and a regression against the baseline (the metrics are named) |
 
-From PR 7 on, 0 means a scored replay with no regression against the baseline.
+Code 30 ("scoring not implemented") is gone since PR 7.
 
 ## CI
 The `evals` job (`.github/workflows/ci.yml`) runs on pull requests that touch
