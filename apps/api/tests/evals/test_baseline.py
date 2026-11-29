@@ -281,3 +281,10 @@ def test_an_oversized_baseline_is_unusable_and_never_read(
 
     with pytest.raises(bl.BaselineError, match="too large"):
         bl.load(path)
+
+
+def test_the_baseline_f1_leaves_known_gap_lines_out() -> None:
+    # B8: the stored F1 is the gated one, like Counts.line_f1().
+    lines = bl.LineCounts(expected=10, matched=10, extra=0, known_gap=5)
+    assert lines.f1 == 1
+    assert bl.LineCounts(expected=10, matched=8, extra=2, known_gap=9).f1 == Fraction(16, 20)

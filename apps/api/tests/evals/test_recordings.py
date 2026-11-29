@@ -194,15 +194,19 @@ def test_a_symlinked_run_json_is_refused(tmp_path: Path) -> None:
 def test_a_junction_recording_folder_does_not_count(tmp_path: Path) -> None:
     import _winapi
 
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    (elsewhere / "a.json").write_text("{}", encoding="utf-8")
+    # Two targets: outside the recordings root, and another case's folder inside it
+    # (that one passes the "resolves inside the root" check: only is_junction stops it).
     root = tmp_path / "recordings"
     root.mkdir()
-    _winapi.CreateJunction(str(elsewhere), str(root / _EMAIL))
-    assert (root / _EMAIL).is_junction()
+    for target in (tmp_path / "elsewhere", root / "other_case"):
+        target.mkdir(parents=True)
+        (target / "a.json").write_text("{}", encoding="utf-8")
+        link = root / _EMAIL
+        _winapi.CreateJunction(str(target), str(link))
+        assert link.is_junction()
 
-    assert not recordings.has_recording(root, _public(_EMAIL))
+        assert not recordings.has_recording(root, _public(_EMAIL))
+        link.rmdir()  # removes the junction only
 
 
 # --- the record guard (M1-REC) -------------------------------------------------------------

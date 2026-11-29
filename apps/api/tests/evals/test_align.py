@@ -384,3 +384,13 @@ def test_the_row_cap_stays_fast_by_line_number_and_by_the_greedy_pass() -> None:
     n = len(unnumbered)
     assert result.pairs == tuple((i, n - 1 - i) for i in range(n))
     assert time.perf_counter() - started < 45
+
+
+def test_a_tie_for_best_partner_never_uses_the_fallback() -> None:
+    # Two leftover lines are equally like the expected one: no single best partner, so
+    # the line number decides nothing (whichever order they come in).
+    truth = builders.line(4, customer_part_number=None, description="Blue nylon rope 50 ft")
+    other = builders.line(9, customer_part_number=None, description="Blue nylon rope 50ft")
+    numbered = {**other, "line_no": 4}
+    for predicted in (_lines(other, numbered), _lines(numbered, other)):
+        assert align(_lines(truth), predicted).pairs == ()
