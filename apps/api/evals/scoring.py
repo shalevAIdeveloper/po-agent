@@ -26,12 +26,14 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 from fractions import Fraction
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Final, Literal
 
 from pydantic import BaseModel
 
 from app.extraction.schema import PurchaseOrderExtraction
-from evals.align import Alignment
+
+if TYPE_CHECKING:
+    from evals.align import Alignment
 
 SCORING_VERSION: Final = "eval_scoring.v1"
 
