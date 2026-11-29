@@ -3,12 +3,13 @@
 import itertools
 import random
 import time
+from decimal import Decimal
 from typing import Any
 
 from app.extraction.schema import PurchaseOrderLine
 from evals import align as alignment
 from evals import scoring
-from evals.align import SIMILARITY_THRESHOLD, align, similarity
+from evals.align import SIMILARITY_THRESHOLD, align, optimal_pairs, similarity
 from evals.scoring import NotScored
 from tests.evals import builders
 
@@ -144,9 +145,133 @@ def test_part_number_or_description_alone_is_enough_but_qty_alone_is_not() -> No
     assert similarity(base, by_part) >= SIMILARITY_THRESHOLD
     assert similarity(base, by_text) >= SIMILARITY_THRESHOLD
     assert similarity(base, by_qty) < SIMILARITY_THRESHOLD
-    # A part number in the other part-number field still counts for alignment.
-    moved = base.model_copy(update={"customer_part_number": None, "vendor_part_number": "AB-1"})
-    assert similarity(base, moved) >= 1
+    # A part number in the other part-number field still counts for alignment (the
+    # description and qty differ, so only the part number can carry the pair).
+    moved = base.model_copy(
+        update={
+            "customer_part_number": None,
+            "vendor_part_number": "AB-1",
+            "description": "Unrelated words",
+            "qty": Decimal("7"),
+        }
+    )
+    assert similarity(base, moved) == 1.0
+    vendor = base.model_copy(update={"customer_part_number": None, "vendor_part_number": "V-1"})
+    assert similarity(vendor, moved.model_copy(update={"vendor_part_number": "V-1"})) == 1.0
+
+
+def test_the_same_qty_lifts_a_three_quarter_description_overlap_to_a_pair() -> None:
+    # Jaccard 0.75 ({hex, bolt, zinc} of {hex, bolt, zinc, plated}); QTY_WEIGHT adds 0.25.
+    truth = builders.line(None, customer_part_number=None, description="Hex bolt zinc plated")
+    same_qty = builders.line(None, customer_part_number=None, description="Hex bolt zinc")
+    other_qty = {**same_qty, "qty": "3"}
+
+    assert align(_lines(truth), _lines(same_qty)).pairs == ((0, 0),)
+    assert align(_lines(truth), _lines(other_qty)).pairs == ()
+
+
+def test_two_pairs_beat_one_stronger_pair() -> None:
+    # dev L1: [[2.25, 1.0], [1.0, 0.0]] keeps (0, 1) and (1, 0), not (0, 0) alone.
+    assert optimal_pairs([[2.25, 1.0], [1.0, 0.0]], [0, 1], [0, 1]) == [(0, 1), (1, 0)]
+    assert optimal_pairs([[1.0, 2.25], [0.0, 1.0]], [0, 1], [0, 1]) == [(0, 0), (1, 1)]
+    assert optimal_pairs([[2.25], [1.0]], [0, 1], [0]) == [(0, 0)]
+
+
+def test_lines_with_that_score_matrix_align_into_two_pairs() -> None:
+    # The same matrix from real lines, under HUNGARIAN_MAX: a greedy pass would take the
+    # 2.25 pair first and leave one line on each side unmatched.
+    e0 = builders.line(None, customer_part_number="AB-1", description="alpha beta")
+    e1 = builders.line(None, customer_part_number="CD-2", description="gamma", qty="5")
+    p0 = builders.line(
+        None, customer_part_number="AB-1", vendor_part_number="CD-2", description="alpha beta"
+    )
+    p1 = builders.line(None, customer_part_number="AB-1", description="delta", qty="7")
+    expected, predicted = _lines(e0, e1), _lines(p0, p1)
+    assert [[similarity(e, p) for p in predicted] for e in expected] == [[2.25, 1.0], [1.0, 0.0]]
+
+    assert align(expected, predicted).pairs == ((0, 1), (1, 0))
+
+
+# --- step 4: the line-number fallback (owner decision, dev review M1) ----------------------
+
+
+def test_an_ocr_damaged_line_pairs_by_its_unique_line_number() -> None:
+    truth = builders.line(4, customer_part_number=None, description="Blue nylon rope 50 ft")
+    ocr = builders.line(4, customer_part_number=None, description="Blue nylon rope 50ft")
+    expected = _lines(builders.line(1), builders.line(2), truth)
+    predicted = _lines(builders.line(1), builders.line(2), ocr)
+    assert similarity(expected[2], predicted[2]) >= alignment.FALLBACK_THRESHOLD
+    assert similarity(expected[2], predicted[2]) < SIMILARITY_THRESHOLD
+
+    assert align(expected, predicted).pairs == ((0, 0), (1, 1), (2, 2))
+
+
+def test_a_comment_with_a_dropped_word_pairs_by_its_line_number() -> None:
+    truth = builders.line(
+        3,
+        line_type="comment",
+        customer_part_number=None,
+        qty=None,
+        description="Call before delivery please",
+    )
+    read = {**truth, "description": "Call before delivery"}
+    charge = builders.line(
+        9,
+        line_type="charge",
+        customer_part_number=None,
+        qty="1",
+        description="Freight and handling charge",
+    )
+    charge_read = {**charge, "description": "Freight handling charge"}
+
+    assert align(_lines(truth, charge), _lines(read, charge_read)).pairs == ((0, 0), (1, 1))
+
+
+def test_the_fallback_needs_mutual_best_partners() -> None:
+    # Both predicted lines are like the expected one; the one with its line number is not
+    # its single best partner, so nothing pairs by line number.
+    truth = builders.line(4, customer_part_number=None, description="Blue nylon rope 50 ft")
+    numbered = builders.line(4, customer_part_number=None, description="Blue nylon rope 50ft")
+    better = builders.line(
+        8, customer_part_number=None, qty="9", description="Blue nylon rope 50 ft coil"
+    )
+    result = align(_lines(truth), _lines(numbered, better))
+    assert similarity(*_lines(truth, better)) > similarity(*_lines(truth, numbered))
+    assert (0, 0) not in result.pairs
+
+
+def test_a_duplicate_line_number_never_uses_the_fallback() -> None:
+    other = builders.line(5, customer_part_number=None, description="Steel chain 10 ft", qty="9")
+    truth = builders.line(5, customer_part_number=None, description="Blue nylon rope 50 ft")
+    ocr = builders.line(5, customer_part_number=None, description="Blue nylon rope 50ft")
+
+    result = align(_lines(other, truth), _lines(ocr))
+
+    assert result.pairs == ()
+    assert result.missed == (0, 1)
+    # The same lines with unique numbers do pair.
+    assert align(_lines(truth), _lines(ocr)).pairs == ((0, 0),)
+
+
+def test_a_shifted_numbering_is_still_rejected_by_the_fallback() -> None:
+    # Numbered from 2, and a line the model dropped: each true partner scores higher and
+    # is taken by content; the line-number neighbours ("Widget 1" / "Widget 2", 0.58)
+    # are over the fallback threshold but never pair.
+    expected = _lines(*(builders.line(n, customer_part_number=None) for n in (1, 2, 3, 4)))
+    predicted = _lines(
+        *(
+            builders.line(n + 1, customer_part_number=None, description=f"Widget {n}")
+            for n in (1, 2, 4)
+        )
+    )
+    neighbour = similarity(expected[1], predicted[0])  # both line_no 2
+    assert alignment.FALLBACK_THRESHOLD <= neighbour < SIMILARITY_THRESHOLD
+
+    result = align(expected, predicted)
+
+    assert result.pairs == ((0, 0), (1, 1), (3, 2))
+    assert result.missed == (2,)  # line 3 stays missed: predicted line_no 3 is Widget 2
+    assert result.extra == ()
 
 
 def test_neighbouring_lines_of_one_order_never_pair() -> None:

@@ -7,9 +7,15 @@ In this order (docs/plans/m1-pr7.md, owner decision Q-PR7-3):
 2. Line numbers: a non-null `line_no` that is unique on both sides pairs its two lines,
    but only if their similarity reaches the threshold, so a shifted numbering can't
    misalign everything.
-3. The rest by optimal assignment (Hungarian, no scipy) on the similarity, position as
-   the tie-break; pairs under the threshold stay unmatched. Above `HUNGARIAN_MAX` lines
-   left on a side, a deterministic greedy pass replaces it (worst case 2,000 rows).
+3. The rest by optimal assignment (Hungarian, no scipy): the most pairs at or above the
+   threshold first, the highest total similarity next, position as the tie-break. Above
+   `HUNGARIAN_MAX` lines left on a side, a deterministic greedy pass replaces it (worst
+   case 2,000 rows).
+4. Line-number fallback (owner decision, dev review M1): leftover lines sharing a
+   `line_no` unique on both sides pair when their similarity is at least
+   `FALLBACK_THRESHOLD` and each is the other's single best leftover partner.
+
+`meta.not_scored` never changes the alignment: every field takes part in it.
 
 Similarity = part number (1 if any non-null part number of one line equals one of the
 other's, exact after trimming) + token Jaccard of the folded description (the `raw_text`
@@ -31,8 +37,12 @@ from evals.scoring import normalize_text
 # overlap of 0.75 or more with the same qty. Neighbouring lines of one order ("Widget 1",
 # "Widget 2", same qty) score about 0.6, so a shifted numbering never pairs them.
 SIMILARITY_THRESHOLD: Final = 1.0
+# Step 4 only: a shared unique line number plus mutual best partners (dev review M1).
+FALLBACK_THRESHOLD: Final = 0.5
 QTY_WEIGHT: Final = 0.25
 HUNGARIAN_MAX: Final = 200
+# Above any total of scores (each at most 2.25): a valid pair counts first, its score next.
+_PAIR_BONUS: Final = 10.0
 # Below the smallest difference two Jaccard scores of real lines can have.
 _POSITION_EPSILON: Final = 1e-7
 
@@ -127,46 +137,39 @@ def _hungarian(cost: list[list[float]]) -> list[int]:
     return assignment
 
 
-def _assign(
-    expected: Sequence[PurchaseOrderLine],
-    predicted: Sequence[PurchaseOrderLine],
-    left: list[int],
-    right: list[int],
+def optimal_pairs(
+    scores: list[list[float]], left: Sequence[int], right: Sequence[int]
 ) -> list[tuple[int, int]]:
-    if not left or not right:
+    """Pairs (a, b) of matrix indexes, every one at or above the threshold.
+
+    Optimal assignment (Hungarian) when both sides have at most `HUNGARIAN_MAX` lines, a
+    deterministic greedy pass above. A valid pair is worth `_PAIR_BONUS` plus its score
+    and an invalid one nothing, so the number of pairs comes first and the total score
+    second: two valid pairs always beat one stronger pair (dev L1), and the assignment
+    can't trade a valid pair for two invalid ones. Position (`left` / `right`: the line
+    indexes) breaks ties.
+    """
+    if not scores or not scores[0]:
         return []
-    # A pair under the threshold is worth nothing: the assignment can't trade a valid
-    # pair for two invalid ones that add up to more.
-    scores = [
-        [
-            s if (s := similarity(expected[i], predicted[j])) >= SIMILARITY_THRESHOLD else 0.0
-            for j in right
-        ]
-        for i in left
-    ]
 
-    def adjusted(a: int, b: int) -> float:
-        return scores[a][b] - _POSITION_EPSILON * abs(left[a] - right[b])
+    def value(a: int, b: int) -> float:
+        if scores[a][b] < SIMILARITY_THRESHOLD:
+            return 0.0
+        return _PAIR_BONUS + scores[a][b] - _POSITION_EPSILON * abs(left[a] - right[b])
 
+    rows, columns = len(scores), len(scores[0])
     pairs: list[tuple[int, int]] = []
-    if max(len(left), len(right)) <= HUNGARIAN_MAX:
-        transpose = len(left) > len(right)
-        if transpose:
-            cost = [[-adjusted(a, b) for a in range(len(left))] for b in range(len(right))]
-            for b, a in enumerate(_hungarian(cost)):
-                pairs.append((a, b))
+    if max(rows, columns) <= HUNGARIAN_MAX:
+        if rows > columns:
+            cost = [[-value(a, b) for a in range(rows)] for b in range(columns)]
+            pairs = [(a, b) for b, a in enumerate(_hungarian(cost))]
         else:
-            cost = [[-adjusted(a, b) for b in range(len(right))] for a in range(len(left))]
+            cost = [[-value(a, b) for b in range(columns)] for a in range(rows)]
             pairs = list(enumerate(_hungarian(cost)))
     else:
         candidates = sorted(
-            (
-                (a, b)
-                for a in range(len(left))
-                for b in range(len(right))
-                if scores[a][b] >= SIMILARITY_THRESHOLD
-            ),
-            key=lambda ab: (-adjusted(*ab), left[ab[0]], right[ab[1]]),
+            ((a, b) for a in range(rows) for b in range(columns) if value(a, b) > 0),
+            key=lambda ab: (-value(*ab), left[ab[0]], right[ab[1]]),
         )
         taken_a: set[int] = set()
         taken_b: set[int] = set()
@@ -175,7 +178,19 @@ def _assign(
                 taken_a.add(a)
                 taken_b.add(b)
                 pairs.append((a, b))
-    return [(left[a], right[b]) for a, b in pairs if scores[a][b] >= SIMILARITY_THRESHOLD]
+    return sorted((a, b) for a, b in pairs if scores[a][b] >= SIMILARITY_THRESHOLD)
+
+
+def _assign(
+    expected: Sequence[PurchaseOrderLine],
+    predicted: Sequence[PurchaseOrderLine],
+    left: list[int],
+    right: list[int],
+) -> list[tuple[int, int]]:
+    if not left or not right:
+        return []
+    scores = [[similarity(expected[i], predicted[j]) for j in right] for i in left]
+    return [(left[a], right[b]) for a, b in optimal_pairs(scores, left, right)]
 
 
 def _unique_line_numbers(lines: Sequence[PurchaseOrderLine], indexes: list[int]) -> dict[int, int]:
@@ -185,6 +200,44 @@ def _unique_line_numbers(lines: Sequence[PurchaseOrderLine], indexes: list[int])
         for i in indexes
         if (number := lines[i].line_no) is not None and found[number] == 1
     }
+
+
+def _line_number_fallback(
+    expected: Sequence[PurchaseOrderLine],
+    predicted: Sequence[PurchaseOrderLine],
+    numbers_left: dict[int, int],
+    numbers_right: dict[int, int],
+    left: list[int],
+    right: list[int],
+) -> list[tuple[int, int]]:
+    """Owner decision (dev review M1): leftover lines that share a `line_no` unique on
+    both sides pair when their similarity is at least `FALLBACK_THRESHOLD` and each is
+    the other's single best partner among the leftovers. This keeps an OCR'd line
+    ("50 ft" read as "50ft") or a comment with a dropped word, and still rejects a shifted
+    numbering: there the true partner scores higher and the assignment already took it."""
+    if not left or not right:
+        return []
+    scores = {(i, j): similarity(expected[i], predicted[j]) for i in left for j in right}
+
+    def single_best(candidates: list[tuple[float, int]]) -> int | None:
+        ranked = sorted(candidates, reverse=True)
+        if len(ranked) > 1 and ranked[0][0] == ranked[1][0]:
+            return None  # a tie: no single best partner
+        return ranked[0][1]
+
+    pairs = []
+    leftover_left, leftover_right = set(left), set(right)
+    for number, i in numbers_left.items():
+        j = numbers_right.get(number)
+        if i not in leftover_left or j is None or j not in leftover_right:
+            continue
+        if scores[(i, j)] < FALLBACK_THRESHOLD:
+            continue
+        best_for_i = single_best([(scores[(i, b)], b) for b in right])
+        best_for_j = single_best([(scores[(a, j)], a) for a in left])
+        if best_for_i == j and best_for_j == i:
+            pairs.append((i, j))
+    return pairs
 
 
 def align(
@@ -202,6 +255,7 @@ def align(
             known_gap.append(j)
         else:
             right.append(j)
+    candidates = list(right)
 
     left = list(range(len(expected)))
     pairs: list[tuple[int, int]] = []
@@ -214,18 +268,26 @@ def align(
             and similarity(expected[i], predicted[partner]) >= SIMILARITY_THRESHOLD
         ):
             pairs.append((i, partner))
-    paired_left = {i for i, _ in pairs}
-    paired_right = {j for _, j in pairs}
-    left = [i for i in left if i not in paired_left]
-    right = [j for j in right if j not in paired_right]
 
+    def leftovers() -> tuple[list[int], list[int]]:
+        paired_left = {i for i, _ in pairs}
+        paired_right = {j for _, j in pairs}
+        return (
+            [i for i in range(len(expected)) if i not in paired_left],
+            [j for j in candidates if j not in paired_right],
+        )
+
+    left, right = leftovers()
     pairs += _assign(expected, predicted, left, right)
+    left, right = leftovers()
+    pairs += _line_number_fallback(
+        expected, predicted, by_number_left, by_number_right, left, right
+    )
     pairs.sort()
-    matched_left = {i for i, _ in pairs}
-    matched_right = {j for _, j in pairs}
+    left, right = leftovers()
     return Alignment(
         pairs=tuple(pairs),
-        missed=tuple(i for i in range(len(expected)) if i not in matched_left),
-        extra=tuple(j for j in right if j not in matched_right),
+        missed=tuple(left),
+        extra=tuple(right),
         known_gap=tuple(known_gap),
     )
