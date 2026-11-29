@@ -2,7 +2,8 @@
 
 - **Console** (stdout): the metrics, per tag and the gate result. Counts and rates only:
   no field value, no case name (public or private), no warning detail.
-- **Files** `evals/reports/<utc>-extract_po-v1-<model>.json|md` (gitignored): every case
+- **Files** `evals/reports/<utc>-extract_po-v1-<model>.json|md` (gitignored; a live run's
+  is `<utc>-live-extract_po-v1-<model>`, M1 PR 8): every case
   with its outcome per field path, its line alignment and its warnings diff. Expected and
   predicted values appear only for public (synthetic) cases, for prompt work in PR 9. A
   private case is `private-<n>`, with its counts and per-path outcomes only.
@@ -17,7 +18,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from evals.scoring import (
     SCORING_VERSION,
@@ -45,6 +46,9 @@ class RunInfo:
     fixture_set_sha256: str
     gated: bool  # --fail-on-regression
     regressions: tuple[Regression, ...] = ()
+    mode: Literal["replay", "live"] = "replay"
+    # Live only: (spent, cap) in USD; the spend counts a failed call at its reserve.
+    budget: tuple[Decimal, Decimal] | None = None
 
 
 def percent(value: Fraction | None) -> str:
@@ -98,6 +102,9 @@ def summary(run: RunScore, info: RunInfo) -> str:
             f" | {percent(c.document_type_accuracy):>9} | {c.invented:>3}"
             f" | {c.lines_extra:>3} | {c.lines_known_gap:>3}"
         )
+    if info.budget is not None:
+        spent, cap = info.budget
+        lines.append(f"live budget: ${spent} spent of the ${cap} cap")
     lines.append(_gate_line(info))
     return "\n".join(lines) + "\n"
 
@@ -211,6 +218,10 @@ def to_json(run: RunScore, info: RunInfo) -> dict[str, Any]:
     return {
         "report_version": REPORT_VERSION,
         "created_at": info.created_at.isoformat().replace("+00:00", "Z"),
+        "mode": info.mode,
+        "budget": None
+        if info.budget is None
+        else {"spent_usd": format(info.budget[0], "f"), "cap_usd": format(info.budget[1], "f")},
         "scoring_version": SCORING_VERSION,
         "models": {"extraction": info.extraction_model, "mapping": info.mapping_model},
         "prompts": info.prompts,
@@ -243,7 +254,7 @@ def _md_cell(value: object) -> str:
 
 def to_markdown(run: RunScore, info: RunInfo) -> str:
     out = [
-        f"# Eval report {info.created_at.isoformat()}",
+        f"# Eval report {info.created_at.isoformat()} ({info.mode})",
         "",
         f"extract_po model `{info.extraction_model}`, map_columns model `{info.mapping_model}`",
         "",
@@ -284,7 +295,8 @@ def write(directory: Path, run: RunScore, info: RunInfo) -> tuple[Path, Path]:
     """`<utc>-extract_po-v1-<model>.json` and `.md` in `directory` (created if needed)."""
     directory.mkdir(parents=True, exist_ok=True)
     model = _UNSAFE_FILENAME.sub("_", info.extraction_model.lower())
-    stem = f"{info.created_at:%Y%m%dT%H%M%SZ}-extract_po-v1-{model}"
+    mode = "-live" if info.mode == "live" else ""
+    stem = f"{info.created_at:%Y%m%dT%H%M%SZ}{mode}-extract_po-v1-{model}"
     json_path, md_path = directory / f"{stem}.json", directory / f"{stem}.md"
     text = json.dumps(to_json(run, info), indent=2, ensure_ascii=False) + "\n"
     json_path.write_text(text, encoding="utf-8", newline="\n")

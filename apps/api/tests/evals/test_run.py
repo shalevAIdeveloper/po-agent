@@ -1,8 +1,11 @@
-"""The eval runner: a scored replay, and every other outcome fails with its own exit code.
+"""The eval runner: a scored run, and every other outcome fails with its own exit code.
 
 Owner rule (M1 PR 0b): never pass silently. Since PR 7 a run exits 0 only after a scored
 replay of every case (and, with --fail-on-regression, a usable baseline and no
-regression). The committed fixtures have no recordings until PR 9, so CI stops at 22.
+regression), or (PR 8) a scored live run that was confirmed, stayed in budget and, with
+--record, replays to the same score. The committed fixtures have no recordings until
+PR 9, so CI stops at 22. Live arms use an injected client (never the provider adapter);
+`tests/evals/test_live.py` drives the real adapter over a mock transport.
 """
 
 import itertools
@@ -16,8 +19,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import BaseModel
 
 from app.extraction.inputs import ParsedDocument, parse_document, run_parsers
+from app.llm.client import build_result
+from app.llm.errors import LLMError
+from app.llm.types import LLMResult, StructuredRequest
 from evals import recordings, run
 from tests.evals.replay_support import (
     RUN_SETTINGS,
@@ -25,6 +32,12 @@ from tests.evals.replay_support import (
     record,
     write_run_file,
 )
+
+# Kept before the autouse fixture replaces it: a live run needs an event loop, whose
+# self-pipe on Windows is a localhost socket pair (plan "Live-test guard").
+_REAL_SOCKET = socket.socket
+_EXTRACTION_MODEL = "claude-sonnet-5-5"
+_MAPPING_MODEL = "claude-haiku-5-5"
 
 _API_DIR = Path(__file__).resolve().parents[2]
 _REPO_ROOT = _API_DIR.parents[1]
@@ -261,7 +274,12 @@ def test_exit_codes_are_distinct_and_never_zero() -> None:
     assert set(_EXIT_CODES) == {
         "EXIT_USAGE",
         "EXIT_LIVE_CONFIG",
-        "EXIT_LIVE_NOT_IMPLEMENTED",
+        "EXIT_LIVE_NOT_CONFIRMED",
+        "EXIT_RECORD_PROMPT",
+        "EXIT_RECORD_REFUSED",
+        "EXIT_LIVE_BUDGET",
+        "EXIT_LIVE_PROVIDER",
+        "EXIT_RECORD_REPLAY",
         "EXIT_NO_FIXTURES",
         "EXIT_INVALID_FIXTURE",
         "EXIT_MISSING_RECORDINGS",
@@ -272,6 +290,7 @@ def test_exit_codes_are_distinct_and_never_zero() -> None:
     assert 0 not in _EXIT_CODES.values()
     assert len(set(_EXIT_CODES.values())) == len(_EXIT_CODES)
     assert (run.EXIT_BASELINE_UNUSABLE, run.EXIT_REGRESSION) == (24, 40)
+    assert set(_EXIT_CODES.values()) == {2, 10, 11, 12, 13, 14, 15, 16, 20, 21, 22, 23, 24, 40}
 
 
 # --- arguments -----------------------------------------------------------------------------
@@ -389,7 +408,60 @@ def test_a_case_outside_the_committed_fixtures_is_private(
     assert json.loads(text)["cases"][0]["case"] == "private-1"
 
 
-# --- live mode -----------------------------------------------------------------------------
+# --- live mode (M1 PR 8) ------------------------------------------------------------------
+
+
+class _Answers:
+    """Answers every request with the truth of the tmp email case (plus one invented
+    payment term), or raises `error`. Counts what reached it."""
+
+    provider = "fake"
+
+    def __init__(self, error: LLMError | None = None) -> None:
+        self.error = error
+        self.requests = 0
+
+    async def extract[T: BaseModel](self, request: StructuredRequest[T]) -> LLMResult[T]:
+        self.requests += 1
+        if self.error is not None:
+            raise self.error
+        return build_result(
+            request,
+            provider=self.provider,
+            model=request.model,
+            raw_output=json.dumps(_truth(payment_terms="Net 30")),
+            stop_reason="end_turn",
+            provider_request_id=None,
+            latency_ms=0,
+            input_tokens=10,
+            output_tokens=10,
+        )
+
+
+def _live_env(monkeypatch: pytest.MonkeyPatch, client: Any, key: str | None = _KEY_VALUE) -> None:
+    from app.llm import factory
+
+    if key is None:
+        monkeypatch.delenv("LLM_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("LLM_API_KEY", key)
+    monkeypatch.setenv("LLM_EXTRACTION_MODEL", _EXTRACTION_MODEL)
+    monkeypatch.setenv("LLM_MAPPING_MODEL", _MAPPING_MODEL)
+    monkeypatch.setattr(factory, "create_llm_client", lambda _settings: client)
+
+
+def _no_network(*_args: object, **_kwargs: object) -> None:
+    raise AssertionError("the eval runner must not open a network connection")
+
+
+def _event_loop_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The loop's own socket pair only: name resolution and connections stay blocked."""
+    monkeypatch.setattr(socket, "socket", _REAL_SOCKET)
+    monkeypatch.setattr(socket, "getaddrinfo", _no_network)
+    monkeypatch.setattr(socket, "create_connection", _no_network)
+
+
+_LIVE = ("--live", "--max-cost-usd", "5")
 
 
 @pytest.mark.parametrize("value", [None, "", "   "])
@@ -399,33 +471,28 @@ def test_live_without_a_key_fails(
     if value is not None:
         monkeypatch.setenv("LLM_API_KEY", value)
 
-    code, err = _main(capsys, "--live")
+    code, err = _main(capsys, *_LIVE)
 
     assert code == run.EXIT_LIVE_CONFIG
     assert "LLM_API_KEY" in err
     _assert_one_line(err)
 
 
-def test_live_with_a_key_is_not_implemented_and_calls_nothing(
+def test_live_without_yes_prints_the_plan_and_sends_nothing(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    from app.llm import factory
-    from app.llm.fake import FakeLLMClient
-
-    monkeypatch.setenv("LLM_API_KEY", _KEY_VALUE)
-    monkeypatch.setenv("LLM_EXTRACTION_MODEL", "claude-sonnet-5-5")
-    monkeypatch.setenv("LLM_MAPPING_MODEL", "claude-haiku-5-5")
-    monkeypatch.setattr(factory, "create_llm_client", lambda _s: FakeLLMClient())
+    client = _Answers()
+    _live_env(monkeypatch, client)
     fixtures = tmp_path / "fixtures"
     _case(fixtures, "clean_pdf")
     before = set(sys.modules)
 
-    code, err = _main(capsys, "--live", "--fixtures", str(fixtures))
+    code, out, err = _run(capsys, *_LIVE, "--fixtures", str(fixtures))
 
-    assert code == run.EXIT_LIVE_NOT_IMPLEMENTED
-    # Live and --record are wired in PR 8 (owner decision Q-PR7-8).
-    assert "live mode not implemented until PR 8" in err
-    _assert_one_line(err)
+    assert code == run.EXIT_LIVE_NOT_CONFIRMED
+    assert err == "evals: live run not confirmed: nothing was sent (--yes)\n"
+    assert out.startswith("evals: live plan: 1 case(s) (eml 1), 0 private\n")
+    assert client.requests == 0
     imported = set(sys.modules) - before
     assert not {m for m in imported if m.split(".")[0] in {"anthropic", "openai", "httpx"}}
 
@@ -434,9 +501,107 @@ def test_live_checks_come_before_fixture_checks(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     # No fixtures at all, but the missing key is reported first.
-    code, _ = _main(capsys, "--live", "--fixtures", str(tmp_path / "absent"))
+    code, _ = _main(capsys, *_LIVE, "--fixtures", str(tmp_path / "absent"))
 
     assert code == run.EXIT_LIVE_CONFIG
+
+
+def test_a_live_run_without_record_scores_and_leaves_the_recordings_absent(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    _event_loop_sockets(monkeypatch)
+    client = _Answers()
+    _live_env(monkeypatch, client)
+    fixtures = tmp_path / "fixtures"
+    _case(fixtures, "a_case")
+    _case(fixtures, "b_case")
+
+    code, out, err = _run(capsys, *_LIVE, "--yes", "--fixtures", str(fixtures))
+
+    assert (code, err) == (0, "")
+    assert client.requests == 2
+    assert "evals: 2 case(s) scored (0 private), 0 failed extraction(s)\n" in out
+    assert not run.RECORDINGS_DIR.exists()
+    assert not run.BASELINE_PATH.exists()
+    assert len(list(run.REPORTS_DIR.glob("*-live-extract_po-v1-claude-sonnet-5-5.json"))) == 1
+
+
+@pytest.mark.parametrize("record", [False, True])
+def test_a_provider_error_stops_the_live_run(
+    record: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    _event_loop_sockets(monkeypatch)
+    client = _Answers(error=LLMError("llm_auth", status_code=401))
+    _live_env(monkeypatch, client)
+    fixtures = tmp_path / "fixtures"
+    _case(fixtures, "a_case")
+    _case(fixtures, "b_case")
+
+    argv = [*_LIVE, "--yes", "--fixtures", str(fixtures)] + (["--record"] if record else [])
+    code, out, err = _run(capsys, *argv)
+
+    assert code == run.EXIT_LIVE_PROVIDER
+    # The failed call counts at its reserve (it may have been billed).
+    assert err.startswith(
+        "evals: live provider error llm_auth, the run stopped (0 of 2 case(s) done, $0."
+    )
+    assert err.endswith(" of $5 spent)\n")
+    assert client.requests == 1  # the run stopped: b_case was never sent
+    assert "scored" not in out
+    assert not run.REPORTS_DIR.exists()
+    # --record had written run.json only: the failed call left no cassette.
+    assert not (run.RECORDINGS_DIR / "a_case").exists()
+
+
+def test_case_selects_public_committed_cases_in_both_spellings(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    _event_loop_sockets(monkeypatch)
+    client = _Answers()
+    _live_env(monkeypatch, client)
+    for name in ("a_case", "b_case", "c_case"):
+        _case(run.FIXTURES_DIR, name)
+
+    # evals-live.yml passes `--case=NAME`, one argument each.
+    code, out, err = _run(capsys, *_LIVE, "--yes", "--case=c_case", "--case", "a_case")
+
+    assert (code, err) == (0, "")
+    assert client.requests == 2
+    assert out.startswith("evals: live plan: 2 case(s) (eml 2), 0 private\n")
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--case", "Acme Customer"],
+        ["--case", "absent_case"],
+        ["--case=private"],
+        ["--case", "a_case", "--include-private"],
+        ["--case", "a_case", "--fixtures", "elsewhere"],
+    ],
+)
+def test_case_never_names_anything_but_a_public_committed_case(
+    extra: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    client = _Answers()
+    _live_env(monkeypatch, client)
+    _case(run.FIXTURES_DIR, "a_case")
+    _case(run.FIXTURES_DIR / "private", "acme_po")
+
+    code, err = _main(capsys, *_LIVE, "--yes", *extra)
+
+    assert code == run.EXIT_USAGE
+    assert err in (
+        "evals: --case names no public committed case\n",
+        "evals: --case takes public committed cases only\n",
+    )
+    assert "Acme" not in err and "absent_case" not in err
+    assert client.requests == 0
 
 
 # --- replay mode: what must be present -----------------------------------------------------
@@ -924,10 +1089,31 @@ def _build_baseline(capsys: pytest.CaptureFixture[str], fixtures: Path, kind: st
         run.BASELINE_PATH.write_text(json.dumps(data), encoding="utf-8")
 
 
-def _passes(state: str, recorded: bool, baseline: str, argv: list[str]) -> bool:
+_LIVE_ARMS = [
+    # (extra arguments, scenario): scenario "plain" uses the answering client.
+    (["--live"], "plain"),  # no --max-cost-usd: usage
+    (["--live", "--max-cost-usd", "5"], "plain"),  # no --yes: 11
+    (["--live", "--max-cost-usd", "5", "--yes"], "plain"),
+    (["--live", "--max-cost-usd", "5", "--yes", "--record"], "plain"),
+    (["--live", "--max-cost-usd", "0.000001", "--yes"], "plain"),  # 14
+    (["--live", "--max-cost-usd", "5", "--yes"], "provider_error"),  # 15
+    (["--live", "--max-cost-usd", "5", "--yes", "--record"], "prompt_changed"),  # 12
+    (["--live", "--max-cost-usd", "5", "--yes", "--record"], "nondeterministic"),  # 16
+]
+
+
+def _passes(state: str, recorded: bool, baseline: str, argv: list[str], scenario: str) -> bool:
     private = "--include-private" in argv
     gated = "--fail-on-regression" in argv
-    if argv[0] != "--replay" or not recorded:
+    if argv[0] == "--live":
+        if gated or "--max-cost-usd" not in argv or "--yes" not in argv:
+            return False  # a usage error (Q-PR8-5, D3), or not confirmed (11)
+        if "0.000001" in argv or scenario != "plain":
+            return False  # over budget, a provider error, an unpinned prompt, a replay drift
+        if "--record" in argv and recorded:
+            return False  # the case folders exist already (13)
+        return state == "complete" or (state == "private_only" and private)
+    if not recorded:
         return False
     if private and gated:
         return False  # a usage error (Q-PR7-5)
@@ -936,15 +1122,61 @@ def _passes(state: str, recorded: bool, baseline: str, argv: list[str]) -> bool:
     return state == "complete" and (not gated or baseline == "matching")
 
 
-def test_only_a_scored_replay_that_passes_returns_zero(
+def _nondeterministic_parse(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every second parse of the same bytes gives other text: the request fingerprints
+    differ between the live run and its replay (risk R5)."""
+    import dataclasses
+
+    seen: set[bytes] = set()
+
+    def parse(data: bytes) -> ParsedDocument:
+        document = parse_document(data)
+        if data in seen and document.text is not None:
+            return dataclasses.replace(document, text=document.text + " ")
+        seen.add(data)
+        return document
+
+    monkeypatch.setattr(run, "parse_source", parse)
+
+
+def _run_live_arm(
+    capsys: pytest.CaptureFixture[str],
+    root: Path,
+    argv: list[str],
+    scenario: str,
+    key: str | None,
+    arm: int,
+) -> tuple[int, str]:
+    with pytest.MonkeyPatch.context() as patch:
+        _event_loop_sockets(patch)
+        _live_env(
+            patch,
+            _Answers(LLMError("llm_auth")) if scenario == "provider_error" else _Answers(),
+            key,
+        )
+        if "--record" in argv:
+            # A fresh copy of the layout's recordings: the arms never change the layout.
+            fresh = root / f"recordings-arm-{arm}"
+            if run.RECORDINGS_DIR.exists():
+                shutil.copytree(run.RECORDINGS_DIR, fresh)
+            patch.setattr(run, "RECORDINGS_DIR", fresh)
+        if scenario == "prompt_changed":
+            patch.setitem(recordings.RECORDING_PROMPTS, "extract_po/v1", "0" * 64)
+        if scenario == "nondeterministic":
+            _nondeterministic_parse(patch)
+        code, _, err = _run(capsys, *argv)
+    return code, err
+
+
+def test_only_a_scored_run_that_passes_returns_zero(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     # Every combination, in one test: each filesystem layout is built once (Windows file
-    # creation dominates), then every mode / key / flag combination runs against it.
+    # creation dominates), then every mode / key / flag combination runs against it. Live
+    # arms use an injected client; their recordings go to a fresh copy per arm.
     layouts = itertools.product(_FIXTURE_STATES, [False, True], _BASELINES)
-    flags = list(
+    replay_flags = list(
         itertools.product(
-            ["--replay", "--live"],
             _KEYS,
             [False, True],  # --include-private
             [False, True],  # --fail-on-regression
@@ -952,12 +1184,7 @@ def test_only_a_scored_replay_that_passes_returns_zero(
     )
     seen: set[int] = set()
     passed = 0
-    from app.llm import factory
-    from app.llm.fake import FakeLLMClient
-
-    monkeypatch.setattr(factory, "create_llm_client", lambda _s: FakeLLMClient())
-    monkeypatch.setenv("LLM_EXTRACTION_MODEL", "claude-sonnet-5-5")
-    monkeypatch.setenv("LLM_MAPPING_MODEL", "claude-haiku-5-5")
+    arm = 0
     for i, (state, recorded, baseline) in enumerate(layouts):
         root = tmp_path / str(i)
         root.mkdir()
@@ -973,19 +1200,32 @@ def test_only_a_scored_replay_that_passes_returns_zero(
                 _record(name, answer=_truth(payment_terms="Net 30"))
             _record("real_po", private=True)
         _build_baseline(capsys, fixtures, baseline)
-        for mode, key, private, regression in flags:
-            if key is None:
-                monkeypatch.delenv("LLM_API_KEY", raising=False)
+        arms: list[tuple[list[str], str, str | None]] = []
+        for key, private, regression in replay_flags:
+            extra = ["--include-private"] if private else []
+            extra += ["--fail-on-regression"] if regression else []
+            arms.append((["--replay", *extra], "plain", key))
+            arms.append((["--live", "--max-cost-usd", "5", *extra], "plain", key))
+        for live, scenario in _LIVE_ARMS:
+            for private, regression in itertools.product([False, True], [False, True]):
+                extra = ["--include-private"] if private else []
+                extra += ["--fail-on-regression"] if regression else []
+                arms.append(([*live, *extra], scenario, _KEY_VALUE))
+        for mode_argv, scenario, key in arms:
+            argv = [*mode_argv, "--fixtures", str(fixtures)]
+            if argv[0] == "--live":
+                arm += 1
+                code, err = _run_live_arm(capsys, root, argv, scenario, key, arm)
             else:
-                monkeypatch.setenv("LLM_API_KEY", key)
-            argv = [mode, "--fixtures", str(fixtures)]
-            argv += ["--include-private"] if private else []
-            argv += ["--fail-on-regression"] if regression else []
+                if key is None:
+                    monkeypatch.delenv("LLM_API_KEY", raising=False)
+                else:
+                    monkeypatch.setenv("LLM_API_KEY", key)
+                code, _, err = _run(capsys, *argv)
 
-            code, _, err = _run(capsys, *argv)
-
-            context = (state, recorded, baseline, argv, key is not None)
-            assert (code == 0) == _passes(state, recorded, baseline, argv), (context, err)
+            context = (state, recorded, baseline, argv, scenario, key is not None)
+            expected = _passes(state, recorded, baseline, argv, scenario)
+            assert (code == 0) == expected, (context, err)
             if code == 0:
                 assert err == "", context
                 passed += 1
@@ -993,6 +1233,8 @@ def test_only_a_scored_replay_that_passes_returns_zero(
                 assert code in _EXIT_CODES.values(), context
                 _assert_one_line(err)
             seen.add(code)
+        # A live run never writes the baseline or into the layout's own recordings.
+        assert (root / "recordings").exists() == recorded
 
     # The loop really reached every outcome.
     assert seen == {0, *_EXIT_CODES.values()}
