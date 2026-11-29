@@ -24,7 +24,7 @@ from app.llm import factory
 from app.llm.errors import LLMError
 from app.llm.fake import FakeLLMClient, FakeResponse
 from app.llm.providers import anthropic as anthropic_provider
-from evals import live, run
+from evals import live, recordings, run
 from tests.evals.replay_support import oracle_answer
 
 # Planted as LLM_API_KEY: it must never appear in any output, file or report.
@@ -503,3 +503,278 @@ async def test_a_failed_call_counts_its_reserve() -> None:
         await budget.extract(request)
 
     assert (budget.sent, budget.spent) == (1, live.reserve_usd(request))
+
+
+# --- --record end to end, over the real adapter and a mock transport (T7) ------------------
+
+# One case per kind of call: a PDF and an EML (extract_po), a CSV (map_columns).
+RECORDED = (PDF, EMAIL, SHEET)
+PRIVATE_NAME = "acme_customer_po"
+
+
+@pytest.fixture
+def three(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """A tmp copy of the three committed cases standing in for FIXTURES_DIR."""
+    from app.extraction.inputs import parse_document
+
+    root = tmp_path / "fixtures"
+    for name in RECORDED:
+        shutil.copytree(run.FIXTURES_DIR / name, root / name)
+    monkeypatch.setattr(run, "FIXTURES_DIR", root)
+    monkeypatch.setattr(run, "parse_source", parse_document)
+    return root
+
+
+class Provider:
+    """The mock transport's answers: the truth of the case the request is about, found
+    by the PO number in the request's document text (the CSV's is its mapping call)."""
+
+    def __init__(self) -> None:
+        self.requests: list[httpx2.Request] = []
+        self.by_po = {
+            json.loads((run.FIXTURES_DIR / name / "expected.json").read_text(encoding="utf-8"))[
+                "header"
+            ]["customer_po_number"]: name
+            for name in (PDF, EMAIL)
+        }
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        from tests.llm.helpers import message_body
+
+        self.requests.append(request)
+        body = json.loads(request.content)
+        text = " ".join(
+            block.get("text", "")
+            for block in body["messages"][0]["content"]
+            if isinstance(block, dict)
+        )
+        if "<table_" in text:
+            name = SHEET
+        else:
+            (name,) = [n for po, n in self.by_po.items() if po in text]
+        return httpx2.Response(
+            200,
+            json=message_body(oracle_answer(name), model=body["model"]),
+            headers={"request-id": f"req_{name}"},
+        )
+
+
+def _tree(root: Path) -> list[str]:
+    if not root.exists():
+        return []
+    return sorted(p.relative_to(root).as_posix() for p in root.rglob("*"))
+
+
+def _every_output(out: str, err: str) -> str:
+    """stdout, stderr, the reports, the cassettes and run.json, as one text."""
+    texts = [out, err]
+    for folder in (run.REPORTS_DIR, run.RECORDINGS_DIR):
+        texts += [p.read_text(encoding="utf-8") for p in sorted(folder.rglob("*")) if p.is_file()]
+    return "\n".join(texts)
+
+
+def test_record_writes_cassettes_and_run_json_that_replay_to_the_live_score(
+    three: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mock_adapter: Callable[[Handler], list[Any]],
+) -> None:
+    set_live_env(monkeypatch)
+    provider = Provider()
+    built = mock_adapter(provider)
+
+    code, out, err = main(capsys, *LIVE, "--max-cost-usd", "5", "--yes", "--record")
+
+    assert (code, err) == (0, ""), err
+    assert len(built) == 1
+    assert len(provider.requests) == 3
+    # The marker is really the key the adapter sent, and it is nowhere else.
+    assert {r.headers["authorization"] for r in provider.requests} == {f"Bearer {KEY_MARKER}"}
+    assert KEY_MARKER not in _every_output(out, err)
+    tree = _tree(run.RECORDINGS_DIR)
+    assert [t for t in tree if "/" not in t] == sorted([*RECORDED, "run.json"])
+    assert all(len(list((run.RECORDINGS_DIR / n).glob("*.json"))) == 1 for n in RECORDED)
+    settings = recordings.read_run(run.RECORDINGS_DIR)
+    assert settings is not None
+    assert settings.prompts == recordings.RECORDING_PROMPTS
+    assert (settings.extraction.model, settings.mapping.model) == (EXTRACTION_MODEL, MAPPING_MODEL)
+    assert (settings.extraction.max_output_tokens, settings.extraction.effort) == (16000, "medium")
+    assert (settings.mapping.max_output_tokens, settings.mapping.effort) == (4000, None)
+    cassette = json.loads(next((run.RECORDINGS_DIR / EMAIL).glob("*.json")).read_text("utf-8"))
+    assert (cassette["provider"], cassette["provider_request_id"]) == ("anthropic", f"req_{EMAIL}")
+
+    # The same cassettes replay as CI would (no key, no adapter) to a full score.
+    monkeypatch.delenv("LLM_API_KEY")
+    monkeypatch.setattr(factory, "create_llm_client", _never)
+    code, out, err = main(capsys, "--replay")
+    assert (code, err) == (0, "")
+    assert "evals: 3 case(s) scored (0 private), 0 failed extraction(s)\n" in out
+    assert len(provider.requests) == 3
+
+
+def test_a_request_that_changes_between_record_and_replay_exits_16(
+    three: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mock_adapter: Callable[[Handler], list[Any]],
+) -> None:
+    import dataclasses
+
+    from app.extraction.inputs import parse_document
+
+    set_live_env(monkeypatch)
+    provider = Provider()
+    mock_adapter(provider)
+    # The EML parses to other text the second time: its replayed request has another
+    # fingerprint than the recorded one (a nondeterministic request, risk R5).
+    seen: set[bytes] = set()
+
+    def drifting(data: bytes) -> Any:
+        document = parse_document(data)
+        if data in seen and document.kind == "eml" and document.text is not None:
+            return dataclasses.replace(document, text=document.text + "\n")
+        seen.add(data)
+        return document
+
+    monkeypatch.setattr(run, "parse_source", drifting)
+
+    code, out, err = main(capsys, *LIVE, "--max-cost-usd", "5", "--yes", "--record")
+
+    assert code == run.EXIT_RECORD_REPLAY == 16
+    assert err == "evals: 1 recorded case(s) do not replay to the live score\n"
+    assert "3 case(s) scored" in out  # scored and reported before the check
+    assert len(provider.requests) == 3
+
+
+def test_an_unpinned_prompt_refuses_to_record_before_any_request(
+    three: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mock_adapter: Callable[[Handler], list[Any]],
+) -> None:
+    set_live_env(monkeypatch)
+    provider = Provider()
+    mock_adapter(provider)
+    # What a local, uncommitted prompt edit looks like to the runner.
+    monkeypatch.setitem(recordings.RECORDING_PROMPTS, "extract_po/v1", "f" * 64)
+
+    code, out, err = main(capsys, *LIVE, "--max-cost-usd", "5", "--yes", "--record")
+
+    assert code == run.EXIT_RECORD_PROMPT == 12
+    loaded = recordings.current_prompts()["extract_po/v1"]
+    assert err == (
+        "evals: --record needs the pinned prompts:"
+        f" extract_po/v1 loaded {loaded[:12]} pinned {'f' * 12}\n"
+    )
+    assert out == ""
+    assert provider.requests == []
+    assert not run.RECORDINGS_DIR.exists()
+
+
+def test_an_existing_case_folder_refuses_to_record_before_any_request(
+    three: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mock_adapter: Callable[[Handler], list[Any]],
+) -> None:
+    set_live_env(monkeypatch)
+    provider = Provider()
+    mock_adapter(provider)
+    (run.RECORDINGS_DIR / EMAIL).mkdir(parents=True)
+
+    code, _, err = main(capsys, *LIVE, "--max-cost-usd", "5", "--yes", "--record")
+
+    assert code == run.EXIT_RECORD_REFUSED == 13
+    assert err == (
+        "evals: 1 case(s) refused for recording (not a synthetic committed fixture,"
+        f" or the recording folder exists): {EMAIL}\n"
+    )
+    assert provider.requests == []
+    assert _tree(run.RECORDINGS_DIR) == [EMAIL]  # nothing written, not even run.json
+
+
+def test_a_run_json_with_other_settings_refuses_to_record(
+    three: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mock_adapter: Callable[[Handler], list[Any]],
+) -> None:
+    from tests.evals.replay_support import RUN_SETTINGS, write_run_file
+
+    set_live_env(monkeypatch)
+    provider = Provider()
+    mock_adapter(provider)
+    write_run_file(run.RECORDINGS_DIR, RUN_SETTINGS)  # other models
+
+    code, _, err = main(capsys, *LIVE, "--max-cost-usd", "5", "--yes", "--record")
+
+    assert code == 13
+    assert err == "evals: recording refused: recordings/run.json exists with other settings\n"
+    assert provider.requests == []
+
+
+def test_a_write_the_guard_refuses_stops_the_run_and_leaves_no_cassette(
+    three: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mock_adapter: Callable[[Handler], list[Any]],
+) -> None:
+    # The preflight passed, but the guard refuses at write time (it runs again there).
+    set_live_env(monkeypatch)
+    provider = Provider()
+    mock_adapter(provider)
+    real = recordings.check_recordable
+    probe = "0" * 64 + ".json"
+
+    def refuse_real_writes(case: Any, meta: Any, cassette: Path) -> None:
+        real(case, meta, cassette)
+        if cassette.name != probe:
+            raise recordings.RecordRefusedError(
+                "a public case needs a meta.json with synthetic: true"
+            )
+
+    monkeypatch.setattr(recordings, "check_recordable", refuse_real_writes)
+
+    code, out, err = main(capsys, *LIVE, "--max-cost-usd", "5", "--yes", "--record")
+
+    assert code == 13
+    assert err.startswith("evals: recording refused: a public case needs a meta.json")
+    assert len(provider.requests) == 1  # the first case's answer came back, then the stop
+    assert _tree(run.RECORDINGS_DIR) == ["run.json"]  # no case folder, no cassette
+    assert "scored" not in out
+
+
+def test_a_private_case_records_only_under_recordings_private(
+    three: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mock_adapter: Callable[[Handler], list[Any]],
+) -> None:
+    set_live_env(monkeypatch)
+    shutil.copytree(three / EMAIL, three / "private" / PRIVATE_NAME)
+    provider = Provider()
+    mock_adapter(provider)
+
+    code, out, err = main(
+        capsys, *LIVE, "--max-cost-usd", "5", "--yes", "--record", "--include-private"
+    )
+
+    assert (code, err) == (0, ""), err
+    assert len(provider.requests) == 4
+    tree = _tree(run.RECORDINGS_DIR)
+    assert [t for t in tree if "/" not in t] == sorted([*RECORDED, "private", "run.json"])
+    assert [t for t in tree if t.startswith("private/") and t.count("/") == 1] == [
+        f"private/{PRIVATE_NAME}"
+    ]
+    assert len(list((run.RECORDINGS_DIR / "private" / PRIVATE_NAME).glob("*.json"))) == 1
+    everything = _every_output(out, err)
+    assert PRIVATE_NAME not in out + err
+    assert KEY_MARKER not in everything
+    (report_file,) = run.REPORTS_DIR.glob("*.json")
+    assert PRIVATE_NAME not in report_file.read_text(encoding="utf-8")
+
+
+def test_the_live_runner_never_names_the_recording_client() -> None:
+    package = Path(run.__file__).resolve().parent
+    for name in ("run.py", "live.py"):
+        assert "RecordingLLMClient" not in (package / name).read_text(encoding="utf-8")
