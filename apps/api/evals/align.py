@@ -41,8 +41,8 @@ SIMILARITY_THRESHOLD: Final = 1.0
 FALLBACK_THRESHOLD: Final = 0.5
 QTY_WEIGHT: Final = 0.25
 HUNGARIAN_MAX: Final = 200
-# Above any total of scores (each at most 2.25): a valid pair counts first, its score next.
-_PAIR_BONUS: Final = 10.0
+# The highest similarity a pair can have: part number + Jaccard 1 + qty.
+MAX_SIMILARITY: Final = 2.0 + QTY_WEIGHT
 # Below the smallest difference two Jaccard scores of real lines can have.
 _POSITION_EPSILON: Final = 1e-7
 
@@ -143,21 +143,24 @@ def optimal_pairs(
     """Pairs (a, b) of matrix indexes, every one at or above the threshold.
 
     Optimal assignment (Hungarian) when both sides have at most `HUNGARIAN_MAX` lines, a
-    deterministic greedy pass above. A valid pair is worth `_PAIR_BONUS` plus its score
-    and an invalid one nothing, so the number of pairs comes first and the total score
-    second: two valid pairs always beat one stronger pair (dev L1), and the assignment
-    can't trade a valid pair for two invalid ones. Position (`left` / `right`: the line
-    indexes) breaks ties.
+    deterministic greedy pass above. A valid pair is worth a bonus plus its score and an
+    invalid one nothing. The bonus is above the largest total score any assignment of
+    the matrix can reach (`MAX_SIMILARITY` times the smaller side, plus 1), so one more
+    pair always beats any gain in total score: the number of pairs comes first and the
+    total score second (dev L1; a chain of 1.0 diagonal and 2.25 off-diagonal pairs
+    keeps every pair, dev delta 4), and the assignment can't trade a valid pair for two
+    invalid ones. Position (`left` / `right`: the line indexes) breaks ties.
     """
     if not scores or not scores[0]:
         return []
+    rows, columns = len(scores), len(scores[0])
+    bonus = MAX_SIMILARITY * min(rows, columns) + 1.0
 
     def value(a: int, b: int) -> float:
         if scores[a][b] < SIMILARITY_THRESHOLD:
             return 0.0
-        return _PAIR_BONUS + scores[a][b] - _POSITION_EPSILON * abs(left[a] - right[b])
+        return bonus + scores[a][b] - _POSITION_EPSILON * abs(left[a] - right[b])
 
-    rows, columns = len(scores), len(scores[0])
     pairs: list[tuple[int, int]] = []
     if max(rows, columns) <= HUNGARIAN_MAX:
         if rows > columns:

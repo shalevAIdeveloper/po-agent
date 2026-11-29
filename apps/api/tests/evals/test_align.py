@@ -9,7 +9,7 @@ from typing import Any
 from app.extraction.schema import PurchaseOrderLine
 from evals import align as alignment
 from evals import scoring
-from evals.align import SIMILARITY_THRESHOLD, align, optimal_pairs, similarity
+from evals.align import HUNGARIAN_MAX, SIMILARITY_THRESHOLD, align, optimal_pairs, similarity
 from evals.scoring import NotScored
 from tests.evals import builders
 
@@ -394,3 +394,58 @@ def test_a_tie_for_best_partner_never_uses_the_fallback() -> None:
     numbered = {**other, "line_no": 4}
     for predicted in (_lines(other, numbered), _lines(numbered, other)):
         assert align(_lines(truth), predicted).pairs == ()
+
+
+def _chain(n: int) -> list[list[float]]:
+    """s[i][i] = 1.0, s[i][i+1] = 2.25: all n diagonal pairs, or n - 1 stronger ones."""
+    scores = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        scores[i][i] = 1.0
+        if i + 1 < n:
+            scores[i][i + 1] = 2.25
+    return scores
+
+
+def test_a_chain_keeps_every_pair() -> None:
+    # dev delta 4: a fixed bonus of 10 kept 9 of 10 pairs here (9 x 12.25 > 10 x 11).
+    for n in (10, 20, HUNGARIAN_MAX):
+        indexes = list(range(n))
+        assert optimal_pairs(_chain(n), indexes, indexes) == [(i, i) for i in range(n)], n
+
+
+def test_the_position_tie_break_survives_the_bonus_at_200_lines() -> None:
+    # Equal scores everywhere: only the position term orders the pairs, even with the
+    # bonus at its largest (2.25 x 200 + 1).
+    n = HUNGARIAN_MAX
+    indexes = list(range(n))
+    assert optimal_pairs([[1.0] * n for _ in range(n)], indexes, indexes) == [
+        (i, i) for i in range(n)
+    ]
+
+
+def test_the_fallback_checks_mutual_best_from_the_predicted_side_too() -> None:
+    # F3: the predicted line carries E_a's unique line_no and E_a's best is that line,
+    # but the line is closer to E_b: no pair by line number.
+    e_a = builders.line(4, customer_part_number=None, qty="9", description="Blue nylon rope 50 ft")
+    e_b = builders.line(7, customer_part_number=None, description="Blue nylon rope 50 ft")
+    j = builders.line(4, customer_part_number=None, description="Blue nylon rope 50ft")
+    expected, predicted = _lines(e_a, e_b), _lines(j)
+    assert similarity(expected[0], predicted[0]) >= alignment.FALLBACK_THRESHOLD
+    assert similarity(expected[0], predicted[0]) < similarity(expected[1], predicted[0])
+
+    result = align(expected, predicted)
+
+    assert (0, 0) not in result.pairs
+    assert result.pairs == ()
+
+
+def test_a_line_number_pair_at_about_0_4_stays_unpaired() -> None:
+    # F1: under the fallback threshold of 0.5, even with the same unique line number.
+    truth = builders.line(
+        4, customer_part_number=None, qty="9", description="Blue nylon rope 50 ft coil"
+    )
+    read = builders.line(4, customer_part_number=None, description="Blue nylon rope 50ft")
+    expected, predicted = _lines(truth), _lines(read)
+    assert 0.25 < similarity(expected[0], predicted[0]) < alignment.FALLBACK_THRESHOLD
+
+    assert align(expected, predicted).pairs == ()
