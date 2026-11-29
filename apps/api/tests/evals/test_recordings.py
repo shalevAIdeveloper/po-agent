@@ -316,3 +316,66 @@ def test_git_ignores_private_cassettes() -> None:
     )
     assert proc.returncode == 0
     assert proc.stdout.strip() == path
+
+
+# --- links on the way to a recording (sec delta M) -----------------------------------------
+
+
+def _link(link: Path, target: Path, kind: str) -> None:
+    """A directory link: a junction (Windows) or a symlink (skipped where refused)."""
+    target.mkdir(parents=True, exist_ok=True)
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "junction":
+        if sys.platform != "win32":
+            pytest.skip("junctions are Windows only")
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+        return
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError:
+        pytest.skip("this account cannot create symlinks")
+
+
+_PRIVATE = Case("real_po", FIXTURES_DIR / "private" / "real_po", private=True)
+
+
+@pytest.mark.parametrize("kind", ["junction", "symlink"])
+@pytest.mark.parametrize("linked", ["case_folder", "private_folder"])
+def test_a_linked_private_folder_never_takes_a_recording(
+    kind: str, linked: str, roots: tuple[Path, Path]
+) -> None:
+    # recordings/private/<case> -> recordings/pub/<case>, or recordings/private ->
+    # recordings/pub: the resolved path is git-visible, the guard refuses it.
+    _, rec = roots
+    if linked == "case_folder":
+        _link(rec / "private" / "real_po", rec / "pub" / "real_po", kind)
+    else:
+        _link(rec / "private", rec / "pub", kind)
+    cassette = _cassette(rec, _PRIVATE)
+
+    with pytest.raises(recordings.RecordRefusedError, match="symlink or junction"):
+        recordings.check_recordable(_PRIVATE, None, cassette)
+    (cassette.parent).mkdir(parents=True, exist_ok=True)
+    cassette.write_text("{}", encoding="utf-8")
+    assert not recordings.has_recording(rec, _PRIVATE)
+
+
+@pytest.mark.parametrize("kind", ["junction", "symlink"])
+def test_a_linked_public_case_folder_never_takes_a_recording(
+    kind: str, roots: tuple[Path, Path]
+) -> None:
+    _, rec = roots
+    case = _public(_EMAIL)
+    _link(rec / _EMAIL, rec / "elsewhere_inside", kind)
+    with pytest.raises(recordings.RecordRefusedError, match="symlink or junction"):
+        recordings.check_recordable(case, builders.meta(), _cassette(rec, case))
+
+
+def test_linked_below_walks_every_part_under_the_root(tmp_path: Path) -> None:
+    root = tmp_path / "recordings"
+    (root / "private" / "a").mkdir(parents=True)
+    assert not recordings.linked_below(root, root / "private" / "a")
+    assert not recordings.linked_below(root, root / "private" / "missing" / "x.json")
+    assert recordings.linked_below(root, tmp_path / "elsewhere" / "a")

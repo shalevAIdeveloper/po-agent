@@ -10,6 +10,7 @@
 """
 
 import json
+import os
 from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -109,15 +110,57 @@ _OPTIONAL_STR_KEYS: Final = ("raw_output", "stop_reason", "provider_request_id")
 _INT_KEYS: Final = ("cassette_version", "latency_ms", "input_tokens", "output_tokens")
 
 
-def _load_cassette(path: Path) -> dict[str, Any] | None:
+class TooLargeError(Exception):
+    """A file is over the read cap (fixed text only)."""
+
+
+def read_capped(path: Path, limit: int) -> bytes:
+    """At most `limit` bytes of `path`, read once: no size check that a later write can
+    outrun (`sec` delta L). Raises `TooLargeError` above the cap, `OSError` as `open`."""
+    with path.open("rb") as file:
+        data = file.read(limit + 1)
+    if len(data) > limit:
+        raise TooLargeError("file over the read cap")
+    return data
+
+
+def _read_in_place(path: Path, directory: Path) -> bytes | None:
+    """The cassette's bytes if it is a plain, single-linked file directly in `directory`
+    and at most `MAX_CASSETTE_BYTES`, else None. Never raises: a file that vanishes or
+    can't be opened is a miss, never a traceback with its path (`sec` delta L).
+
+    The file is opened first, then checked through its open handle: not a hard link
+    (`st_nlink` 1, `sec` delta L) and still the file the path names (same inode as the
+    path's own `lstat`, so a swap to a symlink after the check is refused).
+    """
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        if path.resolve().parent != directory.resolve():
+            return None
+        with path.open("rb") as file:
+            opened = os.fstat(file.fileno())
+            named = os.lstat(path)
+            if opened.st_nlink != 1 or (opened.st_ino, opened.st_dev) != (
+                named.st_ino,
+                named.st_dev,
+            ):
+                return None
+            data = file.read(MAX_CASSETTE_BYTES + 1)
+    except OSError:
+        return None
+    return None if len(data) > MAX_CASSETTE_BYTES else data
+
+
+def _load_cassette(data: bytes) -> dict[str, Any] | None:
     """The cassette if it has exactly the expected keys and types, else None.
 
     Never raises with the file's content: a JSONDecodeError would carry the whole
     document (`sec` L4).
     """
     try:
-        cassette = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        cassette = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return None
     if not isinstance(cassette, dict) or set(cassette) != _CASSETTE_KEYS:
         return None
@@ -139,17 +182,18 @@ class ReplayLLMClient:
 
     async def extract[T: BaseModel](self, request: StructuredRequest[T]) -> LLMResult[T]:
         path = cassette_path(self._directory, request)
-        if not path.is_file():
+        try:
+            present = path.is_file() or path.is_symlink()
+        except OSError:
+            present = False
+        if not present:
             raise LLMError("llm_replay_miss")
-        if (
-            path.is_symlink()
-            or path.resolve().parent != self._directory.resolve()
-            or path.stat().st_size > MAX_CASSETTE_BYTES
-        ):
-            # A link out of the case folder, or a file no answer could be (`sec` L): never
-            # read, a miss like any other unusable cassette.
+        data = _read_in_place(path, self._directory)
+        if data is None:
+            # A link, a hard link, a file out of the case folder, one no answer could be,
+            # or one that vanished (`sec` L, delta L): never parsed, a miss.
             raise LLMError("llm_replay_miss", detail="cassette is not a plain file in place")
-        cassette = _load_cassette(path)
+        cassette = _load_cassette(data)
         if (
             cassette is None
             or cassette["cassette_version"] != CASSETTE_VERSION

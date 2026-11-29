@@ -56,21 +56,19 @@ def test_a_case_error_never_carries_the_file_content(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("name", ["expected.json", "meta.json"])
-def test_an_oversized_case_file_is_refused_unread(
+def test_an_oversized_case_file_is_refused_by_one_capped_read(
     name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (loaded,) = _copy(tmp_path, "pdf_grid_basic")
+    root = (tmp_path / "fixtures").resolve()
     size = (loaded.case.path / name).stat().st_size
+    # No whole-file read and no separate size check (`sec` delta L).
+    monkeypatch.setattr(Path, "read_bytes", lambda *_a, **_k: pytest.fail("whole-file read"))
+
     monkeypatch.setattr(cases, "MAX_JSON_BYTES", size - 1)
-    reads: list[str] = []
-    real = Path.read_bytes
-
-    def tracking(self: Path) -> bytes:
-        reads.append(self.name)
-        return real(self)
-
-    monkeypatch.setattr(Path, "read_bytes", tracking)
-
     with pytest.raises(cases.CaseFileError):
-        cases.load(loaded.case, (tmp_path / "fixtures").resolve())
-    assert name not in reads
+        cases.load(loaded.case, root)
+    monkeypatch.setattr(cases, "MAX_JSON_BYTES", size)
+    other = "meta.json" if name == "expected.json" else "expected.json"
+    if (loaded.case.path / other).stat().st_size <= size:
+        cases.load(loaded.case, root)  # exactly at the cap is fine

@@ -32,6 +32,7 @@ from app.extraction.column_mapping import PROMPT_VERSION as MAP_VERSION
 from app.extraction.extract import PROMPT_NAME as EXTRACT_PROMPT
 from app.extraction.extract import PROMPT_VERSION as EXTRACT_VERSION
 from app.extraction.schema import SCHEMA_VERSION
+from app.llm.fake import TooLargeError, read_capped
 from app.llm.prompts import load_prompt
 from evals.scoring import SCORING_VERSION, Counts, RunScore
 
@@ -180,10 +181,15 @@ def write(path: Path, baseline: Baseline) -> None:
 
 def load(path: Path) -> Baseline:
     try:
-        if path.stat().st_size > MAX_BASELINE_BYTES:
-            raise BaselineError("baseline is too large")
-        data: Any = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        # One read, capped (`sec` delta L): no size check a writer could outrun.
+        raw = read_capped(path, MAX_BASELINE_BYTES)
+    except TooLargeError:
+        raise BaselineError("baseline is too large") from None
+    except OSError:
+        raise BaselineError("baseline is not readable JSON") from None
+    try:
+        data: Any = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
         raise BaselineError("baseline is not readable JSON") from None
     if not isinstance(data, dict):
         raise BaselineError("baseline is malformed")

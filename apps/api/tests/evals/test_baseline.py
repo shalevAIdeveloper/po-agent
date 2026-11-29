@@ -277,10 +277,21 @@ def test_an_oversized_baseline_is_unusable_and_never_read(
     path = tmp_path / "baseline.json"
     bl.write(path, _baseline())
     monkeypatch.setattr(bl, "MAX_BASELINE_BYTES", path.stat().st_size - 1)
-    monkeypatch.setattr(Path, "read_text", lambda *_a, **_k: pytest.fail("read"))
+    monkeypatch.setattr(Path, "read_text", lambda *_a, **_k: pytest.fail("whole-file read"))
+    monkeypatch.setattr(Path, "read_bytes", lambda *_a, **_k: pytest.fail("whole-file read"))
 
     with pytest.raises(bl.BaselineError, match="too large"):
         bl.load(path)
+    monkeypatch.setattr(bl, "MAX_BASELINE_BYTES", path.stat().st_size)
+    assert bl.load(path) == _baseline()
+
+
+def test_a_baseline_that_vanishes_is_unusable_without_its_path(tmp_path: Path) -> None:
+    path = tmp_path / "SECRET-FOLDER" / "baseline.json"
+    with pytest.raises(bl.BaselineError) as caught:
+        bl.load(path)
+    assert "SECRET-FOLDER" not in str(caught.value)
+    assert caught.value.__cause__ is None
 
 
 def test_the_baseline_f1_leaves_known_gap_lines_out() -> None:

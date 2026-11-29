@@ -29,6 +29,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.extraction.extract import ExtractionSettings
 from app.extraction.pipeline import PipelineSettings
+from app.llm.fake import TooLargeError, read_capped
 from app.llm.types import Effort
 from evals.cases import Case
 from evals.generate.meta import CaseMeta
@@ -83,11 +84,28 @@ def case_dir(recordings: Path, case: Case) -> Path:
     return recordings / case.name
 
 
+def linked_below(root: Path, path: Path) -> bool:
+    """True if `path` isn't lexically under `root`, or if any existing part of it below
+    `root` (`recordings/private`, `recordings/private/<case>`, ...) is a symlink or a
+    junction: a link could steer a read or a write somewhere else (`sec` delta M)."""
+    try:
+        parts = path.relative_to(root).parts
+    except ValueError:
+        return True
+    current = root
+    for part in parts:
+        current = current / part
+        if current.is_symlink() or current.is_junction():
+            return True
+    return False
+
+
 def has_recording(recordings: Path, case: Case) -> bool:
     """A cheap check before parsing: the case's folder is a real directory inside the
-    recordings root (not a symlink or a junction) and holds at least one cassette."""
+    recordings root, reached through no symlink or junction, and holds at least one
+    cassette."""
     folder = case_dir(recordings, case)
-    if not folder.is_dir() or folder.is_symlink() or folder.is_junction():
+    if not folder.is_dir() or linked_below(recordings, folder):
         return False
     if not folder.resolve().is_relative_to(recordings.resolve()):
         return False
@@ -103,10 +121,8 @@ def read_run(recordings: Path) -> RunSettings | None:
     try:
         if path.is_symlink() or not path.is_file():
             raise RecordingsError("recordings/run.json is invalid")
-        if path.stat().st_size > MAX_RUN_FILE_BYTES:
-            raise RecordingsError("recordings/run.json is invalid")
-        return RunSettings.model_validate_json(path.read_bytes())
-    except (OSError, ValidationError):
+        return RunSettings.model_validate_json(read_capped(path, MAX_RUN_FILE_BYTES))
+    except (OSError, ValidationError, TooLargeError):
         raise RecordingsError("recordings/run.json is invalid") from None
 
 
@@ -131,10 +147,21 @@ def check_recordable(case: Case, meta: CaseMeta | None, cassette: Path) -> None:
     from evals import run
 
     recordings, fixtures = run.RECORDINGS_DIR, run.FIXTURES_DIR
-    if cassette.resolve().parent != case_dir(recordings, case).resolve():
+    folder = case_dir(recordings, case)
+    where = cassette.resolve()
+    if where.parent != folder.resolve():
         raise RecordRefusedError("a cassette goes directly into its own case folder")
+    # A linked `recordings/private` or `recordings/private/<case>` (or the cassette
+    # itself) would steer a private answer into a folder git sees (`sec` delta M).
+    if linked_below(recordings, folder) or cassette.is_symlink():
+        raise RecordRefusedError("no symlink or junction on the way to a recording")
+    private_root = (recordings / PRIVATE_DIRNAME).resolve()
     if case.private:
-        return  # case_dir() is under recordings/private/
+        if not where.is_relative_to(private_root):
+            raise RecordRefusedError("a private case records only under recordings/private/")
+        return
+    if not where.is_relative_to(recordings.resolve()) or where.is_relative_to(private_root):
+        raise RecordRefusedError("a public case records under recordings/, not private/")
     if meta is None or meta.synthetic is not True:
         raise RecordRefusedError("a public case needs a meta.json with synthetic: true")
     path = case.path.resolve()

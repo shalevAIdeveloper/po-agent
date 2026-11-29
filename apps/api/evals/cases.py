@@ -18,6 +18,7 @@ from typing import Final
 from pydantic import ValidationError
 
 from app.extraction.schema import PurchaseOrderExtraction
+from app.llm.fake import TooLargeError, read_capped
 from evals.generate.meta import CaseMeta, check_line_paths
 
 EXPECTED_NAME: Final = "expected.json"
@@ -52,10 +53,11 @@ def sources(case: Case) -> list[Path]:
 
 
 def _read_capped(path: Path) -> bytes:
-    """The file's bytes, refused unread above `MAX_JSON_BYTES` (`sec` L)."""
-    if path.stat().st_size > MAX_JSON_BYTES:
-        raise CaseFileError("expected.json or meta.json too large")
-    return path.read_bytes()
+    """The file's bytes, read once and at most `MAX_JSON_BYTES` (`sec` L, delta L)."""
+    try:
+        return read_capped(path, MAX_JSON_BYTES)
+    except TooLargeError:
+        raise CaseFileError("expected.json or meta.json too large") from None
 
 
 def load(case: Case, root: Path) -> LoadedCase:
