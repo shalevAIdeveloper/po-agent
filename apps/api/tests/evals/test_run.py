@@ -155,6 +155,11 @@ def _isolated(
 
     monkeypatch.setattr(anthropic.AnthropicLLMClient, "__init__", _no_adapter)
     monkeypatch.setattr(factory, "create_llm_client", _no_adapter)
+    # Live mode reads Settings(): never the developer's .env files in a test.
+    from app.config import Settings
+    from evals import live
+
+    monkeypatch.setattr(live, "load_settings", lambda: Settings(_env_file=None))
 
 
 def _case(
@@ -255,7 +260,7 @@ def test_module_paths_point_into_the_evals_package() -> None:
 def test_exit_codes_are_distinct_and_never_zero() -> None:
     assert set(_EXIT_CODES) == {
         "EXIT_USAGE",
-        "EXIT_LIVE_NO_KEY",
+        "EXIT_LIVE_CONFIG",
         "EXIT_LIVE_NOT_IMPLEMENTED",
         "EXIT_NO_FIXTURES",
         "EXIT_INVALID_FIXTURE",
@@ -396,7 +401,7 @@ def test_live_without_a_key_fails(
 
     code, err = _main(capsys, "--live")
 
-    assert code == run.EXIT_LIVE_NO_KEY
+    assert code == run.EXIT_LIVE_CONFIG
     assert "LLM_API_KEY" in err
     _assert_one_line(err)
 
@@ -404,7 +409,13 @@ def test_live_without_a_key_fails(
 def test_live_with_a_key_is_not_implemented_and_calls_nothing(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
+    from app.llm import factory
+    from app.llm.fake import FakeLLMClient
+
     monkeypatch.setenv("LLM_API_KEY", _KEY_VALUE)
+    monkeypatch.setenv("LLM_EXTRACTION_MODEL", "claude-sonnet-5-5")
+    monkeypatch.setenv("LLM_MAPPING_MODEL", "claude-haiku-5-5")
+    monkeypatch.setattr(factory, "create_llm_client", lambda _s: FakeLLMClient())
     fixtures = tmp_path / "fixtures"
     _case(fixtures, "clean_pdf")
     before = set(sys.modules)
@@ -425,7 +436,7 @@ def test_live_checks_come_before_fixture_checks(
     # No fixtures at all, but the missing key is reported first.
     code, _ = _main(capsys, "--live", "--fixtures", str(tmp_path / "absent"))
 
-    assert code == run.EXIT_LIVE_NO_KEY
+    assert code == run.EXIT_LIVE_CONFIG
 
 
 # --- replay mode: what must be present -----------------------------------------------------
@@ -941,6 +952,12 @@ def test_only_a_scored_replay_that_passes_returns_zero(
     )
     seen: set[int] = set()
     passed = 0
+    from app.llm import factory
+    from app.llm.fake import FakeLLMClient
+
+    monkeypatch.setattr(factory, "create_llm_client", lambda _s: FakeLLMClient())
+    monkeypatch.setenv("LLM_EXTRACTION_MODEL", "claude-sonnet-5-5")
+    monkeypatch.setenv("LLM_MAPPING_MODEL", "claude-haiku-5-5")
     for i, (state, recorded, baseline) in enumerate(layouts):
         root = tmp_path / str(i)
         root.mkdir()

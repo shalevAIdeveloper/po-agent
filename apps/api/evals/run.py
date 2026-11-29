@@ -12,7 +12,7 @@ Exit codes (also in evals/README.md), checked in this order:
        --include-private, or any private case, with --fail-on-regression or
        --write-baseline (Q-PR7-5: the baseline holds public cases only); either one
        with a --fixtures folder other than FIXTURES_DIR (`sec` M)
-    10 --live without a non-empty LLM_API_KEY
+    10 --live: live configuration incomplete (key, models, prices, provider; names only)
     11 --live with a key: not implemented until PR 8
     20 no fixture cases found
     21 a case is invalid: incomplete (exactly one source.*, an expected.json, all resolving
@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import os
 import re
 import sys
 from collections.abc import Coroutine, Iterator, Sequence
@@ -59,7 +58,7 @@ REPORTS_DIR: Final = _PACKAGE / "reports"
 PRIVATE_DIRNAME: Final = "private"
 
 EXIT_USAGE: Final = 2
-EXIT_LIVE_NO_KEY: Final = 10
+EXIT_LIVE_CONFIG: Final = 10
 EXIT_LIVE_NOT_IMPLEMENTED: Final = 11
 EXIT_NO_FIXTURES: Final = 20
 EXIT_INVALID_FIXTURE: Final = 21
@@ -282,8 +281,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _fail(EXIT_USAGE, "the baseline is only for the committed evals/fixtures")
 
     if args.live:
-        if not os.environ.get("LLM_API_KEY", "").strip():
-            return _fail(EXIT_LIVE_NO_KEY, "--live needs a non-empty LLM_API_KEY")
+        from evals import live
+
+        try:
+            live.live_config()
+        except live.LiveConfigError as error:
+            return _fail(EXIT_LIVE_CONFIG, f"live configuration incomplete: {error}")
         return _fail(EXIT_LIVE_NOT_IMPLEMENTED, "live mode not implemented until PR 8")
 
     fixtures: Path = args.fixtures if args.fixtures is not None else FIXTURES_DIR
