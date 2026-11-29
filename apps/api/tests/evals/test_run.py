@@ -19,7 +19,12 @@ import pytest
 
 from app.extraction.inputs import ParsedDocument, parse_document, run_parsers
 from evals import recordings, run
-from tests.evals.replay_support import RUN_SETTINGS, allow_any_write, record
+from tests.evals.replay_support import (
+    RUN_SETTINGS,
+    allow_any_write,
+    record,
+    write_run_file,
+)
 
 _API_DIR = Path(__file__).resolve().parents[2]
 _REPO_ROOT = _API_DIR.parents[1]
@@ -184,7 +189,7 @@ def _record(name: str, *, private: bool = False, answer: dict[str, Any] | None =
     recordings/run.json."""
     folder = run.RECORDINGS_DIR / "private" / name if private else run.RECORDINGS_DIR / name
     record(_parsed(), [json.dumps(answer or _truth())], folder)
-    recordings.write_run(run.RECORDINGS_DIR, RUN_SETTINGS)
+    recordings.write_run(RUN_SETTINGS)
 
 
 def _symlink(link: Path, target: Path, *, is_dir: bool) -> None:
@@ -621,7 +626,7 @@ def test_recordings_are_one_folder_per_case_and_the_old_layouts_do_not_count(
 ) -> None:
     fixtures = tmp_path / "fixtures"
     _case(fixtures, "clean_pdf")
-    recordings.write_run(run.RECORDINGS_DIR, RUN_SETTINGS)
+    recordings.write_run(RUN_SETTINGS)
     # PR 0b's placeholder (`<case>.<ext>` anywhere) and m1.md's first layout.
     nested = run.RECORDINGS_DIR / "extract_po.v1" / "model"
     nested.mkdir(parents=True)
@@ -665,6 +670,25 @@ def test_an_invalid_run_json_fails_without_echoing_it(
     assert err == "evals: recordings/run.json is invalid\n"
 
 
+def test_recordings_made_with_another_prompt_fail(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    # run.json names the prompts of the recording run (M1 PR 8, D5): any other hash is a
+    # missing recording, with fixed text (no hash, no file content).
+    fixtures = tmp_path / "fixtures"
+    _case(fixtures, "clean_pdf")
+    _record("clean_pdf")
+    other = RUN_SETTINGS.model_copy(
+        update={"prompts": {**RUN_SETTINGS.prompts, "extract_po/v1": "0" * 64}}
+    )
+    write_run_file(run.RECORDINGS_DIR, other)
+
+    code, err = _main(capsys, "--replay", "--fixtures", str(fixtures))
+
+    assert code == run.EXIT_MISSING_RECORDINGS
+    assert err == "evals: recordings were made with another prompt\n"
+
+
 def test_a_request_with_no_cassette_fails_and_lists_the_case(
     capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
@@ -675,7 +699,7 @@ def test_a_request_with_no_cassette_fails_and_lists_the_case(
     other = RUN_SETTINGS.model_copy(
         update={"extraction": RUN_SETTINGS.extraction.model_copy(update={"model": "other-model"})}
     )
-    recordings.write_run(run.RECORDINGS_DIR, other)
+    write_run_file(run.RECORDINGS_DIR, other)
 
     code, err = _main(capsys, "--replay", "--fixtures", str(fixtures))
 

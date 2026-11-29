@@ -22,6 +22,7 @@ from evals.run import FIXTURES_DIR, complete
 
 RUN_SETTINGS = recordings.RunSettings(
     recordings_version=1,
+    prompts=recordings.current_prompts(),
     extraction=recordings.CallSettings(
         model="claude-test-extract", max_output_tokens=16000, effort="medium"
     ),
@@ -31,6 +32,15 @@ RUN_SETTINGS = recordings.RunSettings(
 
 def allow_any_write(_path: Path) -> None:
     """Test only: the record guard of these helpers, which write into tmp folders."""
+
+
+def write_run_file(directory: Path, settings: recordings.RunSettings) -> None:
+    """Test only: a `run.json` in any folder, with any content (`recordings.write_run`
+    writes only `run.RECORDINGS_DIR/run.json`, through its guard)."""
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / recordings.RUN_FILE).write_text(
+        recordings.run_text(settings), encoding="utf-8", newline="\n"
+    )
 
 
 def oracle_answer(name: str) -> str:

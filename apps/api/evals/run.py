@@ -327,6 +327,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _fail(EXIT_MISSING_RECORDINGS, str(error))
     if run_settings is None:
         return _fail(EXIT_MISSING_RECORDINGS, "no recordings/run.json (the recording settings)")
+    if run_settings.prompts != recordings.current_prompts():
+        return _fail(EXIT_MISSING_RECORDINGS, "recordings were made with another prompt")
 
     from evals import baseline as baselines
 

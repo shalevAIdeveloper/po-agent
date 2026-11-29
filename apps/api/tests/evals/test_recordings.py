@@ -14,10 +14,16 @@ from app.extraction.pipeline import extract_parsed
 from app.extraction.structured_call import ExtractionCallError
 from app.llm.fake import ReplayLLMClient
 from evals import recordings
-from evals.cases import Case
+from evals.cases import Case, LoadedCase
+from evals.generate.meta import CaseMeta
 from evals.run import FIXTURES_DIR
 from tests.evals import builders
-from tests.evals.replay_support import RUN_SETTINGS, oracle_answer, record
+from tests.evals.replay_support import (
+    RUN_SETTINGS,
+    oracle_answer,
+    record,
+    write_run_file,
+)
 from tests.evals.support import parsed
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -116,15 +122,21 @@ def test_a_symlinked_recording_folder_does_not_count(tmp_path: Path) -> None:
     assert not recordings.has_recording(root, _public(_EMAIL))
 
 
-def test_run_json_round_trips_and_holds_settings_only(tmp_path: Path) -> None:
+def test_run_json_round_trips_and_holds_settings_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from evals import run
+
+    monkeypatch.setattr(run, "RECORDINGS_DIR", tmp_path)
     assert recordings.read_run(tmp_path) is None
 
-    recordings.write_run(tmp_path, RUN_SETTINGS)
+    recordings.write_run(RUN_SETTINGS)
 
     assert recordings.read_run(tmp_path) == RUN_SETTINGS
     data = json.loads((tmp_path / "run.json").read_text(encoding="utf-8"))
     assert data == {
         "recordings_version": 1,
+        "prompts": recordings.RECORDING_PROMPTS,
         "extraction": {
             "model": "claude-test-extract",
             "max_output_tokens": 16000,
@@ -168,7 +180,7 @@ def test_replay_settings_never_come_from_the_environment(monkeypatch: pytest.Mon
 def test_an_oversized_run_json_is_refused_unread(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    recordings.write_run(tmp_path, RUN_SETTINGS)
+    write_run_file(tmp_path, RUN_SETTINGS)
     size = (tmp_path / "run.json").stat().st_size
     monkeypatch.setattr(recordings, "MAX_RUN_FILE_BYTES", size - 1)
     with pytest.raises(recordings.RecordingsError, match="invalid"):
@@ -179,7 +191,7 @@ def test_an_oversized_run_json_is_refused_unread(
 
 def test_a_symlinked_run_json_is_refused(tmp_path: Path) -> None:
     elsewhere = tmp_path / "elsewhere"
-    recordings.write_run(elsewhere, RUN_SETTINGS)
+    write_run_file(elsewhere, RUN_SETTINGS)
     root = tmp_path / "recordings"
     root.mkdir()
     try:
@@ -379,3 +391,218 @@ def test_linked_below_walks_every_part_under_the_root(tmp_path: Path) -> None:
     assert not recordings.linked_below(root, root / "private" / "a")
     assert not recordings.linked_below(root, root / "private" / "missing" / "x.json")
     assert recordings.linked_below(root, tmp_path / "elsewhere" / "a")
+
+
+# --- pinned prompts, the guarded writers and the preflight (M1 PR 8 T3) --------------------
+
+
+def test_the_recording_pins_equal_the_test_literals_and_the_loaded_prompts() -> None:
+    from tests.extraction.test_spreadsheet_gaps import (
+        EXTRACT_PO_V1_SHA256,
+        MAP_COLUMNS_V1_SHA256,
+    )
+
+    assert recordings.RECORDING_PROMPTS == {
+        "extract_po/v1": EXTRACT_PO_V1_SHA256,
+        "map_columns/v1": MAP_COLUMNS_V1_SHA256,
+    }
+    assert recordings.current_prompts() == recordings.RECORDING_PROMPTS
+    assert recordings.unpinned_prompts() == []
+
+
+def test_an_unpinned_prompt_is_named_with_short_hashes_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(recordings.RECORDING_PROMPTS, "map_columns/v1", "a" * 64)
+
+    loaded = recordings.current_prompts()["map_columns/v1"]
+    assert recordings.unpinned_prompts() == [
+        f"map_columns/v1 loaded {loaded[:12]} pinned {'a' * 12}"
+    ]
+
+
+def test_run_json_records_the_prompts_and_refuses_bad_ones() -> None:
+    assert RUN_SETTINGS.prompts == recordings.RECORDING_PROMPTS
+    data = RUN_SETTINGS.model_dump(mode="json")
+    for prompts in ({"extract_po/v1": "short"}, {"../x": "0" * 64}):
+        with pytest.raises(ValueError):
+            recordings.RunSettings.model_validate({**data, "prompts": prompts})
+    without = {k: v for k, v in data.items() if k != "prompts"}
+    with pytest.raises(ValueError):
+        recordings.RunSettings.model_validate(without)
+
+
+def test_write_run_takes_no_path_and_writes_only_into_the_runners_root(
+    roots: tuple[Path, Path],
+) -> None:
+    import inspect
+
+    _, rec = roots
+    assert list(inspect.signature(recordings.write_run).parameters) == ["settings"]
+
+    recordings.write_run(RUN_SETTINGS)
+    recordings.write_run(RUN_SETTINGS)  # the same bytes again: left as it is
+
+    assert recordings.read_run(rec) == RUN_SETTINGS
+    assert [p.name for p in rec.iterdir()] == ["run.json"]
+
+
+def test_write_run_refuses_a_run_json_with_other_settings(roots: tuple[Path, Path]) -> None:
+    _, rec = roots
+    other = RUN_SETTINGS.model_copy(
+        update={"extraction": RUN_SETTINGS.extraction.model_copy(update={"effort": "high"})}
+    )
+    write_run_file(rec, other)
+    before = (rec / "run.json").read_bytes()
+
+    with pytest.raises(recordings.RecordRefusedError, match="other settings"):
+        recordings.write_run(RUN_SETTINGS)
+
+    assert (rec / "run.json").read_bytes() == before
+
+
+@pytest.mark.parametrize("kind", ["junction", "symlink"])
+def test_a_linked_recordings_folder_takes_no_run_json_and_no_cassette(
+    kind: str, roots: tuple[Path, Path], tmp_path: Path
+) -> None:
+    _, rec = roots
+    target = tmp_path / "elsewhere"
+    _link(rec, target, kind)
+    case = _public(_EMAIL)
+
+    with pytest.raises(recordings.RecordRefusedError, match="symlink or junction"):
+        recordings.write_run(RUN_SETTINGS)
+    with pytest.raises(recordings.RecordRefusedError, match="symlink or junction"):
+        recordings.check_recordable(case, builders.meta(), _cassette(rec, case))
+
+    assert list(target.iterdir()) == []
+
+
+def test_write_run_refuses_a_symlinked_run_json(roots: tuple[Path, Path], tmp_path: Path) -> None:
+    _, rec = roots
+    rec.mkdir()
+    target = tmp_path / "target.json"
+    target.write_text(recordings.run_text(RUN_SETTINGS), encoding="utf-8")
+    try:
+        (rec / "run.json").symlink_to(target)
+    except OSError:
+        pytest.skip("this account cannot create symlinks")
+
+    with pytest.raises(recordings.RecordRefusedError, match="symlink or junction"):
+        recordings.write_run(RUN_SETTINGS)
+
+
+def _loaded(case: Case, meta: CaseMeta | None) -> LoadedCase:
+    # The preflight reads only the case and its meta.
+    return LoadedCase(case=case, source=case.path / "source.eml", meta=meta, expected=None)  # type: ignore[arg-type]
+
+
+def test_the_preflight_passes_synthetic_committed_and_private_cases_and_writes_nothing(
+    roots: tuple[Path, Path],
+) -> None:
+    _, rec = roots
+    loaded = [_loaded(_public(_EMAIL), builders.meta()), _loaded(_PRIVATE, None)]
+
+    assert recordings.preflight_record(loaded, RUN_SETTINGS) == []
+    assert not rec.exists()
+
+
+def test_the_preflight_refuses_every_case_the_guard_would_refuse(
+    roots: tuple[Path, Path], tmp_path: Path
+) -> None:
+    _, rec = roots
+    not_synthetic = _loaded(_public(_SHEET), None)
+    outside = _loaded(Case("loose", tmp_path / "loose", private=False), builders.meta())
+    in_private = _loaded(Case("x", FIXTURES_DIR / "private" / "x", private=False), builders.meta())
+    existing = _loaded(_public("pdf_grid_basic"), builders.meta())
+    (rec / "pdf_grid_basic").mkdir(parents=True)
+    good = _loaded(_public(_EMAIL), builders.meta())
+
+    refused = recordings.preflight_record(
+        [not_synthetic, outside, in_private, existing, good], RUN_SETTINGS
+    )
+
+    assert [c.name for c in refused] == [_SHEET, "loose", "x", "pdf_grid_basic"]
+    assert [p.name for p in rec.iterdir()] == ["pdf_grid_basic"]
+
+
+@pytest.mark.parametrize("kind", ["junction", "symlink"])
+def test_the_preflight_refuses_a_private_case_steered_to_a_public_folder(
+    kind: str, roots: tuple[Path, Path]
+) -> None:
+    _, rec = roots
+    _link(rec / "private", rec / "pub", kind)
+
+    refused = recordings.preflight_record([_loaded(_PRIVATE, None)], RUN_SETTINGS)
+
+    assert refused == [_PRIVATE]
+    assert list((rec / "pub").iterdir()) == []
+
+
+def test_the_preflight_refuses_a_run_json_with_other_settings(roots: tuple[Path, Path]) -> None:
+    _, rec = roots
+    other = RUN_SETTINGS.model_copy(
+        update={"mapping": RUN_SETTINGS.mapping.model_copy(update={"model": "claude-other"})}
+    )
+    write_run_file(rec, other)
+    case = _loaded(_public(_EMAIL), builders.meta())
+
+    with pytest.raises(recordings.RecordRefusedError, match="other settings"):
+        recordings.preflight_record([case], RUN_SETTINGS)
+    write_run_file(rec, RUN_SETTINGS)
+    assert recordings.preflight_record([case], RUN_SETTINGS) == []
+
+
+def test_record_client_writes_into_the_case_folder_through_the_guard(
+    roots: tuple[Path, Path],
+) -> None:
+    from app.llm.fake import FakeLLMClient, FakeResponse
+    from evals.run import complete
+
+    _, rec = roots
+    case = _public(_EMAIL)
+    inner = FakeLLMClient([FakeResponse(raw_output=oracle_answer(_EMAIL))])
+    client = recordings.record_client(case, builders.meta(), inner)
+
+    result = complete(extract_parsed(client, parsed(_EMAIL), RUN_SETTINGS.pipeline()))
+
+    assert result.status == "extracted"
+    assert len(list((rec / _EMAIL).glob("*.json"))) == 1
+
+
+@pytest.mark.parametrize("synthetic", [None, False])
+def test_record_client_refuses_and_writes_no_file_and_no_folder(
+    synthetic: bool | None, roots: tuple[Path, Path]
+) -> None:
+    from app.llm.fake import FakeLLMClient, FakeResponse
+    from evals.run import complete
+
+    _, rec = roots
+    meta = None if synthetic is None else builders.meta().model_copy(update={"synthetic": False})
+    inner = FakeLLMClient([FakeResponse(raw_output=oracle_answer(_EMAIL))])
+    client = recordings.record_client(_public(_EMAIL), meta, inner)
+
+    # A refusal is not a transport error: never wrapped into an ExtractionCallError.
+    with pytest.raises(recordings.RecordRefusedError, match="synthetic"):
+        complete(extract_parsed(client, parsed(_EMAIL), RUN_SETTINGS.pipeline()))
+
+    assert len(inner.requests) == 1  # the answer came back, its write was refused
+    assert not rec.exists()
+
+
+def test_only_record_client_builds_a_recording_client_in_the_evals_package() -> None:
+    package = Path(recordings.__file__).resolve().parent
+    counts = {
+        p.relative_to(package).as_posix(): p.read_text(encoding="utf-8").count(
+            "RecordingLLMClient("
+        )
+        for p in package.rglob("*.py")
+    }
+    assert {name: n for name, n in counts.items() if n} == {"recordings.py": 1}
+    source = (package / "recordings.py").read_text(encoding="utf-8")
+    body = source[source.index("def record_client(") :]
+    assert body.index("RecordingLLMClient(") < body.index("\ndef ")
+    for name in ("run.py", "live.py"):
+        path = package / name
+        if path.exists():
+            assert "RecordingLLMClient" not in path.read_text(encoding="utf-8")

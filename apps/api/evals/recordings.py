@@ -10,37 +10,63 @@ fingerprint already):
 A cassette's name is `StructuredRequest.fingerprint()` (prompt version, schema hash,
 model, effort, max tokens, the full system text and the content with image hashes), so a
 schema retry has its own cassette, and any change to the prompt or the inputs is a miss.
-`run.json` holds the models, token limits and effort, never a key or content: replay
-takes them from there, never from the environment, so CI needs no variable.
+`run.json` holds the prompt hashes, models, token limits and effort, never a key or
+content: replay takes the settings from there, never from the environment, so CI needs no
+variable, and refuses recordings made with another prompt (exit 22).
 
 `check_recordable` is the record guard (Follow-up M1-REC, `sec` L6 of PR 2): a cassette
 holds the model's output, which is document data, so only synthetic committed fixtures
 may be recorded where git can see them; a private case records only under
-`recordings/private/`. The `--record` flag (PR 8) calls it before every write.
+`recordings/private/`. It runs inside the only write path (M1 PR 8, D4):
+- `record_client` is the only way the runner builds a `RecordingLLMClient`; the client
+  calls the guard with the exact cassette path before `mkdir` and again before an
+  exclusive create;
+- `write_run` always writes `run.RECORDINGS_DIR/run.json`, through `check_run_writable`;
+- `preflight_record` runs the same checks for every selected case before the first
+  request, so nothing is spent on a run the guard would refuse halfway.
+`RECORDING_PROMPTS` pins the prompt hashes a recording may be made with (D5).
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
+from functools import partial
 from pathlib import Path
-from typing import Annotated, Final, Literal
+from typing import TYPE_CHECKING, Annotated, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.extraction.extract import ExtractionSettings
 from app.extraction.pipeline import PipelineSettings
-from app.llm.fake import TooLargeError, read_capped
+from app.llm.client import LLMClient
+from app.llm.fake import RecordingLLMClient, TooLargeError, read_capped
 from app.llm.types import Effort
 from evals.cases import Case
 from evals.generate.meta import CaseMeta
+
+if TYPE_CHECKING:
+    from evals.cases import LoadedCase
 
 RUN_FILE: Final = "run.json"
 RECORDINGS_VERSION: Final = 1
 PRIVATE_DIRNAME: Final = "private"
 CASSETTE_SUFFIX: Final = ".json"
 MAX_RUN_FILE_BYTES: Final = 64 * 1024
+# The prompts a recording may be made with (M1 PR 8, D5): `--record` exits 12 before any
+# request when a loaded prompt hashes otherwise. Pinned twice on purpose: these literals
+# and `EXTRACT_PO_V1_SHA256` / `MAP_COLUMNS_V1_SHA256` in the tests must agree, so
+# changing a prompt means editing both.
+RECORDING_PROMPTS: Final[dict[str, str]] = {
+    "extract_po/v1": "605c788c23ff50762a16e720be3d6d80a0ecead332805a9b1942818bcb90f67c",
+    "map_columns/v1": "febaeb06ff5b7633272473bf21ad4dd6edcc527581afa5fce897bcdb679afe46",
+}
+# A cassette name the preflight checks a case's folder with (no request is made yet).
+_PROBE_CASSETTE: Final = "0" * 64 + CASSETTE_SUFFIX
 
 ModelId = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,99}$")]
+PromptVersion = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,63}/v[1-9][0-9]{0,3}$")]
+Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 
 
 class _Model(BaseModel):
@@ -60,6 +86,7 @@ class CallSettings(_Model):
 
 class RunSettings(_Model):
     recordings_version: Literal[1]
+    prompts: dict[PromptVersion, Sha256]  # prompt_version -> SHA-256 of the recording run
     extraction: CallSettings  # extract_po
     mapping: CallSettings  # map_columns
 
@@ -75,6 +102,26 @@ class RecordingsError(Exception):
 
 class RecordRefusedError(Exception):
     """The record guard refused a write. Fixed text only."""
+
+
+def current_prompts() -> dict[str, str]:
+    """The loaded prompts' versions and SHA-256 (what a run uses now)."""
+    from evals.baseline import prompt_refs
+
+    return {ref.prompt_version: ref.sha256 for ref in prompt_refs()}
+
+
+def unpinned_prompts() -> list[str]:
+    """`<version> loaded <short> pinned <short>` for every prompt that differs from
+    `RECORDING_PROMPTS` (versions and short hashes only)."""
+    loaded = current_prompts()
+    out = []
+    for version in sorted(set(loaded) | set(RECORDING_PROMPTS)):
+        have = loaded.get(version) or "none"
+        pinned = RECORDING_PROMPTS.get(version) or "none"
+        if have != pinned:
+            out.append(f"{version} loaded {have[:12]} pinned {pinned[:12]}")
+    return out
 
 
 def case_dir(recordings: Path, case: Case) -> Path:
@@ -126,10 +173,82 @@ def read_run(recordings: Path) -> RunSettings | None:
         raise RecordingsError("recordings/run.json is invalid") from None
 
 
-def write_run(recordings: Path, settings: RunSettings) -> None:
-    recordings.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(settings.model_dump(mode="json"), indent=2) + "\n"
-    (recordings / RUN_FILE).write_text(text, encoding="utf-8", newline="\n")
+def run_text(settings: RunSettings) -> str:
+    return json.dumps(settings.model_dump(mode="json"), indent=2) + "\n"
+
+
+def _root_is_linked(recordings: Path) -> bool:
+    return recordings.is_symlink() or recordings.is_junction()
+
+
+def check_run_writable(settings: RunSettings) -> bool:
+    """The guard of `run.RECORDINGS_DIR/run.json` (M1 PR 8, D4): True if it must be
+    written, False if it already holds exactly these settings. Refuses
+    (`RecordRefusedError`, fixed text) a linked `recordings/`, a link at `run.json`, and
+    an existing `run.json` with other content."""
+    from evals import run
+
+    recordings = run.RECORDINGS_DIR
+    path = recordings / RUN_FILE
+    if _root_is_linked(recordings) or linked_below(recordings, path):
+        raise RecordRefusedError("no symlink or junction on the way to recordings/run.json")
+    if not path.exists():
+        return True
+    try:
+        if not path.is_file():
+            raise RecordRefusedError("recordings/run.json exists with other settings")
+        data = read_capped(path, MAX_RUN_FILE_BYTES)
+    except (OSError, TooLargeError):
+        raise RecordRefusedError("recordings/run.json exists with other settings") from None
+    if data != run_text(settings).encode("utf-8"):
+        raise RecordRefusedError("recordings/run.json exists with other settings")
+    return False
+
+
+def write_run(settings: RunSettings) -> None:
+    """Write `run.RECORDINGS_DIR/run.json`: guard, `mkdir`, guard, exclusive create. An
+    existing file with exactly these bytes is left as it is."""
+    from evals import run
+
+    if not check_run_writable(settings):
+        return
+    run.RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
+    if not check_run_writable(settings):
+        return
+    with (run.RECORDINGS_DIR / RUN_FILE).open("x", encoding="utf-8", newline="\n") as file:
+        file.write(run_text(settings))
+
+
+def record_client(case: Case, meta: CaseMeta | None, inner: LLMClient) -> RecordingLLMClient:
+    """The only `RecordingLLMClient` the runner builds: it writes into the case's own
+    folder under `run.RECORDINGS_DIR`, and `check_recordable` runs before every write."""
+    from evals import run
+
+    return RecordingLLMClient(
+        inner,
+        case_dir(run.RECORDINGS_DIR, case),
+        before_write=partial(check_recordable, case, meta),
+    )
+
+
+def preflight_record(loaded: Sequence[LoadedCase], settings: RunSettings) -> list[Case]:
+    """Before the first request of `--record`: the cases the guard would refuse, or whose
+    recording folder exists already (resume: delete it and use `--case`). Raises
+    `RecordRefusedError` if `run.json` is linked or exists with other settings."""
+    from evals import run
+
+    refused = []
+    for item in loaded:
+        folder = case_dir(run.RECORDINGS_DIR, item.case)
+        if folder.exists() or folder.is_symlink() or folder.is_junction():
+            refused.append(item.case)
+            continue
+        try:
+            check_recordable(item.case, item.meta, folder / _PROBE_CASSETTE)
+        except RecordRefusedError:
+            refused.append(item.case)
+    check_run_writable(settings)
+    return refused
 
 
 def check_recordable(case: Case, meta: CaseMeta | None, cassette: Path) -> None:
@@ -142,11 +261,13 @@ def check_recordable(case: Case, meta: CaseMeta | None, cassette: Path) -> None:
     - a public case needs a `meta.json` with `synthetic: true`, must sit under the
       committed `fixtures/` root but outside `fixtures/private/`, and writes under
       `recordings/<case>/`.
-    The `--record` flag (PR 8) must call this before every write.
+    `record_client` makes `RecordingLLMClient` call this before every cassette write.
     """
     from evals import run
 
     recordings, fixtures = run.RECORDINGS_DIR, run.FIXTURES_DIR
+    if _root_is_linked(recordings):
+        raise RecordRefusedError("no symlink or junction on the way to a recording")
     folder = case_dir(recordings, case)
     where = cassette.resolve()
     if where.parent != folder.resolve():
