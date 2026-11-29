@@ -9,7 +9,8 @@ builds the real provider adapter; `--live` stays unimplemented until PR 8 (Q-PR7
 
 Exit codes (also in evals/README.md), checked in this order:
     2  usage error, or --help (argparse); --write-baseline with --fail-on-regression;
-       --include-private with --fail-on-regression or --write-baseline (Q-PR7-5)
+       --include-private, or any private case, with --fail-on-regression or
+       --write-baseline (Q-PR7-5: the baseline holds public cases only)
     10 --live without a non-empty LLM_API_KEY
     11 --live with a key: not implemented until PR 8
     20 no fixture cases found
@@ -272,6 +273,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     cases = _discover(fixtures, args.include_private)
     if not cases:
         return _fail(EXIT_NO_FIXTURES, "no fixtures found (expected fixtures/<case>/)")
+    if (args.fail_on_regression or args.write_baseline) and any(c.private for c in cases):
+        # A --fixtures path through a `private` folder makes its cases private too.
+        return _fail(EXIT_USAGE, "private cases never meet the baseline (public cases only)")
 
     root = fixtures.resolve()
     invalid = [c for c in cases if not _is_valid(c, root)]

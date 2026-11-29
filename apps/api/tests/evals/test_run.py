@@ -294,6 +294,21 @@ def test_flags_that_contradict_the_baseline_are_usage_errors(
     assert not run.BASELINE_PATH.exists()
 
 
+@pytest.mark.parametrize("flag", ["--write-baseline", "--fail-on-regression"])
+def test_cases_private_by_their_path_never_meet_the_baseline(
+    flag: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    fixtures = tmp_path / "private" / "fixtures"
+    _case(fixtures, "customer_po")
+    _record("customer_po", private=True)
+
+    code, err = _main(capsys, "--replay", flag, "--fixtures", str(fixtures))
+
+    assert code == run.EXIT_USAGE
+    assert err == "evals: private cases never meet the baseline (public cases only)\n"
+    assert not run.BASELINE_PATH.exists()
+
+
 # --- live mode -----------------------------------------------------------------------------
 
 
