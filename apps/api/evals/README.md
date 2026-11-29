@@ -34,22 +34,32 @@ prints case names, so a name must never carry customer data.
 in the root `.gitignore`, and a test checks that git ignores them.
 
 Private cases:
-- **What counts as private:** a case inside a `private` folder (any letter case). Also any
-  case when a part of the `--fixtures` path is named `private`, or when the case resolves
-  into `evals/fixtures/private/`, for example through a symlinked alias.
+- **What counts as private:** every case that is not public. A case is **public only**
+  when it resolves inside the committed `evals/fixtures/` and outside
+  `evals/fixtures/private/`, and no folder on its `--fixtures` path is named `private`
+  (any letter case). So a case inside a `private` folder, one that resolves into
+  `evals/fixtures/private/` (for example through a symlinked alias), and **any case of a
+  `--fixtures` folder elsewhere** (real POs in folders named after their customer, `sec`
+  review M) are private.
 - **Skipped by default:** `fixtures/private/` is only read with `--include-private`.
 - **Names never printed:** the runner only counts private cases.
 - **Recordings:** a private case looks for its recording only under `recordings/private/`,
   and a public case only outside it.
-- **No baseline:** `--include-private` with `--fail-on-regression` or `--write-baseline` is
-  a usage error (2): the baseline holds public cases only (Q-PR7-5).
+- **No baseline:** `--include-private` (or any private case) with `--fail-on-regression` or
+  `--write-baseline` is a usage error (2): the baseline holds public cases only (Q-PR7-5).
+  Either flag with a `--fixtures` folder other than the committed `evals/fixtures` is a
+  usage error too.
 - **Reports:** a private case is `private-<n>`, with its outcomes only (no value), and its
   only tag is `private`. It may have no `meta.json` (a real PO can't claim
   `synthetic: true`); it is then scored with nothing excluded.
 
-**Symlinks are not followed.** Symlinked case directories are skipped. A case's directory,
-its `source.*` and its `expected.json` must resolve inside the fixtures root, or the case
-is invalid (21). The link target is never printed.
+**Symlinks are not followed.** Symlinked case directories and Windows junctions are
+skipped, and so are recording folders that are links. A case's directory, its `source.*`,
+its `expected.json` and its `meta.json` must resolve inside the fixtures root, or the case
+is invalid (21). The link target is never printed. A cassette is read only if it is a plain
+file (not a symlink) directly in its case folder and at most 2 MiB, `run.json` only if it
+is a plain file of at most 64 KiB; `expected.json`, `meta.json` and `baseline.json` are
+refused over 5 MiB. Each size is checked before the file is read.
 
 ## Generating the fixtures (PR 6)
 ```powershell
@@ -330,10 +340,12 @@ Owner decision Q-PR7-6 (instead of `recordings/<prompt_version>/<model>/`):
    "mapping": {"model": "...", "max_output_tokens": 4000, "effort": null}}
   ```
 - **Only synthetic cases are recorded where git sees them** (Follow-up M1-REC):
-  `recordings.check_recordable` refuses a public case without `synthetic: true` or outside
-  the committed `fixtures/` (or inside `fixtures/private/`), a public cassette under
-  `recordings/private/`, and a private cassette anywhere but `recordings/private/`. The
-  `--record` flag (PR 8) calls it before every write.
+  `recordings.check_recordable(case, meta, cassette)` uses the runner's own roots
+  (`run.FIXTURES_DIR`, `run.RECORDINGS_DIR`), never paths from its caller. It refuses a
+  cassette that is not directly in the case's own folder (`recordings/<case>/`, or
+  `recordings/private/<case>/` for a private case), and a public case without
+  `synthetic: true` or outside the committed `fixtures/` (or inside `fixtures/private/`).
+  The `--record` flag (PR 8) must call it before every write.
 
 ## Scoring
 ADR 0015 has the rules and their reasons; in short:
@@ -342,11 +354,16 @@ ADR 0015 has the rules and their reasons; in short:
   punctuation-folded; part numbers and the PO number exact; `uom` upper-cased; codes
   exact; dates ISO; `qty`, `price_per`, `line_no`, `page` exact; `unit_price` within 0.005,
   `extended_price` and `order_total` within 0.01.
-- **Outcomes**: correct, wrong, missed, invented, correct_null. A failed extraction counts
-  every expected value as missed and `document_type` as wrong.
+- **Outcomes**: correct, wrong, missed, invented, correct_null, not_compared. A failed
+  extraction counts every expected value as missed and `document_type` as wrong. A null
+  truth with nothing to compare it with (a failed extraction, or an expected line no
+  predicted line matched) is `not_compared`: still a null truth, never a correct null.
 - **Alignment**: known-gap lines out first, then unique `line_no` pairs, then an optimal
   assignment on part number + description + qty; a pair needs a similarity of 1.0 (a shared
-  part number, the same description, or most of it with the same qty).
+  part number, the same description, or most of it with the same qty), and the most pairs
+  win before the highest total. Last, leftover lines sharing a unique `line_no` pair when
+  their similarity is at least 0.5 and each is the other's single best leftover (an
+  OCR-damaged line). `not_scored` never changes the alignment.
 - **Headline metrics (gated)**: header accuracy, line field accuracy (both over non-null
   truths only, Q8), line F1 without known-gap lines, `document_type` accuracy.
   **Gated counts**: invented values, extra lines (not known gaps).
@@ -377,7 +394,7 @@ values, key values or private case names. The checks run in this order:
 
 | Code | Meaning |
 |---|---|
-| 2 | Bad usage, or `--help`; `--write-baseline` with `--fail-on-regression`; `--include-private` (or any private case, e.g. a `--fixtures` path through a `private` folder) with either |
+| 2 | Bad usage, or `--help`; `--write-baseline` with `--fail-on-regression`; `--include-private` (or any private case, e.g. a `--fixtures` path through a `private` folder) with either; either with a `--fixtures` folder other than the committed `evals/fixtures` |
 | 10 | `--live` without a non-empty `LLM_API_KEY` |
 | 11 | `--live` with a key: not implemented until PR 8 (no network call is made) |
 | 20 | No fixture cases found (what CI saw until PR 6) |
