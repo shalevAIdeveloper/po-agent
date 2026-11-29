@@ -1,0 +1,66 @@
+{
+  "schema_version": "po_extraction.v1",
+  "document_type": "purchase_order",
+  "header": {
+    "customer_name": null,
+    "customer_po_number": "CBM-PO-30671",
+    "po_date_raw": null,
+    "po_date": null,
+    "requested_ship_date_raw": null,
+    "requested_ship_date": null,
+    "ship_to": null,
+    "bill_to": null,
+    "order_total": null,
+    "currency": null,
+    "payment_terms": null,
+    "notes": null
+  },
+  "header_confidence": 1.0,
+  "lines": [
+    {
+      "raw_text": "2 | CBM-31012 | LED wall pack, 40W, 5000K | 20 | EA | 88.3 | 1766",
+      "line_no": 2,
+      "line_type": "product",
+      "customer_part_number": "CBM-31012",
+      "vendor_part_number": null,
+      "description": "LED wall pack, 40W, 5000K",
+      "qty": "20",
+      "uom": "EA",
+      "unit_price": "88.30",
+      "price_per": null,
+      "extended_price": "1766.00",
+      "page": null,
+      "confidence": 1.0
+    },
+    {
+      "raw_text": "5 | CBM-94470 | Construction adhesive, 10 oz | 26 | EA | 4.95 | 128.7",
+      "line_no": 5,
+      "line_type": "product",
+      "customer_part_number": "CBM-94470",
+      "vendor_part_number": null,
+      "description": "Construction adhesive, 10 oz",
+      "qty": "26",
+      "uom": "EA",
+      "unit_price": "4.95",
+      "price_per": null,
+      "extended_price": "128.70",
+      "page": null,
+      "confidence": 1.0
+    },
+    {
+      "raw_text": "9 | CBM-92230 | Wet mop handle, 60 in, fiberglass | 29 | EA | 12.4 | 359.6",
+      "line_no": 9,
+      "line_type": "product",
+      "customer_part_number": "CBM-92230",
+      "vendor_part_number": null,
+      "description": "Wet mop handle, 60 in, fiberglass",
+      "qty": "29",
+      "uom": "EA",
+      "unit_price": "12.40",
+      "price_per": null,
+      "extended_price": "359.60",
+      "page": null,
+      "confidence": 1.0
+    }
+  ]
+}

@@ -6,10 +6,12 @@
   under `fixtures/private/` is tracked (docs/plans/m1.md, "Real customer documents");
 - fictional data (owner rule, PR 6): every email address and URL host in the fixtures,
   the generator and its README is `example.com` or a subdomain of it; every phone number
-  is 555-01xx; no number is printed as "1,234" (Q-PR5-7 open);
+  is 555-01xx (the PR 6 guard against a bare "1,234" went with Q-PR5-7, closed
+  2026-11-24: it reads as 1234);
 - sizes: every file under 2 MB (test_fixtures), the whole set under 8 MB.
 """
 
+import codecs
 import io
 import re
 import shutil
@@ -21,9 +23,10 @@ from pathlib import Path
 
 import pytest
 
+from app.extraction.inputs.csvfile import decode as decode_csv
 from evals.generate.cases import CASES, by_name
 from evals.generate.meta import allowed_domain
-from evals.generate.spec import GROUP_MINIMUMS, GROUPS
+from evals.generate.spec import GROUP_MINIMUMS, GROUPS, Case, SheetDoc
 from evals.run import FIXTURES_DIR
 from tests.evals.support import document_text
 
@@ -35,8 +38,6 @@ _THIS_FILE = "test_fixture_set.py"
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)")
 _URL_RE = re.compile(r"(?:https?://|www\.)([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)", re.IGNORECASE)
 _PHONE_RE = re.compile(r"(?<![\d-])(?:\(?\d{3}\)?[ .-]?)?(\d{3})[ .-](\d{4})(?![\d-])")
-# A thousands separator with no decimals after it ("1,234"), which Q-PR5-7 leaves open.
-_BARE_THOUSANDS_RE = re.compile(r"(?<![\d.,])\d{1,3}(?:,\d{3})+(?![\d,]|\.\d)")
 # Reserved names (RFC 2606 / 6761) allowed in tests only, where a refusal test needs a
 # domain that is not example.com; plus two made-up lookalikes that prove suffix matching.
 _TEST_ONLY_RESERVED = (".invalid", ".test", ".example", ".localhost")
@@ -69,7 +70,7 @@ def test_the_registry_and_the_fixture_directories_match() -> None:
 
 def test_there_are_at_least_forty_cases() -> None:
     assert len(CASES) >= 40
-    assert len(CASES) == 46  # owner decision Q1; PR 6b adds the rest of the sheet catalogue
+    assert len(CASES) == 82  # owner decision Q1: PR 6's 46 and PR 6b's 36
 
 
 def test_every_group_has_its_minimum() -> None:
@@ -137,8 +138,12 @@ def _fixture_texts() -> Iterator[tuple[str, str]]:
     for case in CASES:
         folder = FIXTURES_DIR / case.name
         source = (folder / case.source_name).read_bytes()
-        if case.input_type in ("eml", "csv"):
+        if case.input_type == "eml":
             yield f"{case.name}/source", source.decode("utf-8")
+        elif case.input_type == "csv":
+            # PR 6b: UTF-16 and Windows-1252 sources too, decoded with the case's own
+            # encoding (`test_each_csv_decodes_as_declared` ties it to the parser's).
+            yield f"{case.name}/source", _declared_text(case, source)
         elif case.input_type == "xlsx":
             yield f"{case.name}/source", _xlsx_text(source)
         text = document_text(case.name)
@@ -146,6 +151,29 @@ def _fixture_texts() -> Iterator[tuple[str, str]]:
             yield f"{case.name}/text", text
         for name in ("expected.json", "meta.json"):
             yield f"{case.name}/{name}", (folder / name).read_text(encoding="utf-8")
+
+
+_BOMS = {"utf-8": codecs.BOM_UTF8, "utf-16-le": codecs.BOM_UTF16_LE}
+
+
+def _declared_text(case: Case, source: bytes) -> str:
+    """The CSV decoded with the encoding its spec declares (minus the declared BOM),
+    independently of the parser (dev L, PR 6b)."""
+    doc = case.document
+    assert isinstance(doc, SheetDoc) and doc.kind == "csv", case.name
+    if doc.bom:
+        bom = _BOMS[doc.encoding]
+        assert source.startswith(bom), case.name
+        source = source[len(bom) :]
+    return source.decode(doc.encoding)
+
+
+@pytest.mark.parametrize("case", [c for c in CASES if c.input_type == "csv"], ids=lambda c: c.name)
+def test_each_csv_decodes_as_declared(case: Case) -> None:
+    source = (FIXTURES_DIR / case.name / case.source_name).read_bytes()
+    decoded = decode_csv(source)
+    assert decoded.text == _declared_text(case, source)
+    assert decoded.guessed is (case.document.encoding == "cp1252")  # type: ignore[union-attr]
 
 
 def _source_texts(*folders: str) -> Iterator[tuple[str, str]]:
@@ -235,30 +263,6 @@ def test_every_phone_number_is_555_01xx() -> None:
 )
 def test_the_phone_scan_itself(text: str, found: set[str]) -> None:
     assert _phones(text) == found
-
-
-def test_no_document_prints_a_thousands_separator_without_decimals() -> None:
-    bad = []
-    for case in CASES:
-        text = document_text(case.name)
-        if text is not None:
-            bad += [(case.name, m) for m in _BARE_THOUSANDS_RE.findall(text)]
-    assert bad == []
-
-
-@pytest.mark.parametrize(
-    ("text", "found"),
-    [
-        ("1,234", ["1,234"]),
-        ("1,234.50", []),
-        ("12,345,678", ["12,345,678"]),
-        ("0.82", []),
-        ("Fernhill, OH 45991", []),
-        ("3,796.00 and 2.469,00", []),
-    ],
-)
-def test_the_thousands_scan_itself(text: str, found: list[str]) -> None:
-    assert _BARE_THOUSANDS_RE.findall(text) == found
 
 
 def test_each_case_writes_its_seed_once() -> None:

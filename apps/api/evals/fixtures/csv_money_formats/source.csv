@@ -1,0 +1,8 @@
+PO Number,CBM-PO-30644
+
+Line,Item #,Description,Qty,UoM,Unit Price,Ext Price
+1,CBM-97010,"Pallet rack upright frame, 12 ft",1,EA,"$1,234.50","$1,234.50"
+2,CBM-97022,"Hose bibb key, four-way",3,EA,$12,$36.00
+3,CBM-60019,"Paper towel, roll, 800 ft",4,CS,$42.00,$168.00
+4,CBM-51400,"Duct tape, silver, 2 in x 60 yd",6,RL,$5.95,$35.70
+,,,,,Total,"$1,474.20"

@@ -164,6 +164,7 @@ class _Renderer:
         terms = [b for b in doc.blocks if b.where == "terms_page"]
         self.total_pages = len(self.groups) + (1 if terms else 0)
         self.page = 1
+        self._colored = False  # a non-black block color is set (`_ink`)
         self._check_columns()
 
     # --- checks ------------------------------------------------------------------------
@@ -257,9 +258,11 @@ class _Renderer:
                 pen.centered(top - 32, "  |  ".join(issuer[1:]), size=8)
             y = top - 34
             for block in self._blocks("top"):
+                self._ink(block)
                 for line in block.lines:
                     y -= block.size + 2.5
                     pen.centered(y, line, size=block.size)
+                self._ink(None)
             pen.rule(y - 6)
             pen.centered(y - 26, doc.title, font=BOLD, size=16)
             y = self._field_rows(MARGIN, y - 34, self._fields())
@@ -273,9 +276,11 @@ class _Renderer:
                 y -= LEADING
                 pen.text(MARGIN, y, line)
         for block in self._blocks("top"):
+            self._ink(block)
             for line in block.lines:
                 y -= block.size + 2.5
                 pen.text(MARGIN, y, line, size=block.size)
+            self._ink(None)
         pen.text_right(pen.right, top - 16, doc.title, font=BOLD, size=18)
         fields_x = pen.right - 210
         if doc.layout == "two_column":
@@ -421,6 +426,7 @@ class _Renderer:
         if terms:
             self._new_page()
             for block in terms:
+                self._ink(block)
                 if block.title:
                     self.pen.y -= 16
                     self.pen.text(MARGIN, self.pen.y, block.title, font=BOLD, size=12)
@@ -428,6 +434,7 @@ class _Renderer:
                 for line in block.lines:
                     self.pen.paragraph(MARGIN, line, self.pen.right - MARGIN, size=block.size)
                     self.pen.y -= 4
+                self._ink(None)
         self._footer()
         self.pdf.showPage()
         self.pdf.save()
@@ -450,6 +457,7 @@ class _Renderer:
             pen.text(MARGIN, pen.y, f"{self.doc.notes_label}:", font=BOLD)
             pen.paragraph(MARGIN, self.case.header.notes, pen.right - MARGIN)
         for block in self._blocks("below_table"):
+            self._ink(block)
             pen.y -= 8
             if block.title:
                 pen.need(LEADING)
@@ -457,21 +465,35 @@ class _Renderer:
                 pen.text(MARGIN, pen.y, block.title, font=BOLD)
             for line in block.lines:
                 pen.paragraph(MARGIN, line, pen.right - MARGIN, size=block.size)
+            self._ink(None)
         bottom = self._blocks("bottom")
         if bottom:
             lines = [
-                (wrapped, b.size)
+                (wrapped, b)
                 for b in bottom
                 for line in b.lines
                 for wrapped in pen.wrap(line, pen.right - MARGIN, size=b.size)
             ]
-            height = sum(size + 2 for _, size in lines)
+            height = sum(b.size + 2 for _, b in lines)
             if pen.y - height < BOTTOM:
                 raise ValueError("page overflow: the bottom block doesn't fit")
             y = BOTTOM + height
-            for text, size in lines:
-                y -= size + 2
-                pen.text(MARGIN, y, text, size=size)
+            for text, block in lines:
+                y -= block.size + 2
+                self._ink(block)
+                pen.text(MARGIN, y, text, size=block.size)
+                self._ink(None)
+
+    def _ink(self, block: Block | None) -> None:
+        """The block's text color (None: back to black). Black blocks write no color
+        operator at all, so PDFs without colored text keep their exact bytes."""
+        black = (0.0, 0.0, 0.0)
+        if block is not None and block.color != black:
+            self.pdf.setFillColorRGB(*block.color)
+            self._colored = True
+        elif block is None and self._colored:
+            self.pdf.setFillColorRGB(*black)
+            self._colored = False
 
 
 def render(case: Case, doc: PdfDoc) -> PdfResult:

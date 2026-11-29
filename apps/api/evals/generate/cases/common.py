@@ -64,7 +64,7 @@ def product(
     uom: bool = True,
 ) -> Line:
     if not 0 < qty < 1000:
-        raise ValueError("quantities stay under 1000 (never printed as 1,234)")
+        raise ValueError("quantities stay under 1000")
     unit = item.price
     return Line(
         no=None if no is None else str(no),

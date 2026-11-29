@@ -12,7 +12,12 @@ from datetime import date
 from decimal import Decimal
 
 from evals.generate.cases.common import customer_pn, d, pick, site, when
-from evals.generate.cases.sheet_builder import SheetBuilder, address_not_scored
+from evals.generate.cases.sheet_builder import (
+    SheetBuilder,
+    address_not_scored,
+    input_warnings,
+    table_warnings,
+)
 from evals.generate.data import (
     BRINDLEWOOD,
     CORVANTHE,
@@ -103,20 +108,23 @@ def sheet_case(
     for address in ("ship_to", "bill_to"):
         if getattr(header, address) is not None:
             not_scored = address_not_scored(address) + not_scored
+    document = builder.document(**doc)
     return Case(
         name=name,
         group=group,
         seed=seed,
         header=header,
         lines=tuple(builder.lines),
-        document=builder.document(**doc),
+        document=document,
         sender_email=party.buyer_email,
         received_at=when(day, 15, 20),
         tags=("spreadsheet", *tags),
+        document_type=builder.document_type,
         not_scored=not_scored,
         known_gap=known_gap,
         known_gap_raw_texts=builder.gap_texts(),
-        expected_extraction_warnings=builder.warnings() + extra_warnings,
+        expected_input_warnings=input_warnings(document),
+        expected_extraction_warnings=table_warnings(document) + builder.warnings() + extra_warnings,
         checks=checks,
     )
 

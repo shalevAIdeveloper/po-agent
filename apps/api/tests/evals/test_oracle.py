@@ -88,8 +88,15 @@ def _expected(case: Case) -> PurchaseOrderExtraction:
     return expected.load((FIXTURES_DIR / case.name / EXPECTED_NAME).read_bytes())
 
 
-def test_there_are_eleven_sheet_cases_four_follow_ups_and_two_known_gaps() -> None:
-    assert len(SHEETS) == 11
+def test_there_are_44_sheet_documents_and_two_known_gaps() -> None:
+    # 38 in the sheet group, 3 not-a-PO sheets, 3 injection sheets (PR 6 + PR 6b).
+    assert len(SHEETS) == 44
+    groups = [c.group for c in CASES if isinstance(c.document, SheetDoc)]
+    assert (groups.count("sheet"), groups.count("not_a_po"), groups.count("injection")) == (
+        38,
+        3,
+        3,
+    )
     gaps = sorted(c.name for c in CASES if c.known_gap)
     assert gaps == ["xlsx_mid_table_subtotal", "xlsx_repeated_header_mid_table"]
     assert all(c.known_gap == ("M1-SHEET-TAIL",) for c in CASES if c.known_gap)
@@ -175,8 +182,11 @@ def test_not_scored_lists_only_what_the_sheet_path_cannot_produce(case: Case) ->
         # Each not-scored path is a real difference: dropping it from the list would fail.
         others = [p for p in _meta(case).not_scored if p != path]
         if _scored(patched, others) == _scored(truth, others):
-            # Allowed only when both are null there (an address part the sheet doesn't print).
-            assert path.startswith(("header.ship_to.", "header.bill_to.")), path
+            # Allowed only when both are null there: an address part the sheet doesn't
+            # print, or (PR 6b) any header field of a not_a_po case, which is never
+            # scored by rule (Q3), not because the sheet path can't produce it.
+            not_a_po = truth.document_type == "not_a_po" and path.startswith("header.")
+            assert not_a_po or path.startswith(("header.ship_to.", "header.bill_to.")), path
             assert _at(_scored(patched, []), path) is None, path
             assert _at(_scored(truth, []), path) is None, path
 

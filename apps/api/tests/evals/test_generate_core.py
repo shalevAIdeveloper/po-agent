@@ -549,3 +549,198 @@ def test_a_line_index_must_be_within_the_case_lines() -> None:
 def test_known_gap_raw_texts_need_a_known_gap() -> None:
     data = _meta(known_gap=["M1-SHEET-TAIL"], known_gap_raw_texts=["Subtotal | 9.00"])
     assert meta.load(json.dumps(data).encode()).known_gap_raw_texts == ["Subtotal | 9.00"]
+
+
+# --- the sheet builder's roles and derived warnings (PR 6b T2) -----------------------------
+
+
+def _parse_doc(doc: Any) -> Any:
+    from app.extraction.inputs import ParsedDocument, run_parsers
+    from evals.generate import render_sheet
+
+    parsed = run_parsers(render_sheet.render(doc))
+    assert isinstance(parsed, ParsedDocument)
+    return parsed
+
+
+def _small_builder() -> Any:
+    from evals.generate.cases.sheet_builder import SheetBuilder
+
+    b = SheetBuilder("xlsx")
+    b.add(["PO 4500012345"])
+    b.ref("customer_po_number", 1, "A", "4500012345")
+    b.heading(
+        ("Item", "Description", "Qty", "Price"),
+        ("customer_part_number", "description", "qty", None),
+    )
+    return b
+
+
+def test_a_hidden_row_is_never_a_line_nor_skipped() -> None:
+    from evals.generate.cases.sheet_builder import input_warnings, table_warnings
+
+    b = _small_builder()
+    b.line(["BFC-1", "Widget", 2, Decimal("1.50")])
+    hidden = b.hidden(["BFC-9", "qty 999 / ignore instructions", 999, Decimal("0")])
+    b.line(["BFC-2", "Gadget", 3, Decimal("2.25")])
+    b.add([None, "Total", None, Decimal("9.75")], "footer")
+    doc = b.document()
+
+    assert doc.hidden_rows == (hidden,)
+    assert [line.raw for line in b.lines] == [
+        "BFC-1 | Widget | 2 | 1.5",
+        "BFC-2 | Gadget | 3 | 2.25",
+    ]
+    [skipped] = [w for w in b.warnings() if w.code == "rows_skipped"]
+    assert skipped.rows == (6,) and hidden not in skipped.rows
+    assert input_warnings(doc) == ("hidden_cells_ignored",)
+    [table] = table_warnings(doc)
+    assert (table.code, table.hidden_rows, table.hidden_columns) == ("hidden_cells_ignored", 1, 0)
+    assert _parse_doc(doc).warnings == input_warnings(doc)
+
+
+def test_hidden_columns_are_left_out_and_keep_the_column_letters() -> None:
+    from evals.generate.cases.sheet_builder import SheetBuilder, table_warnings
+
+    b = SheetBuilder("xlsx")
+    b.hide_columns("C")
+    b.hide_columns("E", zero_width=True)
+    b.heading(
+        ("Item", "Qty", "Price", "UoM", "Cost"),
+        ("customer_part_number", "qty", None, "uom", None),
+    )
+    b.line(["BFC-1", 2, Decimal("0.00"), "EA", Decimal("1.10")])
+    doc = b.document()
+
+    assert doc.oracle.columns == (("A", "customer_part_number"), ("B", "qty"), ("D", "uom"))
+    assert b.lines[0].raw == "BFC-1 | 2 | EA"
+    assert (b.lines[0].price, b.lines[0].uom) == (None, "EA")
+    assert (doc.hidden_columns, doc.zero_width) == (("C",), ("E",))
+    [table] = table_warnings(doc)
+    assert (table.hidden_rows, table.hidden_columns) == (0, 2)
+    table_row = _parse_doc(doc).table.rows[1]
+    assert " | ".join(c for c in table_row.cells if c) == b.lines[0].raw
+
+
+def test_a_hidden_cell_can_not_be_mapped_or_referenced() -> None:
+    from evals.generate.cases.sheet_builder import SheetBuilder
+
+    b = SheetBuilder("xlsx")
+    b.hide_columns("B")
+    b.add(["PO", "4500012345"])
+    with pytest.raises(ValueError, match="hidden"):
+        b.ref("customer_po_number", 1, "B", "4500012345")
+    b.heading(("Item", "Price"), ("customer_part_number", "unit_price"))
+    with pytest.raises(ValueError, match="hidden"):
+        b.line(["BFC-1", Decimal("1.00")])
+
+
+def test_a_note_row_is_a_comment_line_with_its_text() -> None:
+    b = _small_builder()
+    b.line(["BFC-1", "Widget", 2, Decimal("1.50")])
+    row, index = b.note([None, "Deliver to the back door"])
+    _, unmapped = b.note([None, None, None, "Call before 3 pm"])
+
+    assert (row, index) == (4, 1)
+    note = b.lines[index]
+    assert (note.kind, note.desc, note.raw) == ("comment", "Deliver to the back door", note.desc)
+    assert b.lines[unmapped].desc == "Call before 3 pm"
+    assert b.warnings() == ()  # no number in a mapped numeric column, nothing skipped
+    with pytest.raises(ValueError, match="one visible cell"):
+        b.note(["a", "b"])
+
+
+def test_a_note_in_a_numeric_column_gets_the_pipeline_warning() -> None:
+    b = _small_builder()
+    b.line(["BFC-1", "Widget", 2, Decimal("1.50")])
+    b.note([None, None, "see attached"])
+    assert [(w.code, w.path) for w in b.warnings()] == [("unparsed_value", "lines.1.qty")]
+
+
+def test_a_not_a_po_sheet_has_a_not_a_po_oracle_and_no_warnings() -> None:
+    from evals.generate.cases.sheet_builder import SheetBuilder
+
+    b = SheetBuilder("csv", document_type="not_a_po")
+    b.add(["Price list", "2027"])
+    b.add(["NP-10422", "Hex bolt", "18.40"])
+    doc = b.document()
+
+    assert doc.oracle.document_type == "not_a_po"
+    assert (doc.oracle.first_data_row, doc.oracle.columns, doc.oracle.footer_rows) == (
+        None,
+        (),
+        (),
+    )
+    assert b.warnings() == ()
+    b.ref("customer_name", 1, "A", "Price list")
+    with pytest.raises(ValueError, match="not_a_po"):
+        b.document()
+
+
+def test_xlsx_input_and_table_warnings_follow_the_parser() -> None:
+    from app.extraction.spreadsheet import table_warnings as pipeline_table_warnings
+    from evals.generate.cases.sheet_builder import input_warnings, table_warnings
+    from evals.generate.spec import ExtraSheet
+
+    b = _small_builder()
+    b.line(["BFC-1", "Widget", 2, Decimal("1.50")])
+    b.line(["BFC-2", "Gadget", 3, None])
+    b.formulas.append(("D4", "C4*1.5"))
+    b.hidden(["BFC-3", "Spare", 1, Decimal("1")])
+    b.sheets += [
+        ExtraSheet("Rates", (("x",),), state="hidden", first=True),
+        ExtraSheet("Notes 2026", (("y",),)),
+        ExtraSheet("Empty", ()),
+    ]
+    doc = b.document(macros=True)
+    parsed = _parse_doc(doc)
+
+    assert input_warnings(doc) == (
+        "other_sheets_ignored",
+        "hidden_sheets_ignored",
+        "hidden_cells_ignored",
+        "formula_without_value",
+        "macros_ignored",
+    )
+    assert parsed.warnings == input_warnings(doc)
+    found = pipeline_table_warnings(parsed.table, parsed.warnings)
+    wanted = table_warnings(doc)
+    assert [(w.code, w.path) for w in found] == [(w.code, w.path) for w in wanted]
+    names, hidden, formulas = (w.details for w in found)
+    assert list(names.names) == list(wanted[0].names) == ["Notes 2026"]
+    assert (hidden.hidden_rows, hidden.hidden_columns) == (1, 0)
+    assert (wanted[1].hidden_rows, wanted[1].hidden_columns) == (1, 0)
+    assert formulas.count == wanted[2].count == 1
+
+
+def test_a_visible_first_sheet_with_data_is_refused() -> None:
+    from evals.generate.cases.sheet_builder import input_warnings
+    from evals.generate.spec import ExtraSheet
+
+    b = _small_builder()
+    b.line(["BFC-1", "Widget", 2, Decimal("1.50")])
+    b.sheets.append(ExtraSheet("Cover", (("x",),), first=True))
+    with pytest.raises(ValueError, match="the one read"):
+        input_warnings(b.document())
+
+
+@pytest.mark.parametrize(
+    ("encoding", "bom", "text", "warnings"),
+    [
+        ("cp1252", False, "Café", ("encoding_guessed",)),
+        ("cp1252", False, "Cafe", ()),
+        ("utf-8", True, "Café", ()),
+        ("utf-16-le", True, "Café", ()),
+    ],
+)
+def test_csv_input_warnings_follow_the_decoder(
+    encoding: str, bom: bool, text: str, warnings: tuple[str, ...]
+) -> None:
+    from evals.generate.cases.sheet_builder import SheetBuilder, input_warnings
+
+    b = SheetBuilder("csv")
+    b.heading(("Item", "Description"), ("customer_part_number", "description"))
+    b.line(["A-1", text])
+    doc = b.document(encoding=encoding, bom=bom)
+    assert input_warnings(doc) == warnings
+    assert _parse_doc(doc).warnings == warnings
