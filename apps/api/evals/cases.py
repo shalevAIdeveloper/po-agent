@@ -24,6 +24,8 @@ EXPECTED_NAME: Final = "expected.json"
 META_NAME: Final = "meta.json"
 SOURCE_GLOB: Final = "source.*"
 FIXTURE_SET_VERSION: Final = 1
+# expected.json of the longest committed case is about 40 KB.
+MAX_JSON_BYTES: Final = 5 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -49,6 +51,13 @@ def sources(case: Case) -> list[Path]:
     return [p for p in case.path.glob(SOURCE_GLOB) if p.is_file()]
 
 
+def _read_capped(path: Path) -> bytes:
+    """The file's bytes, refused unread above `MAX_JSON_BYTES` (`sec` L)."""
+    if path.stat().st_size > MAX_JSON_BYTES:
+        raise CaseFileError("expected.json or meta.json too large")
+    return path.read_bytes()
+
+
 def load(case: Case, root: Path) -> LoadedCase:
     """The case's files, validated. `root`: the resolved fixtures root every file must
     resolve inside (the structural check already ran: one source, an expected.json)."""
@@ -56,13 +65,13 @@ def load(case: Case, root: Path) -> LoadedCase:
     meta_path = case.path / META_NAME
     try:
         expected = PurchaseOrderExtraction.model_validate_json(
-            (case.path / EXPECTED_NAME).read_bytes()
+            _read_capped(case.path / EXPECTED_NAME)
         )
         meta: CaseMeta | None = None
         if meta_path.exists() or not case.private:
             if not meta_path.is_file() or not meta_path.resolve().is_relative_to(root):
                 raise CaseFileError("no usable meta.json")
-            meta = CaseMeta.model_validate_json(meta_path.read_bytes())
+            meta = CaseMeta.model_validate_json(_read_capped(meta_path))
             check_line_paths(meta, len(expected.lines))
     except (OSError, ValidationError, ValueError):
         # Pydantic errors quote the input: never shown.

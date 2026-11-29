@@ -10,7 +10,8 @@ builds the real provider adapter; `--live` stays unimplemented until PR 8 (Q-PR7
 Exit codes (also in evals/README.md), checked in this order:
     2  usage error, or --help (argparse); --write-baseline with --fail-on-regression;
        --include-private, or any private case, with --fail-on-regression or
-       --write-baseline (Q-PR7-5: the baseline holds public cases only)
+       --write-baseline (Q-PR7-5: the baseline holds public cases only); either one
+       with a --fixtures folder other than FIXTURES_DIR (`sec` M)
     10 --live without a non-empty LLM_API_KEY
     11 --live with a key: not implemented until PR 8
     20 no fixture cases found
@@ -96,23 +97,34 @@ def _is_private_name(name: str) -> bool:
 def _discover(fixtures: Path, include_private: bool) -> list[Case]:
     """Cases are the non-hidden, non-symlink subdirectories; `private/` only on request.
 
-    A case is private (name never printed, recording under recordings/private/) when it
-    sits in a `private` folder, when any part of the given path is named `private`, or
-    when it resolves into FIXTURES_DIR/private (e.g. through a symlinked alias).
+    A case is public (its name printed, its values in the report files) only when it
+    resolves inside FIXTURES_DIR and outside FIXTURES_DIR/private, and nothing on its
+    path is named `private`. Every other case is private (name never printed, recording
+    under recordings/private/, outcome-only reports): a `--fixtures` folder elsewhere
+    may hold real POs whose folder names carry customer data (`sec` M).
+    Junctions (Windows) are skipped like symlinks.
     """
     if not fixtures.is_dir():
         return []
+    public_root = FIXTURES_DIR.resolve()
     private_root = (FIXTURES_DIR / PRIVATE_DIRNAME).resolve()
     path_is_private = any(_is_private_name(part) for part in fixtures.parts)
+
+    def is_public(path: Path) -> bool:
+        where = path.resolve()
+        return where.is_relative_to(public_root) and not where.is_relative_to(private_root)
 
     def cases_in(folder: Path, private: bool) -> list[Case]:
         found = sorted(
             p
             for p in folder.iterdir()
-            if p.is_dir() and not p.is_symlink() and not p.name.startswith(".")
+            if p.is_dir()
+            and not p.is_symlink()
+            and not p.is_junction()
+            and not p.name.startswith(".")
         )
         return [
-            Case(p.name, p, private or path_is_private or p.resolve().is_relative_to(private_root))
+            Case(p.name, p, private or path_is_private or not is_public(p))
             for p in found
             if not _is_private_name(p.name)
         ]
@@ -263,6 +275,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _fail(EXIT_USAGE, "--write-baseline and --fail-on-regression exclude each other")
     if args.include_private and (args.fail_on_regression or args.write_baseline):
         return _fail(EXIT_USAGE, "--include-private never meets the baseline (public cases only)")
+    if (args.fail_on_regression or args.write_baseline) and (
+        args.fixtures is not None and args.fixtures.resolve() != FIXTURES_DIR.resolve()
+    ):
+        # The baseline is the committed fixture set: another folder never meets it.
+        return _fail(EXIT_USAGE, "the baseline is only for the committed evals/fixtures")
 
     if args.live:
         if not os.environ.get("LLM_API_KEY", "").strip():

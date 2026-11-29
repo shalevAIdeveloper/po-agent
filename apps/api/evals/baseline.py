@@ -38,6 +38,8 @@ from evals.scoring import SCORING_VERSION, Counts, RunScore
 BASELINE_VERSION: Final = "eval_baseline.v1"
 # A headline metric may drop by at most this much (0.5 percentage points).
 TOLERANCE: Final = Fraction(5, 1000)
+# A real baseline is about 2 KB; checked before the file is read (`sec` L).
+MAX_BASELINE_BYTES: Final = 5 * 1024 * 1024
 
 NonNegative = Annotated[int, Field(ge=0, strict=True)]
 Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
@@ -178,6 +180,8 @@ def write(path: Path, baseline: Baseline) -> None:
 
 def load(path: Path) -> Baseline:
     try:
+        if path.stat().st_size > MAX_BASELINE_BYTES:
+            raise BaselineError("baseline is too large")
         data: Any = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         raise BaselineError("baseline is not readable JSON") from None

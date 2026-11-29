@@ -23,6 +23,9 @@ from app.llm.errors import LLMError
 from app.llm.types import LLMResult, StructuredRequest
 
 CASSETTE_VERSION: Final = 1
+# Far above any answer (max output tokens are a few tens of thousands); checked before
+# a cassette is read.
+MAX_CASSETTE_BYTES: Final = 2 * 1024 * 1024
 _CASSETTE_KEYS: Final = frozenset(
     {
         "cassette_version",
@@ -138,6 +141,14 @@ class ReplayLLMClient:
         path = cassette_path(self._directory, request)
         if not path.is_file():
             raise LLMError("llm_replay_miss")
+        if (
+            path.is_symlink()
+            or path.resolve().parent != self._directory.resolve()
+            or path.stat().st_size > MAX_CASSETTE_BYTES
+        ):
+            # A link out of the case folder, or a file no answer could be (`sec` L): never
+            # read, a miss like any other unusable cassette.
+            raise LLMError("llm_replay_miss", detail="cassette is not a plain file in place")
         cassette = _load_cassette(path)
         if (
             cassette is None

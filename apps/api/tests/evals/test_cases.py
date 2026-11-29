@@ -53,3 +53,24 @@ def test_a_case_error_never_carries_the_file_content(tmp_path: Path) -> None:
 
     assert "SECRET-VALUE" not in str(caught.value)
     assert caught.value.__cause__ is None
+
+
+@pytest.mark.parametrize("name", ["expected.json", "meta.json"])
+def test_an_oversized_case_file_is_refused_unread(
+    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (loaded,) = _copy(tmp_path, "pdf_grid_basic")
+    size = (loaded.case.path / name).stat().st_size
+    monkeypatch.setattr(cases, "MAX_JSON_BYTES", size - 1)
+    reads: list[str] = []
+    real = Path.read_bytes
+
+    def tracking(self: Path) -> bytes:
+        reads.append(self.name)
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", tracking)
+
+    with pytest.raises(cases.CaseFileError):
+        cases.load(loaded.case, (tmp_path / "fixtures").resolve())
+    assert name not in reads

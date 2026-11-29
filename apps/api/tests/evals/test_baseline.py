@@ -269,3 +269,15 @@ def test_better_numbers_always_pass() -> None:
 def test_a_metric_without_a_denominator_is_skipped() -> None:
     baseline = _baseline(_counts(header_correct=0, header_scored=0))
     assert bl.gate(baseline, _counts(header_correct=0, header_scored=0)) == []
+
+
+def test_an_oversized_baseline_is_unusable_and_never_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "baseline.json"
+    bl.write(path, _baseline())
+    monkeypatch.setattr(bl, "MAX_BASELINE_BYTES", path.stat().st_size - 1)
+    monkeypatch.setattr(Path, "read_text", lambda *_a, **_k: pytest.fail("read"))
+
+    with pytest.raises(bl.BaselineError, match="too large"):
+        bl.load(path)

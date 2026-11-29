@@ -108,10 +108,28 @@ _META: dict[str, Any] = {
 }
 
 
+# These read the committed evals/fixtures (FIXTURES_DIR stays the package's for them).
+_COMMITTED_FIXTURE_TESTS = frozenset(
+    {
+        "test_fixtures_dir_is_the_packages_fixtures",
+        "test_the_committed_fixtures_have_cases_and_no_recordings_yet",
+        "test_running_as_a_module_exits_non_zero",
+        "test_ci_command_exits_missing_recordings",
+    }
+)
+
+
 @pytest.fixture(autouse=True)
-def _isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """No real key, no network, and recordings/baseline in tmp (never the repo's)."""
+def _isolated(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    """No real key, no network, and recordings/baseline in tmp (never the repo's).
+
+    `tmp_path / "fixtures"` stands in for the committed fixtures root: only a case under
+    FIXTURES_DIR is public (`sec` M), so the tests' public cases live there."""
     monkeypatch.delenv("LLM_API_KEY", raising=False)
+    if request.function.__name__ not in _COMMITTED_FIXTURE_TESTS:
+        monkeypatch.setattr(run, "FIXTURES_DIR", tmp_path / "fixtures")
     monkeypatch.setattr(run, "RECORDINGS_DIR", tmp_path / "recordings")
     monkeypatch.setattr(run, "BASELINE_PATH", tmp_path / "baseline.json")
     monkeypatch.setattr(run, "REPORTS_DIR", tmp_path / "reports")
@@ -296,9 +314,15 @@ def test_flags_that_contradict_the_baseline_are_usage_errors(
 
 @pytest.mark.parametrize("flag", ["--write-baseline", "--fail-on-regression"])
 def test_cases_private_by_their_path_never_meet_the_baseline(
-    flag: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    flag: str,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Even the fixtures root itself: a path through a `private` folder makes its cases
+    # private, and they never meet the baseline.
     fixtures = tmp_path / "private" / "fixtures"
+    monkeypatch.setattr(run, "FIXTURES_DIR", fixtures)
     _case(fixtures, "customer_po")
     _record("customer_po", private=True)
 
@@ -307,6 +331,52 @@ def test_cases_private_by_their_path_never_meet_the_baseline(
     assert code == run.EXIT_USAGE
     assert err == "evals: private cases never meet the baseline (public cases only)\n"
     assert not run.BASELINE_PATH.exists()
+
+
+@pytest.mark.parametrize("flag", ["--write-baseline", "--fail-on-regression"])
+def test_the_baseline_flags_need_the_committed_fixtures_root(
+    flag: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    # sec M / dev Info: the baseline is the committed fixture set, never another folder.
+    elsewhere = tmp_path / "elsewhere"
+    _case(elsewhere, "clean_pdf")
+    _record("clean_pdf", private=True)
+
+    code, err = _main(capsys, "--replay", flag, "--fixtures", str(elsewhere))
+
+    assert code == run.EXIT_USAGE
+    assert err == "evals: the baseline is only for the committed evals/fixtures\n"
+    assert not run.BASELINE_PATH.exists()
+    # The same root as FIXTURES_DIR, spelled differently, is fine.
+    _case(run.FIXTURES_DIR, "clean_pdf")
+    _record("clean_pdf")
+    same = run.FIXTURES_DIR / "." / "clean_pdf" / ".."
+    code, _, err = _run(capsys, "--replay", "--write-baseline", "--fixtures", str(same))
+    assert (code, err) == (0, "")
+
+
+def test_a_case_outside_the_committed_fixtures_is_private(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    # sec M: a --fixtures folder elsewhere may hold real POs named after their customer.
+    outside = tmp_path / "downloads"
+    _case(outside, "acme_po_4411")
+
+    code, err = _main(capsys, "--replay", "--fixtures", str(outside))
+
+    assert code == run.EXIT_MISSING_RECORDINGS
+    assert err == "evals: 1 case(s) without a recording: 1 private\n"
+
+    _record("acme_po_4411", private=True)
+    code, out, err = _run(capsys, "--replay", "--fixtures", str(outside))
+
+    assert (code, err) == (0, "")
+    assert "acme_po_4411" not in out
+    (report_file,) = run.REPORTS_DIR.glob("*.json")
+    text = report_file.read_text(encoding="utf-8")
+    assert "acme_po_4411" not in text
+    assert _DOC_MARKER not in text  # outcome-only: no value reaches the report
+    assert json.loads(text)["cases"][0]["case"] == "private-1"
 
 
 # --- live mode -----------------------------------------------------------------------------
@@ -851,6 +921,7 @@ def test_only_a_scored_replay_that_passes_returns_zero(
         monkeypatch.setattr(run, "RECORDINGS_DIR", root / "recordings")
         monkeypatch.setattr(run, "BASELINE_PATH", root / "baseline.json")
         monkeypatch.setattr(run, "REPORTS_DIR", root / "reports")
+        monkeypatch.setattr(run, "FIXTURES_DIR", root / "fixtures")
         monkeypatch.delenv("LLM_API_KEY", raising=False)
         fixtures = _build_fixtures(root, state)
         if recorded:
@@ -1132,3 +1203,72 @@ def test_a_symlink_inside_the_fixtures_root_is_allowed(
     code, _ = _main(capsys, "--replay", "--fixtures", str(fixtures))
 
     assert code == run.EXIT_MISSING_RECORDINGS
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions are Windows only")
+def test_a_junction_case_directory_is_skipped(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    import _winapi
+
+    outside = _case(tmp_path / "elsewhere", "outside_case")
+    fixtures = tmp_path / "fixtures"
+    fixtures.mkdir()
+    _winapi.CreateJunction(str(outside), str(fixtures / "linked_case"))
+
+    code, err = _main(capsys, "--replay", "--fixtures", str(fixtures))
+
+    assert code == run.EXIT_NO_FIXTURES
+    assert "outside" not in err and "linked_case" not in err
+
+
+# --- size caps before reading (sec L) ------------------------------------------------------
+
+
+def test_an_oversized_expected_json_is_an_invalid_case(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from evals import cases
+
+    fixtures = tmp_path / "fixtures"
+    _case(fixtures, "clean_pdf")
+    _record("clean_pdf")
+    monkeypatch.setattr(cases, "MAX_JSON_BYTES", 64)
+
+    code, err = _main(capsys, "--replay", "--fixtures", str(fixtures))
+
+    assert code == run.EXIT_INVALID_FIXTURE
+    assert err == "evals: 1 case(s) with an invalid expected.json or meta.json: clean_pdf\n"
+
+
+def test_an_oversized_baseline_is_unusable(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from evals import baseline
+
+    fixtures = tmp_path / "fixtures"
+    _case(fixtures, "clean_pdf")
+    _record("clean_pdf")
+    _write_baseline(capsys, fixtures)
+    monkeypatch.setattr(baseline, "MAX_BASELINE_BYTES", 64)
+
+    code, err = _main(capsys, "--replay", "--fail-on-regression", "--fixtures", str(fixtures))
+
+    assert code == run.EXIT_BASELINE_UNUSABLE
+    assert err == "evals: baseline is too large\n"
+
+
+def test_an_oversized_cassette_is_a_request_not_recorded(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.llm import fake
+
+    fixtures = tmp_path / "fixtures"
+    _case(fixtures, "clean_pdf")
+    _record("clean_pdf")
+    monkeypatch.setattr(fake, "MAX_CASSETTE_BYTES", 64)
+
+    code, err = _main(capsys, "--replay", "--fixtures", str(fixtures))
+
+    assert code == run.EXIT_MISSING_RECORDINGS
+    assert err == "evals: 1 case(s) with a request not recorded: clean_pdf\n"

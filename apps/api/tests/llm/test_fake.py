@@ -123,3 +123,45 @@ async def test_tampered_cassette_misses(tmp_path: Path) -> None:
     with pytest.raises(LLMError) as raised:
         await ReplayLLMClient(tmp_path).extract(request)
     assert raised.value.code == "llm_replay_miss"
+
+
+async def test_an_oversized_cassette_is_a_miss_and_never_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = make_request()
+    await RecordingLLMClient(adapter(lambda _r: ok_response()), tmp_path).extract(request)
+    size = cassette_path(tmp_path, request).stat().st_size
+    from app.llm import fake
+
+    monkeypatch.setattr(fake, "MAX_CASSETTE_BYTES", size - 1)
+    reads: list[Path] = []
+    real_read = Path.read_text
+
+    def tracking(self: Path, *args: Any, **kwargs: Any) -> str:
+        reads.append(self)
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", tracking)
+
+    with pytest.raises(LLMError) as raised:
+        await ReplayLLMClient(tmp_path).extract(request)
+    assert raised.value.code == "llm_replay_miss"
+    assert reads == []
+    monkeypatch.setattr(fake, "MAX_CASSETTE_BYTES", size)
+    assert (await ReplayLLMClient(tmp_path).extract(request)).outcome == "ok"
+
+
+async def test_a_symlinked_cassette_is_a_miss(tmp_path: Path) -> None:
+    request = make_request()
+    elsewhere = tmp_path / "elsewhere"
+    await RecordingLLMClient(adapter(lambda _r: ok_response()), elsewhere).extract(request)
+    folder = tmp_path / "case"
+    folder.mkdir()
+    try:
+        cassette_path(folder, request).symlink_to(cassette_path(elsewhere, request))
+    except OSError:
+        pytest.skip("this account cannot create symlinks")
+
+    with pytest.raises(LLMError) as raised:
+        await ReplayLLMClient(folder).extract(request)
+    assert raised.value.code == "llm_replay_miss"

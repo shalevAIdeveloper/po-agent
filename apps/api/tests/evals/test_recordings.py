@@ -4,6 +4,8 @@ import asyncio
 import json
 import shutil
 import subprocess
+import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -160,56 +162,141 @@ def test_replay_settings_never_come_from_the_environment(monkeypatch: pytest.Mon
     assert RUN_SETTINGS.pipeline().extraction.model == "claude-test-extract"
 
 
+# --- run.json and recording folders: links and sizes (sec L) --------------------------------
+
+
+def test_an_oversized_run_json_is_refused_unread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recordings.write_run(tmp_path, RUN_SETTINGS)
+    size = (tmp_path / "run.json").stat().st_size
+    monkeypatch.setattr(recordings, "MAX_RUN_FILE_BYTES", size - 1)
+    with pytest.raises(recordings.RecordingsError, match="invalid"):
+        recordings.read_run(tmp_path)
+    monkeypatch.setattr(recordings, "MAX_RUN_FILE_BYTES", size)
+    assert recordings.read_run(tmp_path) == RUN_SETTINGS
+
+
+def test_a_symlinked_run_json_is_refused(tmp_path: Path) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    recordings.write_run(elsewhere, RUN_SETTINGS)
+    root = tmp_path / "recordings"
+    root.mkdir()
+    try:
+        (root / "run.json").symlink_to(elsewhere / "run.json")
+    except OSError:
+        pytest.skip("this account cannot create symlinks")
+    with pytest.raises(recordings.RecordingsError):
+        recordings.read_run(root)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions are Windows only")
+def test_a_junction_recording_folder_does_not_count(tmp_path: Path) -> None:
+    import _winapi
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "a.json").write_text("{}", encoding="utf-8")
+    root = tmp_path / "recordings"
+    root.mkdir()
+    _winapi.CreateJunction(str(elsewhere), str(root / _EMAIL))
+    assert (root / _EMAIL).is_junction()
+
+    assert not recordings.has_recording(root, _public(_EMAIL))
+
+
 # --- the record guard (M1-REC) -------------------------------------------------------------
 
 
-def _guard(
-    case: Case, target: Path, *, meta: object = "default", fixtures: Path | None = None, rec: Path
+@pytest.fixture
+def roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    """The guard reads run.FIXTURES_DIR / run.RECORDINGS_DIR itself (`sec` L)."""
+    from evals import run
+
+    rec = tmp_path / "recordings"
+    monkeypatch.setattr(run, "RECORDINGS_DIR", rec)
+    return FIXTURES_DIR, rec
+
+
+def _cassette(rec: Path, case: Case) -> Path:
+    return recordings.case_dir(rec, case) / f"{'0' * 64}.json"
+
+
+def test_a_synthetic_committed_case_may_record_into_its_folder(roots: tuple[Path, Path]) -> None:
+    _, rec = roots
+    case = _public(_EMAIL)
+    recordings.check_recordable(case, builders.meta(), _cassette(rec, case))
+
+
+def test_the_guard_takes_no_roots_from_its_caller() -> None:
+    import inspect
+
+    assert list(inspect.signature(recordings.check_recordable).parameters) == [
+        "case",
+        "meta",
+        "cassette",
+    ]
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        lambda rec: rec / _EMAIL / "sub" / "x.json",  # deeper than the case folder
+        lambda rec: rec / "other_case" / "x.json",  # another case's folder
+        lambda rec: rec / "x.json",  # the recordings root
+        lambda rec: rec / "private" / _EMAIL / "x.json",  # the private tree
+        lambda rec: rec.parent / "elsewhere" / _EMAIL / "x.json",
+        lambda rec: rec / "other_case" / ".." / _EMAIL / "sub" / ".." / ".." / "x.json",
+    ],
+)
+def test_a_cassette_must_sit_directly_in_its_case_folder(
+    where: Callable[[Path], Path], roots: tuple[Path, Path]
 ) -> None:
-    recordings.check_recordable(
-        case,
-        builders.meta() if meta == "default" else meta,  # type: ignore[arg-type]
-        target,
-        recordings=rec,
-        fixtures=fixtures or FIXTURES_DIR,
-    )
+    _, rec = roots
+    with pytest.raises(recordings.RecordRefusedError, match="its own case folder"):
+        recordings.check_recordable(_public(_EMAIL), builders.meta(), where(rec))
 
 
-def test_a_synthetic_committed_case_may_record_under_recordings(tmp_path: Path) -> None:
-    rec = tmp_path / "recordings"
-    _guard(_public(_EMAIL), rec / _EMAIL, rec=rec)
-
-
-def test_a_private_case_may_only_record_under_recordings_private(tmp_path: Path) -> None:
-    rec = tmp_path / "recordings"
+def test_a_private_case_may_only_record_under_recordings_private(
+    roots: tuple[Path, Path], tmp_path: Path
+) -> None:
+    _, rec = roots
     private = Case("real_po", FIXTURES_DIR / "private" / "real_po", private=True)
 
-    _guard(private, rec / "private" / "real_po", meta=None, rec=rec)
-    for target in (rec / "real_po", tmp_path / "elsewhere", rec / "private" / ".." / "real_po"):
-        with pytest.raises(recordings.RecordRefusedError, match="private"):
-            _guard(private, target, meta=None, rec=rec)
+    recordings.check_recordable(private, None, _cassette(rec, private))
+    for target in (rec / "real_po" / "x.json", tmp_path / "elsewhere" / "x.json"):
+        with pytest.raises(recordings.RecordRefusedError):
+            recordings.check_recordable(private, None, target)
 
 
-def test_a_public_case_without_synthetic_meta_is_refused(tmp_path: Path) -> None:
-    rec = tmp_path / "recordings"
+def test_a_public_case_without_synthetic_meta_is_refused(roots: tuple[Path, Path]) -> None:
+    _, rec = roots
+    case = _public(_EMAIL)
     with pytest.raises(recordings.RecordRefusedError, match="synthetic"):
-        _guard(_public(_EMAIL), rec / _EMAIL, meta=None, rec=rec)
+        recordings.check_recordable(case, None, _cassette(rec, case))
 
 
-def test_a_public_case_outside_the_committed_fixtures_is_refused(tmp_path: Path) -> None:
-    rec = tmp_path / "recordings"
+def test_a_public_case_outside_the_committed_fixtures_is_refused(
+    roots: tuple[Path, Path], tmp_path: Path
+) -> None:
+    _, rec = roots
     outside = Case("loose", tmp_path / "loose", private=False)
     in_private = Case("x", FIXTURES_DIR / "private" / "x", private=False)
     for case in (outside, in_private):
         with pytest.raises(recordings.RecordRefusedError, match="fixture"):
-            _guard(case, rec / case.name, rec=rec)
+            recordings.check_recordable(case, builders.meta(), _cassette(rec, case))
 
 
-def test_a_public_case_may_not_record_into_private_or_elsewhere(tmp_path: Path) -> None:
-    rec = tmp_path / "recordings"
-    for target in (rec / "private" / _EMAIL, tmp_path / "other" / _EMAIL):
-        with pytest.raises(recordings.RecordRefusedError):
-            _guard(_public(_EMAIL), target, rec=rec)
+def test_the_guard_follows_a_patched_fixtures_root(
+    roots: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from evals import run
+
+    _, rec = roots
+    case = _public(_EMAIL)
+    monkeypatch.setattr(run, "FIXTURES_DIR", tmp_path / "other_root")
+    with pytest.raises(recordings.RecordRefusedError, match="fixture"):
+        recordings.check_recordable(case, builders.meta(), _cassette(rec, case))
 
 
 def test_git_ignores_private_cassettes() -> None:

@@ -58,6 +58,8 @@ def _guards(patch: pytest.MonkeyPatch, root: Path, recordings_dir: Path) -> None
     patch.setattr(run, "RECORDINGS_DIR", recordings_dir)
     patch.setattr(run, "BASELINE_PATH", root / "baseline.json")
     patch.setattr(run, "REPORTS_DIR", root / "reports")
+    # The tmp copy stands in for the committed fixtures root (only its cases are public).
+    patch.setattr(run, "FIXTURES_DIR", root / "fixtures")
     patch.delenv("LLM_API_KEY", raising=False)
 
 

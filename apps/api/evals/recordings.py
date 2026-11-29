@@ -37,6 +37,7 @@ RUN_FILE: Final = "run.json"
 RECORDINGS_VERSION: Final = 1
 PRIVATE_DIRNAME: Final = "private"
 CASSETTE_SUFFIX: Final = ".json"
+MAX_RUN_FILE_BYTES: Final = 64 * 1024
 
 ModelId = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,99}$")]
 
@@ -84,9 +85,9 @@ def case_dir(recordings: Path, case: Case) -> Path:
 
 def has_recording(recordings: Path, case: Case) -> bool:
     """A cheap check before parsing: the case's folder is a real directory inside the
-    recordings root (not a symlink) and holds at least one cassette."""
+    recordings root (not a symlink or a junction) and holds at least one cassette."""
     folder = case_dir(recordings, case)
-    if not folder.is_dir() or folder.is_symlink():
+    if not folder.is_dir() or folder.is_symlink() or folder.is_junction():
         return False
     if not folder.resolve().is_relative_to(recordings.resolve()):
         return False
@@ -94,11 +95,16 @@ def has_recording(recordings: Path, case: Case) -> bool:
 
 
 def read_run(recordings: Path) -> RunSettings | None:
-    """None if there is no `run.json`; `RecordingsError` if it is unusable."""
+    """None if there is no `run.json`; `RecordingsError` if it is unusable: a symlink, a
+    file over `MAX_RUN_FILE_BYTES`, or not valid settings (`sec` L)."""
     path = recordings / RUN_FILE
-    if not path.is_file():
+    if not path.exists() and not path.is_symlink():
         return None
     try:
+        if path.is_symlink() or not path.is_file():
+            raise RecordingsError("recordings/run.json is invalid")
+        if path.stat().st_size > MAX_RUN_FILE_BYTES:
+            raise RecordingsError("recordings/run.json is invalid")
         return RunSettings.model_validate_json(path.read_bytes())
     except (OSError, ValidationError):
         raise RecordingsError("recordings/run.json is invalid") from None
@@ -110,22 +116,25 @@ def write_run(recordings: Path, settings: RunSettings) -> None:
     (recordings / RUN_FILE).write_text(text, encoding="utf-8", newline="\n")
 
 
-def check_recordable(
-    case: Case, meta: CaseMeta | None, target: Path, *, recordings: Path, fixtures: Path
-) -> None:
+def check_recordable(case: Case, meta: CaseMeta | None, cassette: Path) -> None:
     """Refuse a cassette write that could put document data where git sees it.
 
-    - A private case writes only under `recordings/private/`.
-    - A public case needs a `meta.json` with `synthetic: true`, must sit under the
+    Bound to the runner's own roots (`run.FIXTURES_DIR`, `run.RECORDINGS_DIR`), never to
+    paths a caller passes in (`sec` L), and `cassette` must sit directly in the case's
+    own folder (`case_dir`):
+    - a private case writes only under `recordings/private/<case>/`;
+    - a public case needs a `meta.json` with `synthetic: true`, must sit under the
       committed `fixtures/` root but outside `fixtures/private/`, and writes under
-      `recordings/` but outside `recordings/private/`.
+      `recordings/<case>/`.
+    The `--record` flag (PR 8) must call this before every write.
     """
-    private_recordings = (recordings / PRIVATE_DIRNAME).resolve()
-    where = target.resolve()
+    from evals import run
+
+    recordings, fixtures = run.RECORDINGS_DIR, run.FIXTURES_DIR
+    if cassette.resolve().parent != case_dir(recordings, case).resolve():
+        raise RecordRefusedError("a cassette goes directly into its own case folder")
     if case.private:
-        if not where.is_relative_to(private_recordings):
-            raise RecordRefusedError("a private case records only under recordings/private/")
-        return
+        return  # case_dir() is under recordings/private/
     if meta is None or meta.synthetic is not True:
         raise RecordRefusedError("a public case needs a meta.json with synthetic: true")
     path = case.path.resolve()
@@ -133,5 +142,3 @@ def check_recordable(
         (fixtures / PRIVATE_DIRNAME).resolve()
     ):
         raise RecordRefusedError("a public case must be a fixture under evals/fixtures/")
-    if not where.is_relative_to(recordings.resolve()) or where.is_relative_to(private_recordings):
-        raise RecordRefusedError("a public case records under recordings/, not private/")
