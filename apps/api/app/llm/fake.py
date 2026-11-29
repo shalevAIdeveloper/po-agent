@@ -6,13 +6,14 @@
 - `RecordingLLMClient`: wraps a real client and writes a cassette per call (evals
   `--live --record` only). A cassette holds the model's output, usage, model, latency
   and the provider request id: never request headers, the key or the prompt. The output
-  is document data, so record only synthetic fixtures (enforced by the eval runner, PR 7).
+  is document data, so it can't write without a guard (`before_write`, required; the
+  eval runner passes `evals.recordings.check_recordable`, Follow-up M1-REC).
 """
 
 import json
 import os
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -216,14 +217,30 @@ class ReplayLLMClient:
 
 
 class RecordingLLMClient:
-    def __init__(self, inner: LLMClient, directory: Path) -> None:
+    """Writes one cassette per call, only where `before_write` allows (M1 PR 8, D4).
+
+    `before_write(path)` is required (no default): it gets the exact cassette path and
+    raises to refuse. Per call: the inner call; the guard; `mkdir`; the guard again (the
+    folder now exists, so link checks see it); then an exclusive create (`open(..., "x")`),
+    which never overwrites a file and never follows a link planted at the path. A refusal
+    raises before `mkdir`, so a refused cassette leaves no file and no folder.
+    """
+
+    def __init__(
+        self, inner: LLMClient, directory: Path, *, before_write: Callable[[Path], None]
+    ) -> None:
         self._inner = inner
         self._directory = directory
+        self._before_write = before_write
         self.provider = inner.provider
 
     async def extract[T: BaseModel](self, request: StructuredRequest[T]) -> LLMResult[T]:
         result = await self._inner.extract(request)
-        self._directory.mkdir(parents=True, exist_ok=True)
+        path = cassette_path(self._directory, request)
         cassette = json.dumps(to_cassette(request, result), indent=2, ensure_ascii=False) + "\n"
-        cassette_path(self._directory, request).write_text(cassette, encoding="utf-8", newline="\n")
+        self._before_write(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._before_write(path)
+        with path.open("x", encoding="utf-8", newline="\n") as file:
+            file.write(cassette)
         return result

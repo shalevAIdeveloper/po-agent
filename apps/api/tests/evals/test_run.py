@@ -19,7 +19,7 @@ import pytest
 
 from app.extraction.inputs import ParsedDocument, parse_document, run_parsers
 from evals import recordings, run
-from tests.evals.replay_support import RUN_SETTINGS, record
+from tests.evals.replay_support import RUN_SETTINGS, allow_any_write, record
 
 _API_DIR = Path(__file__).resolve().parents[2]
 _REPO_ROOT = _API_DIR.parents[1]
@@ -795,7 +795,9 @@ def test_a_failed_extraction_is_scored_not_skipped(
     from app.llm.fake import FakeLLMClient, FakeResponse, RecordingLLMClient
 
     client = RecordingLLMClient(
-        FakeLLMClient([FakeResponse(raw_output=None, stop_reason="refusal")]), folder
+        FakeLLMClient([FakeResponse(raw_output=None, stop_reason="refusal")]),
+        folder,
+        before_write=allow_any_write,
     )
     run.complete(extract_parsed(client, _parsed(), RUN_SETTINGS.pipeline()))
 
