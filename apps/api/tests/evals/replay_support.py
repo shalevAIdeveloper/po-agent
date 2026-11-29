@@ -6,7 +6,6 @@ answer is the truth: `expected.json` for `extract_po`, the case's oracle mapping
 (`evals/generate/oracle.py`) for `map_columns`.
 """
 
-import asyncio
 from pathlib import Path
 
 from app.extraction.extract import ExtractionResult
@@ -17,7 +16,7 @@ from evals import recordings
 from evals.generate import oracle
 from evals.generate.cases import by_name
 from evals.generate.spec import SheetDoc
-from evals.run import FIXTURES_DIR
+from evals.run import FIXTURES_DIR, complete
 
 RUN_SETTINGS = recordings.RunSettings(
     recordings_version=1,
@@ -45,4 +44,5 @@ def record(
     """Run the pipeline once with scripted answers, writing a cassette per call."""
     fake = FakeLLMClient([FakeResponse(raw_output=answer) for answer in answers])
     client = RecordingLLMClient(fake, directory)
-    return asyncio.run(extract_parsed(client, parsed, settings.pipeline()))
+    # No event loop (it would open a socket pair): the fakes never wait on anything.
+    return complete(extract_parsed(client, parsed, settings.pipeline()))

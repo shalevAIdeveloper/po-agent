@@ -1,34 +1,49 @@
-"""Eval runner, M1 PR 0b bootstrap: checks what a replay needs and always fails.
+"""Eval runner (M1 PR 7): replays recorded answers through the real pipeline and scores them.
 
-Owner rule (docs/plans/m1.md, PR 0b): the CI `evals` job must never pass silently.
-Until scoring exists (PR 7) and a baseline is recorded (PR 9), every outcome exits
-non-zero with its own code and one stderr line. Messages never carry document
-content, key values, or private case names. Nothing here reads a fixture, opens a
-socket, or imports an LLM SDK.
+Owner rule (docs/plans/m1.md, PR 0b): the CI `evals` job must never pass silently. Exit 0
+only after a scored replay of every case: with `--fail-on-regression`, against a usable
+baseline with no regression (PR 9 commits the baseline). Every failure exits non-zero with
+its own code and one stderr line. Messages and the console summary never carry document
+content, field values, key values or private case names. Replay opens no socket and never
+builds the real provider adapter; `--live` stays unimplemented until PR 8 (Q-PR7-8).
 
-Exit codes (also in evals/README.md):
-    2  usage error, or --help (argparse)
+Exit codes (also in evals/README.md), checked in this order:
+    2  usage error, or --help (argparse); --write-baseline with --fail-on-regression;
+       --include-private with --fail-on-regression or --write-baseline (Q-PR7-5)
     10 --live without a non-empty LLM_API_KEY
-    11 --live with a key: not implemented until PR 9
+    11 --live with a key: not implemented until PR 8
     20 no fixture cases found
-    21 a case is invalid or incomplete (exactly one source.*, an expected.json, all
-       resolving inside the fixtures root; symlinked case directories are skipped)
-    22 a case has no recording under RECORDINGS_DIR (recordings/private/ for private)
-    23 no baseline at BASELINE_PATH
-    30 everything present, but scoring is not implemented (PR 7)
+    21 a case is invalid: incomplete (exactly one source.*, an expected.json, all resolving
+       inside the fixtures root; symlinked case directories are skipped), an expected.json
+       or meta.json that doesn't validate, or (during the replay) a source that doesn't parse
+    22 a case has no recording folder (recordings/private/<case> for private cases), no
+       usable recordings/run.json, or (during the replay) a request with no cassette
+    23 --fail-on-regression and no baseline at BASELINE_PATH
+    24 --fail-on-regression and the baseline is unusable (malformed, other version, other
+       scoring or schema version, other fixture set)
+    40 --fail-on-regression and a regression against the baseline
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Coroutine, Iterator, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final, NoReturn
+from typing import TYPE_CHECKING, Any, Final, NoReturn
 
 from evals.cases import Case
+
+if TYPE_CHECKING:
+    from app.extraction.inputs import ParsedDocument
+    from app.extraction.pipeline import PipelineSettings
+    from evals.cases import LoadedCase
+    from evals.scoring import CaseScore
 
 _PACKAGE: Final = Path(__file__).resolve().parent
 FIXTURES_DIR: Final = _PACKAGE / "fixtures"
@@ -44,7 +59,8 @@ EXIT_NO_FIXTURES: Final = 20
 EXIT_INVALID_FIXTURE: Final = 21
 EXIT_MISSING_RECORDINGS: Final = 22
 EXIT_NO_BASELINE: Final = 23
-EXIT_SCORING_NOT_IMPLEMENTED: Final = 30
+EXIT_BASELINE_UNUSABLE: Final = 24
+EXIT_REGRESSION: Final = 40
 
 # Case names are printed; anything else (spaces, customer names, control chars) is not.
 _SAFE_NAME: Final = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -116,19 +132,6 @@ def _is_valid(case: Case, root: Path) -> bool:
     return all(p.resolve().is_relative_to(root) for p in (case.path, *sources, expected))
 
 
-def _has_recording(case: Case, recordings: Path) -> bool:
-    """A file named `<case>.<ext>`: private cases only under recordings/private/, public
-    cases only outside it. Placeholder key: PR 2/7 define the real one (prompt + schema
-    + model hash)."""
-    if not recordings.is_dir():
-        return False
-    for p in recordings.rglob("*"):
-        in_private = _is_private_name(p.relative_to(recordings).parts[0])
-        if in_private == case.private and p.stem == case.name and p.is_file():
-            return True
-    return False
-
-
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m evals.run", description="Run the extraction evals."
@@ -137,6 +140,11 @@ def _parser() -> argparse.ArgumentParser:
     mode.add_argument("--replay", action="store_true", help="score recorded answers (CI)")
     mode.add_argument("--live", action="store_true", help="call the LLM (needs LLM_API_KEY)")
     parser.add_argument("--fail-on-regression", action="store_true")
+    parser.add_argument(
+        "--write-baseline",
+        action="store_true",
+        help="after a scored replay, write evals/baseline.json (reviewed in the PR diff)",
+    )
     parser.add_argument("--fixtures", type=Path, default=None, metavar="DIR")
     parser.add_argument(
         "--include-private", action="store_true", help="also run fixtures/private (local only)"
@@ -144,17 +152,117 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def parse_source(data: bytes) -> ParsedDocument:
+    """The worker's parse path: a child process with no secrets (`parse_isolated`).
+    Tests may replace it with the in-process parser."""
+    from app.extraction.inputs.isolate import parse_isolated
+
+    return parse_isolated(data)
+
+
+@contextlib.contextmanager
+def _quiet_logs() -> Iterator[None]:
+    """The pipeline's structlog lines (accounting only) would mix with the summary on
+    stdout: dropped for the run, the previous configuration restored after."""
+    import structlog
+
+    def drop(*_args: object) -> NoReturn:
+        raise structlog.DropEvent
+
+    saved = structlog.get_config()
+    structlog.configure(processors=[drop])
+    try:
+        yield
+    finally:
+        structlog.configure(**saved)
+
+
+class SuspendedError(RuntimeError):
+    """A replayed extraction tried to wait on something: replay does no I/O."""
+
+
+def complete[T](coroutine: Coroutine[Any, Any, T]) -> T:
+    """Run a coroutine that never suspends, with no event loop.
+
+    Replay answers from files and the pipeline awaits nothing else, so the whole call
+    completes in one step. An event loop would open a socket pair for its self-pipe; this
+    keeps replay free of sockets (no socket is opened in any runner test). A coroutine that
+    does suspend is a bug or an I/O attempt: it is closed and refused, never waited on.
+    """
+    try:
+        coroutine.send(None)
+    except StopIteration as done:
+        result: T = done.value
+        return result
+    coroutine.close()
+    raise SuspendedError("a replayed extraction waited on I/O")
+
+
+@dataclass(frozen=True)
+class _Replay:
+    scores: list[CaseScore]
+    unparsed: list[Case]
+    missed: list[Case]
+
+
+def _replay(
+    loaded: Sequence[LoadedCase], recordings_dir: Path, settings: PipelineSettings
+) -> _Replay:
+    from app.extraction.inputs import InputError
+    from app.extraction.pipeline import extract_parsed
+    from app.extraction.spreadsheet import source_text
+    from app.extraction.structured_call import ExtractionCallError
+    from app.llm.fake import ReplayLLMClient
+    from evals import recordings, scoring
+
+    scores: list[CaseScore] = []
+    unparsed: list[Case] = []
+    missed: list[Case] = []
+    for item in loaded:
+        case = item.case
+        try:
+            parsed = parse_source(item.source.read_bytes())
+        except (InputError, OSError):
+            unparsed.append(case)
+            continue
+        client = ReplayLLMClient(recordings.case_dir(recordings_dir, case))
+        try:
+            result = complete(extract_parsed(client, parsed, settings))
+        except ExtractionCallError as error:
+            if error.error.code != "llm_replay_miss":
+                raise
+            missed.append(case)
+            continue
+        text = parsed.text if parsed.table is None else source_text(parsed.table)
+        scores.append(
+            scoring.score_case(
+                name=case.name,
+                private=case.private,
+                meta=item.meta,
+                expected=item.expected,
+                result=result,
+                input_warnings=parsed.warnings,
+                source_text=text,
+            )
+        )
+    return _Replay(scores=scores, unparsed=unparsed, missed=missed)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     try:
         args = _parser().parse_args(argv)
     except SystemExit:
-        # argparse exits 2 on bad usage and 0 on --help; nothing in this PR may return 0.
+        # argparse exits 2 on bad usage and 0 on --help: help is never a passing run.
         return EXIT_USAGE
+    if args.write_baseline and args.fail_on_regression:
+        return _fail(EXIT_USAGE, "--write-baseline and --fail-on-regression exclude each other")
+    if args.include_private and (args.fail_on_regression or args.write_baseline):
+        return _fail(EXIT_USAGE, "--include-private never meets the baseline (public cases only)")
 
     if args.live:
         if not os.environ.get("LLM_API_KEY", "").strip():
             return _fail(EXIT_LIVE_NO_KEY, "--live needs a non-empty LLM_API_KEY")
-        return _fail(EXIT_LIVE_NOT_IMPLEMENTED, "live mode not implemented until PR 9")
+        return _fail(EXIT_LIVE_NOT_IMPLEMENTED, "live mode not implemented until PR 8")
 
     fixtures: Path = args.fixtures if args.fixtures is not None else FIXTURES_DIR
     cases = _discover(fixtures, args.include_private)
@@ -169,14 +277,81 @@ def main(argv: Sequence[str] | None = None) -> int:
             _names(invalid, "case(s) invalid or incomplete (need one source.*, expected.json)"),
         )
 
-    missing = [c for c in cases if not _has_recording(c, RECORDINGS_DIR)]
+    from evals import cases as case_files
+    from evals import recordings
+
+    loaded: list[case_files.LoadedCase] = []
+    unreadable: list[Case] = []
+    for case in cases:
+        try:
+            loaded.append(case_files.load(case, root))
+        except case_files.CaseFileError:
+            unreadable.append(case)
+    if unreadable:
+        return _fail(
+            EXIT_INVALID_FIXTURE,
+            _names(unreadable, "case(s) with an invalid expected.json or meta.json"),
+        )
+
+    missing = [c for c in cases if not recordings.has_recording(RECORDINGS_DIR, c)]
     if missing:
         return _fail(EXIT_MISSING_RECORDINGS, _names(missing, "case(s) without a recording"))
+    try:
+        run_settings = recordings.read_run(RECORDINGS_DIR)
+    except recordings.RecordingsError as error:
+        return _fail(EXIT_MISSING_RECORDINGS, str(error))
+    if run_settings is None:
+        return _fail(EXIT_MISSING_RECORDINGS, "no recordings/run.json (the recording settings)")
 
-    if not BASELINE_PATH.is_file():
-        return _fail(EXIT_NO_BASELINE, "no baseline (evals/baseline.json, committed in PR 9)")
+    from evals import baseline as baselines
 
-    return _fail(EXIT_SCORING_NOT_IMPLEMENTED, "scoring not implemented (PR 7)")
+    fixture_hash = case_files.fixture_set_sha256(loaded)
+    reference: baselines.Baseline | None = None
+    if args.fail_on_regression:
+        if not BASELINE_PATH.is_file():
+            return _fail(EXIT_NO_BASELINE, "no baseline (evals/baseline.json, committed in PR 9)")
+        try:
+            reference = baselines.load(BASELINE_PATH)
+            baselines.check_usable(reference, fixture_hash)
+        except baselines.BaselineError as error:
+            return _fail(EXIT_BASELINE_UNUSABLE, str(error))
+
+    with _quiet_logs():
+        replay = _replay(loaded, RECORDINGS_DIR, run_settings.pipeline())
+    if replay.unparsed:
+        return _fail(
+            EXIT_INVALID_FIXTURE, _names(replay.unparsed, "case(s) whose source does not parse")
+        )
+    if replay.missed:
+        return _fail(
+            EXIT_MISSING_RECORDINGS, _names(replay.missed, "case(s) with a request not recorded")
+        )
+
+    from evals import scoring
+
+    run = scoring.aggregate(replay.scores)
+
+    if args.write_baseline:
+        models = baselines.Models(
+            extraction=run_settings.extraction.model, mapping=run_settings.mapping.model
+        )
+        baselines.write(
+            BASELINE_PATH,
+            baselines.from_run(
+                run,
+                fixture_set_sha256=fixture_hash,
+                models=models,
+                mode="replay",
+                created_at=datetime.now(UTC).replace(microsecond=0),
+            ),
+        )
+
+    if reference is not None:
+        regressions = baselines.gate(reference, run.totals)
+        if regressions:
+            metrics = ", ".join(r.metric for r in regressions)
+            return _fail(EXIT_REGRESSION, f"regression against the baseline: {metrics}")
+    return 0
 
 
 def run_cli() -> NoReturn:
