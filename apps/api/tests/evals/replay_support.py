@@ -1,0 +1,48 @@
+"""Recording oracle answers for the replay tests (M1 PR 7): no key, no network.
+
+A case is recorded with `RecordingLLMClient(FakeLLMClient)` through the real pipeline
+(`extract_parsed`), so the cassettes have exactly the fingerprints replay asks for. The
+answer is the truth: `expected.json` for `extract_po`, the case's oracle mapping
+(`evals/generate/oracle.py`) for `map_columns`.
+"""
+
+import asyncio
+from pathlib import Path
+
+from app.extraction.extract import ExtractionResult
+from app.extraction.inputs import ParsedDocument
+from app.extraction.pipeline import extract_parsed
+from app.llm.fake import FakeLLMClient, FakeResponse, RecordingLLMClient
+from evals import recordings
+from evals.generate import oracle
+from evals.generate.cases import by_name
+from evals.generate.spec import SheetDoc
+from evals.run import FIXTURES_DIR
+
+RUN_SETTINGS = recordings.RunSettings(
+    recordings_version=1,
+    extraction=recordings.CallSettings(
+        model="claude-test-extract", max_output_tokens=16000, effort="medium"
+    ),
+    mapping=recordings.CallSettings(model="claude-test-map", max_output_tokens=4000, effort=None),
+)
+
+
+def oracle_answer(name: str) -> str:
+    """The model answer that equals the truth of committed case `name`."""
+    document = by_name()[name].document
+    if isinstance(document, SheetDoc):
+        return oracle.column_mapping(document.oracle).model_dump_json()
+    return (FIXTURES_DIR / name / "expected.json").read_text(encoding="utf-8")
+
+
+def record(
+    parsed: ParsedDocument,
+    answers: list[str],
+    directory: Path,
+    settings: recordings.RunSettings = RUN_SETTINGS,
+) -> ExtractionResult:
+    """Run the pipeline once with scripted answers, writing a cassette per call."""
+    fake = FakeLLMClient([FakeResponse(raw_output=answer) for answer in answers])
+    client = RecordingLLMClient(fake, directory)
+    return asyncio.run(extract_parsed(client, parsed, settings.pipeline()))

@@ -25,9 +25,10 @@ import os
 import re
 import sys
 from collections.abc import Sequence
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, NoReturn
+
+from evals.cases import Case
 
 _PACKAGE: Final = Path(__file__).resolve().parent
 FIXTURES_DIR: Final = _PACKAGE / "fixtures"
@@ -47,13 +48,6 @@ EXIT_SCORING_NOT_IMPLEMENTED: Final = 30
 
 # Case names are printed; anything else (spaces, customer names, control chars) is not.
 _SAFE_NAME: Final = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
-
-
-@dataclass(frozen=True)
-class Case:
-    name: str
-    path: Path
-    private: bool
 
 
 def _fail(code: int, message: str) -> int:
