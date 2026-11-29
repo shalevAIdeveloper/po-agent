@@ -57,9 +57,10 @@ Private cases:
 skipped, and so are recording folders that are links. A case's directory, its `source.*`,
 its `expected.json` and its `meta.json` must resolve inside the fixtures root, or the case
 is invalid (21). The link target is never printed. A cassette is read only if it is a plain
-file (not a symlink) directly in its case folder and at most 2 MiB, `run.json` only if it
-is a plain file of at most 64 KiB; `expected.json`, `meta.json` and `baseline.json` are
-refused over 5 MiB. Each size is checked before the file is read.
+file (not a symlink, not a hard link) directly in its case folder, reached through no
+linked folder, and at most 2 MiB; `run.json` only if it is a plain file of at most 64 KiB;
+`expected.json`, `meta.json` and `baseline.json` are refused over 5 MiB. Each is read
+once with its cap, and a file that vanishes is refused with a fixed message.
 
 ## Generating the fixtures (PR 6)
 ```powershell
@@ -343,7 +344,8 @@ Owner decision Q-PR7-6 (instead of `recordings/<prompt_version>/<model>/`):
   `recordings.check_recordable(case, meta, cassette)` uses the runner's own roots
   (`run.FIXTURES_DIR`, `run.RECORDINGS_DIR`), never paths from its caller. It refuses a
   cassette that is not directly in the case's own folder (`recordings/<case>/`, or
-  `recordings/private/<case>/` for a private case), and a public case without
+  `recordings/private/<case>/` for a private case), any symlink or junction below
+  `recordings/` on the way there, and a public case without
   `synthetic: true` or outside the committed `fixtures/` (or inside `fixtures/private/`).
   The `--record` flag (PR 8) must call it before every write.
 
