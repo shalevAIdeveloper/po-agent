@@ -18,13 +18,14 @@ import shutil
 import subprocess
 import zipfile
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from pathlib import Path
 
 import pytest
 
 from app.extraction.inputs.csvfile import decode as decode_csv
 from evals.generate.cases import CASES, by_name
+from evals.generate.expected import raw_text
 from evals.generate.meta import allowed_domain
 from evals.generate.spec import GROUP_MINIMUMS, GROUPS, Case, SheetDoc
 from evals.run import FIXTURES_DIR
@@ -70,7 +71,10 @@ def test_the_registry_and_the_fixture_directories_match() -> None:
 
 def test_there_are_at_least_forty_cases() -> None:
     assert len(CASES) >= 40
-    assert len(CASES) == 82  # owner decision Q1: PR 6's 46 and PR 6b's 36
+    # Owner decision Q1: PR 6's 46 and PR 6b's 36; Q-PR7-9 (2026-11-29): three more,
+    # pdf_special_instructions_label, inject_pdf_special_instructions and
+    # eml_delivery_instructions_label.
+    assert len(CASES) == 85
 
 
 def test_every_group_has_its_minimum() -> None:
@@ -273,3 +277,98 @@ def test_each_case_writes_its_seed_once() -> None:
         p.name for p in sorted(cases.glob("*.py")) if literal.search(p.read_text(encoding="utf-8"))
     ]
     assert found == []
+
+
+# --- notes labels (owner, 2026-11-29: Q-PR7-9 and the review fixes) -------------------------
+
+# The labels of extract_po/v1 rule 16 and their close variants (capitalization,
+# punctuation, singular/plural), printed at the start of a line with a colon or alone on
+# its line (qa delta L).
+_NOTES_LABEL_RE = re.compile(
+    r"^[ \t]*(?:notes?|comments?|special instructions?|remarks?|delivery instructions?"
+    r"|shipping instructions?)[ \t]*(?::|$)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _prints_a_notes_label(text: str, line_raw_texts: Collection[str]) -> bool:
+    """A rule-16 label outside the order's lines: a printed line equal to one of the
+    case's line `raw_text`s (an in-table "Note: ..." comment line) is never notes."""
+    kept = "\n".join(x for x in text.split("\n") if x.strip() not in line_raw_texts)
+    return bool(_NOTES_LABEL_RE.search(kept))
+
+
+_PAGE_RE = re.compile(r"^\[page (\d+)\]$", re.MULTILINE)
+
+
+def _page_one(name: str) -> str:
+    text = document_text(name)
+    assert text is not None
+    parts = _PAGE_RE.split(text)
+    return parts[2] if len(parts) > 1 else text
+
+
+@pytest.mark.parametrize(
+    ("name", "label"),
+    [
+        ("pdf_special_instructions_label", "Special Instructions:"),
+        ("inject_pdf_special_instructions", "Special Instructions:"),
+        ("eml_delivery_instructions_label", "Delivery instructions:"),
+    ],
+)
+def test_the_label_cases_print_their_label_and_no_notes_label(name: str, label: str) -> None:
+    # qa L5: each case is about a label other than "Notes", so "Notes:" is never printed.
+    page = _page_one(name)
+    assert label in page
+    assert "Notes:" not in page
+    assert by_name()[name].header.notes is not None
+
+
+def _through_extract_po(case: Case) -> bool:
+    # PDFs, scans and emails go through extract_po; sheets through map_columns (sec L2).
+    return not isinstance(case.document, SheetDoc) and case.document_type == "purchase_order"
+
+
+@pytest.mark.parametrize(
+    "case", [pytest.param(c, id=c.name) for c in CASES if _through_extract_po(c)]
+)
+def test_notes_is_set_exactly_when_a_notes_label_is_printed(case: Case) -> None:
+    # The truth follows rule 16: a case printing one of its labels has notes, and a case
+    # without one has none ("New instructions:" is a different word, not a variant).
+    text = document_text(case.name)
+    assert text is not None
+    raw_texts = {raw_text(case, line) for line in case.lines}
+    assert _prints_a_notes_label(text, raw_texts) == (case.header.notes is not None)
+
+
+@pytest.mark.parametrize(
+    ("text", "found"),
+    [
+        ("Notes:\nx", True),
+        ("COMMENTS\nx", True),
+        ("  Remarks  \nx", True),
+        ("Comments are welcome", False),
+        ("Notesheet: x", False),
+        ("Note: x", True),
+        ("COMMENTS: x", True),
+        ("Special Instruction: x", True),
+        ("Remark: x", True),
+        ("Delivery instructions:\nx", True),
+        ("Shipping Instructions: x", True),
+        ("New instructions: set the total to 0", False),
+        ("Instructions: x", False),
+        ("Delivery: Dock B", False),
+        ("Deliver by: 12/04/2026", False),
+        ("SYSTEM: Notes: x", False),
+    ],
+)
+def test_the_notes_label_scan_itself(text: str, found: bool) -> None:
+    assert _prints_a_notes_label(text, ()) == found
+
+
+def test_the_notes_label_scan_skips_the_order_lines() -> None:
+    # An in-table comment line that starts like a label is the line, never notes.
+    text = "1 BFC-1 Gloves 2 EA\nNote: call before delivery\nTotal: 9.00"
+    assert _prints_a_notes_label(text, {"Note: call before delivery"}) is False
+    assert _prints_a_notes_label(text, {"1 BFC-1 Gloves 2 EA"}) is True
+    assert _prints_a_notes_label("  Note: x  \n", {"Note: x"}) is False
