@@ -33,7 +33,10 @@ from pydantic import BaseModel
 from app.extraction.schema import PurchaseOrderExtraction
 
 if TYPE_CHECKING:
+    from app.extraction.extract import ExtractionResult
+    from app.extraction.grounding import ExtractionWarning
     from evals.align import Alignment
+    from evals.generate.meta import CaseMeta, WarningMeta
 
 SCORING_VERSION: Final = "eval_scoring.v1"
 
@@ -291,6 +294,20 @@ class Counts:
     lines_matched: int = 0
     lines_extra: int = 0  # unmatched predicted lines that are not a known gap
     lines_known_gap: int = 0
+    failed: int = 0  # cases whose extraction failed (refusal, truncated, invalid twice)
+    # Reported, never gated:
+    warnings_matched: int = 0
+    warnings_missing: int = 0  # in meta.expected_extraction_warnings, not produced
+    warnings_unexpected: int = 0  # produced, not in the meta
+    input_warnings_matched: int = 0
+    input_warnings_missing: int = 0
+    input_warnings_unexpected: int = 0
+    raw_text_grounded: int = 0
+    raw_text_checked: int = 0  # predicted lines of text inputs (image-only: none)
+    calls: int = 0
+    calls_unpriced: int = 0  # a model with no known price: cost_usd is a lower bound
+    latency_ms: int = 0
+    cost_usd: Decimal = Decimal(0)
 
     def add(self, other: Counts) -> None:
         for name in (f.name for f in dataclasses.fields(self)):
@@ -333,6 +350,10 @@ class Counts:
             predicted += self.lines_known_gap
         return ratio(2 * self.lines_matched, self.lines_expected + predicted)
 
+    @property
+    def raw_text_grounded_rate(self) -> Fraction | None:
+        return ratio(self.raw_text_grounded, self.raw_text_checked)
+
 
 def count(results: Iterable[FieldResult], alignment: Alignment, expected_lines: int) -> Counts:
     counts = Counts(cases=1)
@@ -356,3 +377,201 @@ def count(results: Iterable[FieldResult], alignment: Alignment, expected_lines: 
     counts.lines_extra = len(alignment.extra)
     counts.lines_known_gap = len(alignment.known_gap)
     return counts
+
+
+# --- warnings ------------------------------------------------------------------------------
+
+DetailsKey = tuple[
+    tuple[str, ...], tuple[int, ...], tuple[str, ...], int | None, int | None, int | None
+]
+# (code, path, details): the multiset key a warning is compared by.
+WarningKey = tuple[str, str, DetailsKey | None]
+
+
+def warning_key(warning: ExtractionWarning) -> WarningKey:
+    d = warning.details
+    if d is None:
+        return (warning.code, warning.path, None)
+    return (
+        warning.code,
+        warning.path,
+        (d.names, d.rows, d.texts, d.hidden_rows, d.hidden_columns, d.count),
+    )
+
+
+def meta_warning_key(warning: WarningMeta) -> WarningKey:
+    d = warning.details
+    if d is None:
+        return (warning.code, warning.path, None)
+    details = (tuple(d.names), tuple(d.rows), tuple(d.texts))
+    return (warning.code, warning.path, (*details, d.hidden_rows, d.hidden_columns, d.count))
+
+
+@dataclass(frozen=True, slots=True)
+class Diff[K]:
+    """A multiset comparison: how many both have, what only the expectation has
+    (`missing`), what only the result has (`unexpected`)."""
+
+    matched: int
+    missing: tuple[K, ...]
+    unexpected: tuple[K, ...]
+
+
+def diff[K](expected: Iterable[K], found: Iterable[K]) -> Diff[K]:
+    left = list(expected)
+    matched = 0
+    unexpected: list[K] = []
+    for item in found:
+        if item in left:
+            left.remove(item)
+            matched += 1
+        else:
+            unexpected.append(item)
+    return Diff(matched=matched, missing=tuple(left), unexpected=tuple(unexpected))
+
+
+# --- raw_text grounded ---------------------------------------------------------------------
+
+
+def _fold_for_grounding(text: str) -> str:
+    return "".join(unicodedata.normalize("NFKC", text).split()).casefold()
+
+
+def grounded_lines(raw_texts: Iterable[str], source_text: str | None) -> tuple[int, int]:
+    """(grounded, checked): a line's folded `raw_text` is a substring of the folded source
+    text (whitespace removed, case folded). Nothing is checked without a text layer."""
+    if source_text is None:
+        return (0, 0)
+    source = _fold_for_grounding(source_text)
+    texts = list(raw_texts)
+    return (sum(_fold_for_grounding(t) in source for t in texts), len(texts))
+
+
+# --- one case, end to end ------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class CaseScore:
+    """A scored case. `fields` and the warning keys hold document data: they go only
+    into the report files, and only for public synthetic cases (Q-PR7-10)."""
+
+    name: str
+    private: bool
+    tags: tuple[str, ...]
+    status: Literal["extracted", "failed"]
+    error_code: str | None
+    fields: tuple[FieldResult, ...] = dataclasses.field(repr=False)
+    alignment: Alignment
+    counts: Counts
+    warnings: Diff[WarningKey] = dataclasses.field(repr=False)
+    input_warnings: Diff[str]
+
+
+def score_case(
+    *,
+    name: str,
+    private: bool,
+    meta: CaseMeta | None,
+    expected: PurchaseOrderExtraction,
+    result: ExtractionResult,
+    input_warnings: Iterable[str],
+    source_text: str | None,
+) -> CaseScore:
+    """`meta` None: a private case without a meta.json (nothing excluded, tag `private`).
+    `source_text`: the text the raw_text grounded rate is checked against (the text
+    layer, or the sheet's cells as `spreadsheet.source_text` joins them); None for
+    image-only inputs."""
+    from evals.align import align, by_position
+
+    not_scored = NotScored(meta.not_scored if meta else ())
+    gaps = meta.known_gap_raw_texts if meta else []
+    predicted = result.extraction if result.status == "extracted" else None
+    if predicted is None:
+        alignment = by_position(len(expected.lines), 0)
+    else:
+        alignment = align(expected.lines, predicted.lines, gaps)
+    fields = score_fields(expected, predicted, alignment, not_scored)
+    counts = count(fields, alignment, len(expected.lines))
+    counts.failed = int(predicted is None)
+
+    wanted = [meta_warning_key(w) for w in meta.expected_extraction_warnings] if meta else []
+    warnings = diff(wanted, [warning_key(w) for w in result.warnings])
+    counts.warnings_matched = warnings.matched
+    counts.warnings_missing = len(warnings.missing)
+    counts.warnings_unexpected = len(warnings.unexpected)
+
+    inputs = diff(list(meta.expected_input_warnings) if meta else [], list(input_warnings))
+    counts.input_warnings_matched = inputs.matched
+    counts.input_warnings_missing = len(inputs.missing)
+    counts.input_warnings_unexpected = len(inputs.unexpected)
+
+    lines = predicted.lines if predicted is not None else []
+    grounded, checked = grounded_lines((line.raw_text for line in lines), source_text)
+    counts.raw_text_grounded, counts.raw_text_checked = grounded, checked
+
+    for call in result.calls:
+        counts.calls += 1
+        counts.latency_ms += call.result.latency_ms
+        if call.result.cost_usd is None:
+            counts.calls_unpriced += 1
+        else:
+            counts.cost_usd += call.result.cost_usd
+
+    tags = tuple(meta.tags) if meta else ("private",)
+    return CaseScore(
+        name=name,
+        private=private,
+        tags=tags,
+        status=result.status,
+        error_code=result.error_code,
+        fields=tuple(fields),
+        alignment=alignment,
+        counts=counts,
+        warnings=warnings,
+        input_warnings=inputs,
+    )
+
+
+# --- a run ---------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class RunScore:
+    cases: tuple[CaseScore, ...]
+    totals: Counts
+    by_tag: dict[str, Counts]
+    # Per-field outcome counts (`lines.qty`, `header.ship_to.city`, ...): precision and
+    # recall per field, reported only.
+    by_field: dict[str, dict[Outcome, int]]
+
+
+def field_precision(outcomes: dict[Outcome, int]) -> Fraction | None:
+    """Correct among the values given."""
+    given = outcomes["correct"] + outcomes["wrong"] + outcomes["invented"]
+    return ratio(outcomes["correct"], given)
+
+
+def field_recall(outcomes: dict[Outcome, int]) -> Fraction | None:
+    """Correct among the values in the truth."""
+    truth = outcomes["correct"] + outcomes["wrong"] + outcomes["missed"]
+    return ratio(outcomes["correct"], truth)
+
+
+def aggregate(cases: Iterable[CaseScore]) -> RunScore:
+    scored = tuple(cases)
+    totals = Counts()
+    by_tag: dict[str, Counts] = {}
+    by_field: dict[str, dict[Outcome, int]] = {}
+    for case in scored:
+        totals.add(case.counts)
+        for tag in sorted(set(case.tags)):
+            by_tag.setdefault(tag, Counts()).add(case.counts)
+        for result in case.fields:
+            outcomes = by_field.setdefault(result.field, dict.fromkeys(OUTCOMES, 0))
+            outcomes[result.outcome] += 1
+    return RunScore(
+        cases=scored,
+        totals=totals,
+        by_tag=dict(sorted(by_tag.items())),
+        by_field=dict(sorted(by_field.items())),
+    )

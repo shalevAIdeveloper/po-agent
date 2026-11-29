@@ -7,9 +7,12 @@ from fractions import Fraction
 import pytest
 from pydantic import ValidationError
 
+from app.extraction.grounding import ExtractionWarning, WarningDetails
 from app.extraction.schema import PurchaseOrderExtraction, PurchaseOrderLine
+from app.extraction.structured_call import RecordedCall
 from evals import scoring
 from evals.align import Alignment, by_position
+from evals.generate.meta import CaseMeta
 from evals.scoring import NotScored, compare
 from tests.evals import builders
 
@@ -390,3 +393,251 @@ def test_field_results_never_show_values_in_a_repr() -> None:
     truth = builders.extraction(notes="SECRET-NOTE-VALUE")
     results, _ = _score(truth, truth)
     assert "SECRET-NOTE-VALUE" not in repr(results)
+
+
+# --- T4: a case end to end, the run, per tag, warnings, grounding, cost ---------------------
+
+
+def _case(
+    name: str = "case_a",
+    *,
+    truth: PurchaseOrderExtraction | None = None,
+    predicted: PurchaseOrderExtraction | None = None,
+    meta: CaseMeta | None = None,
+    warnings: tuple[ExtractionWarning, ...] = (),
+    input_warnings: tuple[str, ...] = (),
+    source_text: str | None = None,
+    failed: bool = False,
+) -> scoring.CaseScore:
+    truth = truth or builders.extraction()
+    guess = None if failed else (predicted or truth.model_copy(deep=True))
+    return scoring.score_case(
+        name=name,
+        private=False,
+        meta=meta or builders.meta(),
+        expected=truth,
+        result=builders.result(guess, warnings=warnings),
+        input_warnings=input_warnings,
+        source_text=source_text,
+    )
+
+
+def test_score_case_aligns_scores_and_counts() -> None:
+    truth = builders.extraction()
+    guess = builders.extraction([builders.line(3), builders.line(1, qty="5"), builders.line(2)])
+
+    case = _case(truth=truth, predicted=guess)
+
+    assert case.alignment.pairs == ((0, 1), (1, 2), (2, 0))
+    assert [f.path for f in case.fields if f.outcome == "wrong"] == ["lines.0.qty"]
+    assert case.counts.cases == 1
+    assert case.counts.failed == 0
+    assert case.status == "extracted"
+
+
+def test_score_case_takes_known_gap_lines_out_and_honours_not_scored() -> None:
+    gap_text = "Subtotal page 1 | 27120.7"
+    meta = builders.meta(
+        known_gap=["M1-SHEET-TAIL"],
+        known_gap_raw_texts=[gap_text],
+        not_scored=["lines.*.page"],
+        not_scored_reasons={"lines.*.page": "a sheet has no pages"},
+    )
+    gap = builders.line(None, raw_text=gap_text, customer_part_number=None, description=None)
+    guess = builders.extraction([builders.line(n, page=None) for n in (1, 2, 3)] + [gap])
+
+    case = _case(predicted=guess, meta=meta)
+
+    assert case.counts.lines_known_gap == 1
+    assert case.counts.lines_extra == 0
+    assert case.counts.line_field_accuracy == 1  # page not scored
+    assert case.counts.line_f1() == 1
+
+
+def test_a_failed_case_is_counted_as_failed_with_everything_missed() -> None:
+    case = _case(failed=True)
+
+    assert case.status == "failed"
+    assert case.error_code == "llm_refusal"
+    assert case.counts.failed == 1
+    assert case.counts.line_recall == 0
+    assert case.counts.raw_text_checked == 0
+
+
+def test_per_tag_counts_sum_to_the_totals() -> None:
+    a = _case("a", meta=builders.meta(tags=["clean_pdf", "pdf"]))
+    b = _case(
+        "b",
+        predicted=builders.extraction(notes="made up"),
+        meta=builders.meta(tags=["scan", "pdf"], group="scan"),
+    )
+    c = _case("c", failed=True, meta=builders.meta(tags=["sheet", "xlsx"], group="sheet"))
+
+    run = scoring.aggregate([a, b, c])
+
+    # group tags partition the cases: their counts add up to the totals.
+    summed = scoring.Counts()
+    for tag in ("clean_pdf", "scan", "sheet"):
+        summed.add(run.by_tag[tag])
+    assert summed == run.totals
+    assert run.totals.cases == 3
+    assert run.totals.invented == 1
+    assert run.by_tag["pdf"].cases == 2
+    assert run.by_tag["scan"].invented == 1
+    assert list(run.by_tag) == sorted(run.by_tag)
+
+
+def test_per_field_precision_and_recall() -> None:
+    truth = builders.extraction()
+    guess = builders.extraction(
+        [builders.line(1, qty="9"), builders.line(2, qty=None), builders.line(3)],
+        notes="made up",
+    )
+
+    run = scoring.aggregate([_case(truth=truth, predicted=guess)])
+
+    qty = run.by_field["lines.qty"]
+    assert qty == {"correct": 1, "wrong": 1, "missed": 1, "invented": 0, "correct_null": 0}
+    assert scoring.field_precision(qty) == Fraction(1, 2)
+    assert scoring.field_recall(qty) == Fraction(1, 3)
+    notes = run.by_field["header.notes"]
+    assert scoring.field_precision(notes) == 0
+    assert scoring.field_recall(notes) is None  # no truth to recall
+    assert "header.ship_to.city" in run.by_field
+
+
+def _warning(
+    code: str, rows: tuple[int, ...] = (), texts: tuple[str, ...] = ()
+) -> ExtractionWarning:
+    details = WarningDetails(rows=rows, texts=texts) if rows else None
+    return ExtractionWarning(code=code, path="lines", details=details)  # type: ignore[arg-type]
+
+
+def _meta_warning(
+    code: str, rows: list[int] | None = None, texts: list[str] | None = None
+) -> dict[str, object]:
+    details = None
+    if rows is not None:
+        details = {
+            "names": [],
+            "rows": rows,
+            "texts": texts or [],
+            "hidden_rows": None,
+            "hidden_columns": None,
+            "count": None,
+        }
+    return {"code": code, "path": "lines", "details": details}
+
+
+def test_warnings_are_compared_as_a_multiset_with_their_details() -> None:
+    meta = builders.meta(
+        expected_extraction_warnings=[
+            _meta_warning("rows_skipped", [64], ["Total | 10.00"]),
+            _meta_warning("ungrounded"),
+            _meta_warning("ungrounded"),
+        ]
+    )
+    found = (
+        _warning("rows_skipped", (65,), ("Total | 10.00",)),  # other row: not the same
+        _warning("ungrounded"),
+        _warning("unparsed_value"),
+    )
+
+    case = _case(meta=meta, warnings=found)
+
+    assert case.warnings.matched == 1
+    assert [w[0] for w in case.warnings.missing] == ["rows_skipped", "ungrounded"]
+    assert [w[0] for w in case.warnings.unexpected] == ["rows_skipped", "unparsed_value"]
+    assert case.counts.warnings_matched == 1
+    assert case.counts.warnings_missing == 2
+    assert case.counts.warnings_unexpected == 2
+
+    exact = _case(
+        meta=meta,
+        warnings=(
+            _warning("rows_skipped", (64,), ("Total | 10.00",)),
+            _warning("ungrounded"),
+            _warning("ungrounded"),
+        ),
+    )
+    assert exact.warnings.missing == exact.warnings.unexpected == ()
+    assert exact.counts.warnings_matched == 3
+
+
+def test_input_warnings_are_compared_with_the_meta_and_only_reported() -> None:
+    meta = builders.meta(expected_input_warnings=["encoding_guessed"])
+
+    case = _case(meta=meta, input_warnings=("hidden_html_text",))
+
+    assert case.input_warnings.missing == ("encoding_guessed",)
+    assert case.input_warnings.unexpected == ("hidden_html_text",)
+    assert case.counts.input_warnings_missing == case.counts.input_warnings_unexpected == 1
+    # Never part of the scored accuracy.
+    assert case.counts.header_accuracy == 1
+
+
+def test_raw_text_grounded_rate_checks_text_inputs_only() -> None:
+    truth = builders.extraction()
+    text = "\n".join(line.raw_text.upper().replace(" ", "  ") for line in truth.lines[:2])
+
+    with_text = _case(truth=truth, source_text=text)
+    image_only = _case(truth=truth, source_text=None)
+
+    assert (with_text.counts.raw_text_grounded, with_text.counts.raw_text_checked) == (2, 3)
+    assert with_text.counts.raw_text_grounded_rate == Fraction(2, 3)
+    assert (image_only.counts.raw_text_grounded, image_only.counts.raw_text_checked) == (0, 0)
+    assert image_only.counts.raw_text_grounded_rate is None
+    run = scoring.aggregate([with_text, image_only])
+    assert run.totals.raw_text_grounded_rate == Fraction(2, 3)  # the image case adds nothing
+
+
+def test_cost_and_latency_are_summed_over_every_call() -> None:
+    calls = (
+        RecordedCall(
+            purpose="extract", attempt=1, result=builders.llm_result(cost="0.012", latency_ms=900)
+        ),
+        RecordedCall(
+            purpose="extract", attempt=2, result=builders.llm_result(cost=None, latency_ms=300)
+        ),
+    )
+    case = scoring.score_case(
+        name="a",
+        private=False,
+        meta=builders.meta(),
+        expected=builders.extraction(),
+        result=builders.result(builders.extraction(), calls=calls),
+        input_warnings=(),
+        source_text=None,
+    )
+    run = scoring.aggregate([case, case])
+
+    assert case.counts.calls == 2
+    assert case.counts.calls_unpriced == 1
+    assert case.counts.latency_ms == 1200
+    assert case.counts.cost_usd == Decimal("0.012")
+    assert run.totals.cost_usd == Decimal("0.024")
+    assert run.totals.latency_ms == 2400
+
+
+def test_a_private_case_without_meta_is_scored_with_nothing_excluded() -> None:
+    case = scoring.score_case(
+        name="whatever",
+        private=True,
+        meta=None,
+        expected=builders.extraction(),
+        result=builders.result(builders.extraction()),
+        input_warnings=(),
+        source_text=None,
+    )
+    assert case.tags == ("private",)
+    assert case.counts.header_accuracy == 1
+
+
+def test_a_case_score_repr_holds_no_values() -> None:
+    truth = builders.extraction(notes="SECRET-NOTE-VALUE")
+    meta = builders.meta(
+        expected_extraction_warnings=[_meta_warning("rows_skipped", [3], ["SECRET-ROW"])]
+    )
+    case = _case(truth=truth, meta=meta)
+    assert "SECRET-NOTE-VALUE" not in repr(case)
+    assert "SECRET-ROW" not in repr(case)
