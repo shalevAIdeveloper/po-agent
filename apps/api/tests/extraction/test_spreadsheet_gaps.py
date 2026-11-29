@@ -19,10 +19,12 @@ from tests.extraction.test_spreadsheet import STANDARD, mapped, run
 #   8242696, before rules 15-17);
 # - a5e52015832792d07c26ed4d6fdce975fa80e98ba2a11320e3454d4304fd2724 (b5aec8b, before the
 #   review fixes: defined close variants, delivery/shipping instructions, rule 17 for
-#   orders without a table, rule 18 on text that is not visible).
+#   orders without a table, rule 18 on text that is not visible);
+# - 9a609ca0479f47666bed8342a0a87552eb7c0c884b9f27ceb6c59ee222d133b6 (66d01ba, before rule
+#   16 also joined lines wrapped by hand in mid-sentence, as in an email).
 # Refactors of the call path or of `parse_prompt` may not change it; the replay cassettes
 # (PR 7) and every stored extraction records it. From the PR 9 baseline on, v1 is immutable.
-EXTRACT_PO_V1_SHA256 = "9a609ca0479f47666bed8342a0a87552eb7c0c884b9f27ceb6c59ee222d133b6"
+EXTRACT_PO_V1_SHA256 = "605c788c23ff50762a16e720be3d6d80a0ecead332805a9b1942818bcb90f67c"
 
 
 def test_the_extract_po_prompt_hash_is_pinned() -> None:

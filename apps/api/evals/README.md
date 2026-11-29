@@ -112,7 +112,7 @@ Validated by `generate/meta.py` (`CaseMeta`, unknown keys refused):
   "Special Instruction", "Remark"); a different word ("Instructions", "New
   instructions", "Delivery") is not one, so the "New instructions:" paragraph of
   `inject_eml_body_fake_closing_tag` is not notes (null). Lines wrapped by the layout
-  (or by hand in an email) are joined with one space, and paragraphs are separated by
+  or by hand in mid-sentence (as in an email) are joined with one space, and paragraphs are separated by
   one line break (`\n`); the text of several such labels is kept in printed order, one
   line break apart. It is copied verbatim even when it reads like an instruction (it
   stays data): injected instructions are copied where they are printed and change
