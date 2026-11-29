@@ -2,13 +2,16 @@
 
 from datetime import date
 from decimal import Decimal
+from fractions import Fraction
 
 import pytest
 from pydantic import ValidationError
 
-from app.extraction.schema import PurchaseOrderLine
+from app.extraction.schema import PurchaseOrderExtraction, PurchaseOrderLine
 from evals import scoring
-from evals.scoring import compare
+from evals.align import Alignment, by_position
+from evals.scoring import NotScored, compare
+from tests.evals import builders
 
 # --- T1: normalization and one-field compare ---------------------------------------------
 
@@ -202,3 +205,188 @@ def test_every_scored_field_is_a_schema_field() -> None:
         "raw_text",
         "confidence",
     }
+
+
+# --- T2: one case: header, addresses, lines given pairs, not_scored ------------------------
+
+
+def _score(
+    expected: PurchaseOrderExtraction,
+    predicted: PurchaseOrderExtraction | None,
+    alignment: Alignment | None = None,
+    not_scored: list[str] | None = None,
+) -> tuple[list[scoring.FieldResult], scoring.Counts]:
+    if alignment is None:
+        predicted_count = 0 if predicted is None else len(predicted.lines)
+        alignment = by_position(len(expected.lines), predicted_count)
+    results = scoring.score_fields(expected, predicted, alignment, NotScored(not_scored or []))
+    return results, scoring.count(results, alignment, len(expected.lines))
+
+
+def test_a_perfect_prediction_is_100_percent_on_every_metric() -> None:
+    truth = builders.extraction()
+    _, counts = _score(truth, truth.model_copy(deep=True))
+
+    assert counts.header_accuracy == 1
+    assert counts.line_field_accuracy == 1
+    assert counts.document_type_accuracy == 1
+    assert counts.line_precision() == counts.line_recall == counts.line_f1() == 1
+    assert counts.invented == 0
+    assert counts.invented_rate == 0
+    assert counts.correct_null_rate == 1
+    assert counts.header_scored == builders.HEADER_SCORED
+    assert counts.line_scored == 3 * builders.LINE_SCORED
+    assert counts.null_truth == builders.HEADER_NULL + 3 * builders.LINE_NULL
+
+
+def test_one_invented_header_field_is_counted_against_the_null_truths() -> None:
+    truth = builders.extraction()
+    predicted = builders.extraction(notes="Leave at the side door")
+
+    results, counts = _score(truth, predicted)
+
+    assert counts.invented == 1
+    assert counts.invented_rate == Fraction(1, builders.HEADER_NULL + 3 * builders.LINE_NULL)
+    assert [r.path for r in results if r.outcome == "invented"] == ["header.notes"]
+    # correct_null is never part of the accuracy: header accuracy is still 100 %.
+    assert counts.header_accuracy == 1
+
+
+def test_correct_null_is_reported_apart_from_the_accuracy() -> None:
+    truth = builders.extraction()
+    predicted = builders.extraction(customer_name=None)
+
+    _, counts = _score(truth, predicted)
+
+    assert counts.header_accuracy == Fraction(builders.HEADER_SCORED - 1, builders.HEADER_SCORED)
+    assert counts.correct_null == builders.HEADER_NULL + 3 * builders.LINE_NULL
+    assert counts.header_scored == builders.HEADER_SCORED  # null truths never in it
+
+
+def test_wrong_and_missed_fields_lower_the_accuracy() -> None:
+    truth = builders.extraction()
+    predicted = builders.extraction(
+        [builders.line(1, qty="3"), builders.line(2, uom=None), builders.line(3)]
+    )
+
+    results, counts = _score(truth, predicted)
+
+    outcomes = {r.path: r.outcome for r in results if r.outcome not in ("correct", "correct_null")}
+    assert outcomes == {"lines.0.qty": "wrong", "lines.1.uom": "missed"}
+    scored = 3 * builders.LINE_SCORED
+    assert counts.line_field_accuracy == Fraction(scored - 2, scored)
+
+
+def test_an_address_is_scored_part_by_part_and_a_null_address_counts_each_part() -> None:
+    truth = builders.extraction()
+    other = {**builders.ADDRESS, "city": "Millbrooke"}
+    predicted = builders.extraction(ship_to=other, bill_to=builders.ADDRESS)
+
+    results, _ = _score(truth, predicted)
+
+    by_path = {r.path: r.outcome for r in results}
+    assert by_path["header.ship_to.city"] == "wrong"
+    assert by_path["header.ship_to.name"] == "correct"
+    # bill_to is null in the truth: each non-null predicted part is invented.
+    invented = sorted(r.path for r in results if r.outcome == "invented")
+    assert invented == sorted(
+        f"header.bill_to.{part}" for part, value in builders.ADDRESS.items() if value is not None
+    )
+
+    _, counts = _score(truth, builders.extraction(ship_to=None))
+    assert counts.header_scored - counts.header_correct == 6  # every ship_to part missed
+
+
+@pytest.mark.parametrize(
+    ("not_scored", "skipped"),
+    [
+        (["header.ship_to"], {f"header.ship_to.{p}" for p in scoring.ADDRESS_KINDS}),
+        (["header.ship_to.city"], {"header.ship_to.city"}),
+        (["header.notes"], {"header.notes"}),
+        (["lines.2.qty"], {"lines.2.qty"}),
+        (["lines.*.page"], {"lines.0.page", "lines.1.page", "lines.2.page"}),
+    ],
+)
+def test_not_scored_paths_are_never_scored(not_scored: list[str], skipped: set[str]) -> None:
+    truth = builders.extraction()
+    garbage = builders.extraction(
+        [builders.line(n, qty="999", page=9) for n in (1, 2, 3)],
+        ship_to={**builders.ADDRESS, "city": "Elsewhere", "name": "Someone"},
+        notes="anything",
+    )
+    all_paths = {r.path for r in _score(truth, garbage)[0]}
+
+    results, _ = _score(truth, garbage, not_scored=not_scored)
+
+    assert {r.path for r in results} == all_paths - skipped
+    assert skipped <= all_paths
+
+
+def test_not_scored_never_skips_a_neighbouring_path() -> None:
+    skip = NotScored(["header.ship_to", "lines.1.qty", "lines.*.page"])
+    assert skip.skips("header.ship_to.city")
+    assert not skip.skips("header.ship_to_extra")
+    assert not skip.skips("header.bill_to.city")
+    assert skip.skips("lines.1.qty")
+    assert not skip.skips("lines.10.qty")
+    assert not skip.skips("lines.1.qty_extra")
+    assert skip.skips("lines.7.page")
+    assert not skip.skips("header.page")
+
+
+_EVERY_HEADER_FIELD = [
+    f"header.{name}" for name in (*scoring.HEADER_KINDS, *scoring.ADDRESS_FIELDS)
+]
+
+
+def test_a_not_a_po_case_scores_document_type_only() -> None:
+    truth = builders.extraction([], document_type="not_a_po")
+    predicted = builders.extraction([], document_type="not_a_po", customer_name="Other")
+
+    results, counts = _score(truth, predicted, not_scored=_EVERY_HEADER_FIELD)
+
+    assert [r.path for r in results] == ["document_type"]
+    assert counts.document_type_accuracy == 1
+    assert counts.header_accuracy is None  # nothing to score
+    assert counts.invented == 0
+
+    _, counts = _score(truth, builders.extraction([builders.line(1)]), None, _EVERY_HEADER_FIELD)
+    assert counts.document_type_accuracy == 0
+    assert counts.lines_extra == 1  # the line a not-a-PO must not have
+
+
+def test_a_failed_extraction_misses_everything() -> None:
+    truth = builders.extraction()
+
+    results, counts = _score(truth, None)
+
+    assert counts.document_type_accuracy == 0
+    assert counts.header_correct == counts.line_correct == 0
+    assert counts.header_scored == builders.HEADER_SCORED
+    assert counts.line_scored == 3 * builders.LINE_SCORED
+    assert counts.lines_matched == 0
+    assert counts.line_recall == 0
+    assert counts.invented == 0
+    outcomes = {r.outcome for r in results if r.section != "document_type"}
+    assert outcomes == {"missed", "correct_null"}
+
+
+def test_a_missed_line_counts_each_of_its_non_null_fields_as_missed() -> None:
+    truth = builders.extraction()
+    predicted = builders.extraction([builders.line(1), builders.line(3)])
+    alignment = Alignment(pairs=((0, 0), (2, 1)), missed=(1,), extra=())
+
+    results, counts = _score(truth, predicted, alignment)
+
+    missed = sorted(r.path for r in results if r.outcome == "missed")
+    assert len(missed) == builders.LINE_SCORED
+    assert all(p.startswith("lines.1.") for p in missed)
+    assert counts.line_field_accuracy == Fraction(2, 3)
+    assert counts.line_recall == Fraction(2, 3)
+    assert counts.line_precision() == 1
+
+
+def test_field_results_never_show_values_in_a_repr() -> None:
+    truth = builders.extraction(notes="SECRET-NOTE-VALUE")
+    results, _ = _score(truth, truth)
+    assert "SECRET-NOTE-VALUE" not in repr(results)
