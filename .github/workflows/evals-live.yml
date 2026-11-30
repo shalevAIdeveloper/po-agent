@@ -95,9 +95,9 @@ jobs:
             [[ "$c" =~ $name_re ]] || { echo "::error::cases: a name must start with [a-z0-9]"; exit 2; }
             args+=("--case=$c")
           done
-          # --frozen (`sec` L1): with the key in env, run what the frozen sync step
+          # --no-sync (`sec` L1): with the key in env, run what the frozen sync step
           # installed; never re-lock or sync here.
-          uv run --frozen python -m evals.run "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          uv run --no-sync python -m evals.run "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

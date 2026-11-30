@@ -233,7 +233,7 @@ Not touched: `app/prompts/**` (hashes must stay `605c788c…` and the current `m
 }
 ```
 - `deployment_branches` (`sec` M3, 2026-11-30): only the branches that need the key, no `feature/*` wildcard. `feature/eval-baseline` is PR 9's branch and is **removed from the policy after PR 9**.
-- Before approving a run (required reviewer), follow the checklist in `apps/api/evals/README.md` ("Approving an `evals-live` run"): `git diff dev..<sha> -- .github/workflows/evals-live.yml apps/api/evals apps/api/app/llm apps/api/pyproject.toml apps/api/uv.lock` empty or reviewed; the key's workspace cap low; the key revoked after a recording session.
+- Before approving a run (required reviewer), follow the checklist in `apps/api/evals/README.md` ("Approving an `evals-live` run"): `git diff dev..<sha> -- .github apps/api` empty or reviewed; the key's workspace cap low; the key revoked after a recording session.
 - The agent deny rules in `.claude/settings.json` (Q-PR8-3, extended in `6aa1c28` after `sec` M2) are only an extra layer, never the control.
 - Model ids are the two in `pricing.PRICES`; the owner confirms them.
 - `LLM_TIMEOUT_SECONDS` and `LLM_MAX_RETRIES` keep their defaults. They don't enter the fingerprint.

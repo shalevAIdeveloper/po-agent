@@ -603,7 +603,7 @@ not part of `ci-ok`:
   `recordings/` at all (record into a clean checkout; `sec` L2). `RECORD` reaches that
   step through its `env` too.
 - **Dependencies:** `uv sync --frozen` runs before the secret is in any env, and the eval
-  step runs `uv run --frozen`, so the step with the key never re-locks or syncs (`sec` L1).
+  step runs `uv run --no-sync`, so the step with the key never re-locks or syncs (`sec` L1, delta).
 - **Output:** stdout (counts and rates only) goes to the step summary. The artifacts are
   `evals-live-report` (always, 14 days) and, after a successful `record` run,
   `evals-live-recordings` (`recordings/` without `recordings/private/**`, 7 days), which
@@ -615,7 +615,7 @@ not part of `ci-ok`:
 executes the dispatched ref's code with the key in its env, so review that code before you
 approve the deployment:
 1. Note the run's commit SHA (the run page shows it) and run
-   `git fetch origin; git diff dev..<sha> -- .github/workflows/evals-live.yml apps/api/evals apps/api/app/llm apps/api/pyproject.toml apps/api/uv.lock`.
+   `git fetch origin; git diff dev..<sha> -- .github apps/api`.
    Approve only if the diff is empty or you have reviewed every line of it.
 2. Keep the key's Anthropic workspace spend cap low (M1-COST: $20 a month), so a run can't
    spend more than that whatever the code does.

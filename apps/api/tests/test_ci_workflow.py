@@ -411,7 +411,7 @@ def test_live_eval_command_is_live_and_confirmed_and_never_private(live: str) ->
     assert "--write-baseline" not in live
     assert 'args=(--live --yes --max-cost-usd "$MAX_COST_USD")' in script
     assert script.rstrip().endswith(
-        'uv run --frozen python -m evals.run "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"'
+        'uv run --no-sync python -m evals.run "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"'
     )
     assert "continue-on-error" not in live
     assert "|| true" not in live
@@ -450,7 +450,7 @@ def test_live_checkout_has_no_private_fixtures_or_recordings(live: str) -> None:
 
 def test_live_eval_never_re_locks_or_syncs_with_the_secret(live: str) -> None:
     # `sec` L1: the dependencies are installed from the lock before the secret is in any
-    # env; the step with the key runs them as locked (`--frozen`: no lock, no sync).
+    # env; the step with the key runs them as installed (`--no-sync`: no lock, no sync).
     steps = _live_steps(live)
     sync = [i for i, s in enumerate(steps) if s.startswith("      - run: uv sync --frozen\n")]
     with_secret = [i for i, s in enumerate(steps) if "secrets." in s]
@@ -459,7 +459,7 @@ def test_live_eval_never_re_locks_or_syncs_with_the_secret(live: str) -> None:
     assert sync[0] < with_secret[0]
     script = _run_scripts(live)[-1]
     assert re.findall(r"\buv [a-z].*", script) == [
-        'uv run --frozen python -m evals.run "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"'
+        'uv run --no-sync python -m evals.run "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"'
     ]
     assert [s for s in _run_scripts(live) if re.search(r"\buv (sync|lock|add|pip)\b", s)] == [
         "uv sync --frozen"
@@ -548,7 +548,7 @@ def test_live_script_validates_inputs_and_builds_the_arguments(
     assert bash
     stub = tmp_path / "bin" / "uv"
     stub.parent.mkdir()
-    # Records every argument `uv` gets: `run --frozen python -m evals.run` and the runner's.
+    # Records every argument `uv` gets: `run --no-sync python -m evals.run` and the runner's.
     stub.write_text('#!/bin/sh\necho "$*" > "$ARGV_FILE"\n', encoding="utf-8")
     stub.chmod(0o755)
     argv_file = tmp_path / "argv"
@@ -570,7 +570,7 @@ def test_live_script_validates_inputs_and_builds_the_arguments(
         assert not argv_file.exists()
     else:
         uv_argv = argv_file.read_text(encoding="utf-8").strip()
-        assert uv_argv == f"run --frozen python -m evals.run {argv}"
+        assert uv_argv == f"run --no-sync python -m evals.run {argv}"
 
 
 def test_pr_template_asks_for_the_live_eval_on_prompt_or_model_changes() -> None:
