@@ -7,11 +7,13 @@ Measures extraction accuracy on a fixed set of purchase orders. Plan and metrics
 ```
 evals/
   run.py            the runner: uv run python -m evals.run ...
+  live.py           live mode: configuration, the budget, the plan, the sequential run (PR 8)
   cases.py          loads and validates a case; the fixture set hash
   scoring.py        normalization, field outcomes, counts, per tag, warnings (PR 7)
   align.py          line alignment (PR 7)
   baseline.py       the baseline format (eval_baseline.v1) and the regression gate (PR 7)
-  recordings.py     the recording layout, run.json, the record guard (PR 7)
+  recordings.py     the recording layout, run.json, the record guard (PR 7), the pins and
+                    the guarded writers (PR 8)
   report.py         the console summary and the report files (PR 7)
   generate/         the fixture generator: uv run python -m evals.generate (PR 6)
   fixtures/<case>/  one directory per case
@@ -349,11 +351,79 @@ cd apps/api
 uv run python -m evals.run --replay --fail-on-regression   # what CI runs: no key, no network
 uv run python -m evals.run --replay                        # score and report, no gate (local)
 uv run python -m evals.run --replay --write-baseline       # score, then write evals/baseline.json
-uv run python -m evals.run --live                          # your key in $env:LLM_API_KEY (PR 8)
 ```
 Options: exactly one of `--replay` / `--live`; `--fail-on-regression` or `--write-baseline`
 (not both); `--fixtures DIR` (default `evals/fixtures`); `--include-private` (never with
 `--fail-on-regression` or `--write-baseline`).
+
+### Live runs (M1 PR 8: the owner only, it spends money)
+A live run calls the real provider through `app.llm.factory.create_llm_client(Settings())`:
+the settings come from the environment plus the repo `.env`, as everywhere else. It needs
+`LLM_PROVIDER=anthropic`, `LLM_API_KEY`, `LLM_EXTRACTION_MODEL` and `LLM_MAPPING_MODEL`, and
+both models must have a price in `app/llm/pricing.py`. Otherwise it stops with 10 and
+names the missing settings, never a value. Agents can't start one: `.claude/settings.json`
+denies `evals.run ... --live` and workflow dispatches (Q-PR8-3).
+```powershell
+cd apps/api
+$env:LLM_PROVIDER = "anthropic"
+$env:LLM_EXTRACTION_MODEL = "claude-sonnet-5-5"
+$env:LLM_MAPPING_MODEL = "claude-haiku-5-5"
+# LLM_API_KEY: in your .env or typed into your own shell, never pasted anywhere else.
+
+# 1. The plan only: case counts, max calls, worst case. Exits 11, nothing is sent.
+uv run python -m evals.run --live --max-cost-usd 5
+# 2. A one-case smoke run (score and report, nothing recorded).
+uv run python -m evals.run --live --max-cost-usd 1 --yes --case=pdf_grid_basic
+# 3. The full run that records the cassettes for PR 9.
+uv run python -m evals.run --live --max-cost-usd 5 --yes --record
+```
+- **`--max-cost-usd USD`** is required: a number above 0 and **at most 20**. Anything else
+  is a usage error (2), so a typo like `200` never starts. The Anthropic workspace limit is
+  $20 a month (M1-COST).
+- **The plan comes first.** Before any request, every selected source is parsed (a source
+  that doesn't parse is 21) and stdout shows the cases per input type, the private count,
+  the call limit (2 per case: the schema retry) and the worst case (each case's first
+  request at its reserve, twice).
+- **`--yes`** is the go-ahead. Without it the run exits 11 after the plan, with zero
+  requests.
+- **The budget.** Before each call, a reserve is computed: every output token the call
+  allows plus an input estimate (system and content text at 2 characters a token, 2,000
+  tokens per image), both at the model's highest price tier. A call whose reserve would push
+  the spend over the cap is never sent (14). After a call, its actual cost is added. A call
+  that fails counts at its reserve, because a timeout may have been billed. Calls are
+  sequential. The summary and the report show the spend and the cap.
+- **`--case=NAME`** (repeatable, `--live` only) runs only these public committed cases (a
+  real folder under `evals/fixtures/`, not `private`). A name that isn't one is 2, and so
+  is `--case` with `--include-private` or another `--fixtures`. The `--case NAME` spelling
+  works too. `evals-live.yml` uses the `=` form.
+- **A provider error** (`llm_auth`, `llm_rate_limited` / `llm_unavailable` after the SDK
+  retries, `llm_timeout`, `llm_bad_request`) stops the run (15).
+- **`--live` alone** writes only the report, `reports/<utc>-live-extract_po-v1-<model>.json`
+  and `.md` (`mode: live`, spend and cap), and nothing under `recordings/`. A live run
+  never takes `--fail-on-regression` or `--write-baseline` (2, Q-PR8-5): the gate and the
+  baseline always come from a deterministic replay of the recordings.
+- **`--live --include-private`** is allowed locally. The plan says "N private case(s) will
+  be sent to the provider", names stay hidden and the report is outcome-only. **Real POs
+  need owner action 3 (the provider's data terms) first.** `evals-live.yml` never passes
+  the flag.
+- **A stopped run** (14, 15, or 13 at a write) keeps the cassettes it already wrote. A case
+  that was recorded only partly fails its replay with a loud 22. To resume, delete that
+  case's folder and run the rest with `--case`. A write-time refusal (13) can leave
+  `recordings/run.json` behind, with no case folder and no cassette.
+
+### Recording (`--record`, only with `--live`)
+Before any request:
+1. Both prompts must hash to the pins in `recordings.RECORDING_PROMPTS`, otherwise 12 (the
+   versions and both short hashes are printed). This also catches a local, uncommitted
+   prompt edit.
+2. `recordings.preflight_record` runs the record guard for every selected case and refuses
+   (13) a case it would refuse, a case whose recording folder exists already, a linked
+   `recordings/`, and a `recordings/run.json` with other settings.
+
+Then the run writes `run.json` and one cassette per call through the guarded write path (see
+Recordings). Afterwards the runner **replays the cassettes it just wrote** (no network) and
+requires the live score. Otherwise it exits 16: a request that differs between record and
+replay would make the recordings useless (risk R5).
 
 A replay parses every `source.*` in the worker's child process (`parse_isolated`), runs the
 same dispatch the worker uses (`app/extraction/pipeline.py`: a sheet goes to the column
@@ -373,17 +443,48 @@ Owner decision Q-PR7-6 (instead of `recordings/<prompt_version>/<model>/`):
   from here, never from the environment, so CI needs no variable:
   ```json
   {"recordings_version": 1,
+   "prompts": {"extract_po/v1": "605c788c…", "map_columns/v1": "febaeb06…"},
    "extraction": {"model": "...", "max_output_tokens": 16000, "effort": "medium"},
    "mapping": {"model": "...", "max_output_tokens": 4000, "effort": null}}
   ```
-- **Only synthetic cases are recorded where git sees them** (Follow-up M1-REC):
-  `recordings.check_recordable(case, meta, cassette)` uses the runner's own roots
-  (`run.FIXTURES_DIR`, `run.RECORDINGS_DIR`), never paths from its caller. It refuses a
-  cassette that is not directly in the case's own folder (`recordings/<case>/`, or
-  `recordings/private/<case>/` for a private case), any symlink or junction below
-  `recordings/` on the way there, and a public case without
-  `synthetic: true` or outside the committed `fixtures/` (or inside `fixtures/private/`).
-  The `--record` flag (PR 8) must call it before every write.
+  `prompts` (M1 PR 8, `recordings_version` still 1: no `run.json` had been written for
+  real) holds the SHA-256 of each prompt the recording run used. Replay compares it with
+  the loaded prompts and exits 22 with "recordings were made with another prompt" if they
+  differ. That check runs after the folder check, so the committed repo's PR 6 line is
+  unchanged.
+- **Pinned prompts** (D5): `recordings.RECORDING_PROMPTS` holds the only hashes a
+  recording may be made with:
+  - `extract_po/v1` `605c788c23ff50762a16e720be3d6d80a0ecead332805a9b1942818bcb90f67c`;
+  - `map_columns/v1` `febaeb06ff5b7633272473bf21ad4dd6edcc527581afa5fce897bcdb679afe46`.
+
+  They are pinned twice on purpose. A test checks that they equal `EXTRACT_PO_V1_SHA256`
+  and `MAP_COLUMNS_V1_SHA256` in `tests/extraction/test_spreadsheet_gaps.py` and the
+  loaded prompts, so changing a prompt means editing both places.
+- **Only synthetic cases are recorded where git sees them** (Follow-up M1-REC, closed in
+  PR 8): `recordings.check_recordable(case, meta, cassette)` uses the runner's own roots
+  (`run.FIXTURES_DIR`, `run.RECORDINGS_DIR`), never paths from its caller. It refuses:
+  - a linked (symlink or junction) `recordings/` itself;
+  - a cassette that is not directly in the case's own folder (`recordings/<case>/`, or
+    `recordings/private/<case>/` for a private case);
+  - any symlink or junction below `recordings/` on the way there;
+  - a public case without `synthetic: true`, or outside the committed `fixtures/` (or
+    inside `fixtures/private/`).
+- **The only write path** (M1 PR 8, D4):
+  - `app/llm/fake.py:RecordingLLMClient(inner, directory, *, before_write)`: the guard is
+    a required keyword argument with no default, so the type checker makes every caller
+    supply one. Per call: the inner call, `before_write(path)`, `mkdir`, `before_write(path)`
+    again (the folder now exists, so the link checks see it), then an exclusive create
+    (`open(path, "x")`), which never overwrites and never follows a link planted at the
+    path. A refusal raises before `mkdir`, so a refused cassette leaves no file and no
+    folder.
+  - `recordings.record_client(case, meta, inner)` is the only constructor the runner uses,
+    with `before_write = partial(check_recordable, case, meta)`. A test checks that
+    `run.py` and `live.py` never name `RecordingLLMClient`, and that nothing else in
+    `evals/` builds one.
+  - `recordings.write_run(settings)` takes no path. It always writes
+    `run.RECORDINGS_DIR/run.json` through `check_run_writable` (no linked `recordings/`,
+    no link at `run.json`; either no file yet or byte-equal content), then `mkdir`, the
+    check again, and an exclusive create.
 
 ## Scoring
 ADR 0015 has the rules and their reasons; in short:
@@ -427,25 +528,70 @@ new baseline, reviewed in the PR diff (Q-PR7-11); a prompt or model change needs
 ## Exit codes
 The runner never passes silently (owner rule, M1 PR 0b): **0 only after a scored replay**
 of every case, and with `--fail-on-regression` only against a usable baseline with no
-regression. Every failure writes one line to stderr, with no document content, field
-values, key values or private case names. The checks run in this order:
+regression. A live run that finishes exits 0 too, but it never gates and never writes a
+baseline (Q-PR8-5). Every failure writes one line to stderr, with no document content,
+field values, key values or private case names. All codes are distinct and non-zero.
 
-| Code | Meaning |
-|---|---|
-| 2 | Bad usage, or `--help`; `--write-baseline` with `--fail-on-regression`; `--include-private` (or any private case, e.g. a `--fixtures` path through a `private` folder) with either; either with a `--fixtures` folder other than the committed `evals/fixtures` |
-| 10 | `--live` without a non-empty `LLM_API_KEY` |
-| 11 | `--live` with a key: not implemented until PR 8 (no network call is made) |
-| 20 | No fixture cases found (what CI saw until PR 6) |
-| 21 | A case is invalid: unsafe name, missing `expected.json`, not exactly one `source.*`, a path resolving outside the fixtures root, an `expected.json` or `meta.json` that doesn't validate (a public case needs its `meta.json`), or, during the replay, a source that doesn't parse |
-| 22 | A recording is missing: a case without its folder (what CI sees from PR 6 until PR 9; private cases need `recordings/private/<case>/`), no usable `recordings/run.json`, or, during the replay, a request with no cassette (the cases are listed) |
-| 23 | `--fail-on-regression` and no `baseline.json` |
-| 24 | `--fail-on-regression` and the baseline is unusable: malformed, another `baseline_version`, `scoring_version` or `schema_version`, or another fixture set |
-| 40 | `--fail-on-regression` and a regression against the baseline (the metrics are named) |
+| Code | Meaning | When |
+|---|---|---|
+| 2 | Bad usage, or `--help`; `--write-baseline` with `--fail-on-regression`; `--include-private` (or any private case, e.g. a `--fixtures` path through a `private` folder) with either; either with a `--fixtures` folder other than the committed `evals/fixtures`. Live flags: `--record`, `--max-cost-usd`, `--yes` or `--case` without `--live`; `--live` with a baseline flag; `--max-cost-usd` missing, not a number, ≤ 0 or > 20; `--case` with `--include-private` or another `--fixtures`, or naming no public committed case | first |
+| 10 | `--live`: the live configuration is incomplete (settings that don't validate, `LLM_PROVIDER` not `anthropic`, no `LLM_API_KEY`, no extraction or mapping model, a model with no price, a variable the adapter refuses). Names only, never a value; no client is built | before the fixtures |
+| 20 | No fixture cases found (what CI saw until PR 6) | |
+| 21 | A case is invalid: unsafe name, missing `expected.json`, not exactly one `source.*`, a path resolving outside the fixtures root, an `expected.json` or `meta.json` that doesn't validate (a public case needs its `meta.json`). Also a source that doesn't parse: in a live run before the plan, in a replay during it | |
+| 12 | `--record`: a loaded prompt differs from `RECORDING_PROMPTS` | before any request |
+| 13 | `--record`: refused by the record guard (in the preflight, or at a write), a case's recording folder exists already, or `recordings/run.json` holds other settings | preflight before any request, or during the run |
+| 11 | `--live`: the plan was printed and there is no `--yes`, so nothing was sent | the last check before the first request |
+| 14 | `--live`: the budget is reached, so the next call was not sent | during the run |
+| 15 | `--live`: a provider error stopped the run | during the run |
+| 16 | `--record`: the cassettes just written don't replay to the live score | after the report |
+| 22 | (replay) A recording is missing: a case without its folder (what CI sees from PR 6 until PR 9; private cases need `recordings/private/<case>/`), no usable `recordings/run.json`, recordings made with another prompt (`run.json` `prompts`), or, during the replay, a request with no cassette (the cases are listed) | |
+| 23 | `--fail-on-regression` and no `baseline.json` | |
+| 24 | `--fail-on-regression` and the baseline is unusable: malformed, another `baseline_version`, `scoring_version` or `schema_version`, or another fixture set | |
+| 40 | `--fail-on-regression` and a regression against the baseline (the metrics are named) | |
 
-Code 30 ("scoring not implemented") is gone since PR 7.
+Order of a live run: 2 → 10 → 20 → 21 (case checks) → 12 → 13 (preflight) → 21 (every
+source parsed) → plan → 11 → the requests (13, 14, 15) → score → report → 16. A replay
+runs 2 → 20 → 21 → 22 (folders, `run.json`, prompts) → 23 / 24 → the replay (21, 22) →
+40. The plan's D6 ran 21 (parse) after the go-ahead; as built, every source is parsed
+before the plan, so a broken source never costs a request. Code 30 ("scoring not
+implemented") is gone since PR 7; 11 no longer means "not implemented" (PR 8).
 
 ## CI
 The `evals` job (`.github/workflows/ci.yml`) runs on pull requests that touch
-`app/prompts/**`, `app/extraction/**`, `app/llm/**` or `evals/**`. It uses no secrets: the
-live eval is a separate, manual workflow (PR 8). The job stays in `ci-ok`. Only on PRs into
-`m1/engine`, and only until `baseline.json` exists, does `ci-ok` accept its failure.
+`app/prompts/**`, `app/extraction/**`, `app/llm/**`, `evals/**`, `apps/api/pyproject.toml`,
+`apps/api/uv.lock` or `.github/workflows/**`. The workflows path is G2 (M1 PR 8). The
+dependency files are Q-PR8-7: a parser bump can change the request text, and with it every
+recorded fingerprint. The job uses no secrets, no variables and no network, and runs exactly
+`uv run python -m evals.run --replay --fail-on-regression`. It stays in `ci-ok`. Only on PRs
+into `m1/engine`, and only until `baseline.json` exists, does `ci-ok` accept its failure.
+A PR into `dev` uses `dev`'s own `ci.yml` until the final `m1/engine → dev` PR, so G2 adds no
+red state there.
+
+**`evals-live`** (`.github/workflows/evals-live.yml`, M1 PR 8) is the live run in GitHub
+Actions. It is the only place there that uses an LLM key, it is not a PR check, and it is
+not part of `ci-ok`:
+- **Trigger:** `workflow_dispatch` only, with the inputs `record` (boolean), `max_cost_usd`
+  (default `5`) and `cases` (space-separated public names). GitHub dispatches a workflow
+  only if its file exists on the **default branch, `dev`**. PR 8 lands on `m1/engine`, so
+  `evals-live` can't be dispatched until a small PR adds the same file to `dev`
+  (Q-PR8-1). After that, a dispatch with another `ref` runs that branch's copy.
+- **Who:** the owner only. Only users with write access can dispatch, and the job's actor
+  guard requires `github.actor` and `github.triggering_actor` to be the repository owner.
+  On the `evals` environment the owner sets themself as **required reviewer** (available
+  because the repo is public, Q-PR8-2) and a branch policy (owner setup in
+  `docs/plans/m1-pr8.md`).
+- **The key:** `secrets.LLM_API_KEY` of the `evals` environment, in the `env` of the one
+  eval step. The models, effort and max tokens come from the environment's variables.
+  `permissions: contents: read`, `persist-credentials: false`, actions pinned by SHA.
+- **Inputs** reach the shell only through `env`, never as `${{ }}` in the script. The step
+  checks them (the cost `^[0-9]{1,2}(\.[0-9]{1,2})?$`, each case name
+  `^[a-z0-9][a-z0-9_-]*$`) and passes each case as `--case=NAME`. The runner checks them
+  again. The run always has `--live --yes --max-cost-usd`, plus `--record` if asked. It
+  never has `--include-private`, and a step first checks that the checkout has no
+  `fixtures/private` and no `recordings/`.
+- **Output:** stdout (counts and rates only) goes to the step summary. The artifacts are
+  `evals-live-report` (always, 14 days) and, after a successful `record` run,
+  `evals-live-recordings` (`recordings/` without `recordings/private/**`, 7 days), which
+  PR 9 downloads and commits. **The repo is public**, so both artifacts and the step summary
+  are readable by any signed-in GitHub user. The owner accepted this (2026-11-29): they
+  hold synthetic public cases only.

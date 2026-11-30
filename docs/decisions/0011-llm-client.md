@@ -58,6 +58,11 @@ M1 turns documents into `po_extraction.v1` (SPEC F2, §9) with an LLM. CLAUDE.md
 - `ExtractionResult.calls` and `ExtractionCallError.calls` carry `RecordedCall`s in order, so the worker (PR 14) stores each one with its purpose and attempt.
 - The mapping call (`map_columns/v1`, `LLM_MAPPING_MODEL`) uses `max_output_tokens` 4000 and sends **no `effort`** until the PR 9 live eval confirms the mapping model accepts it with structured output (Follow-up M1-SHEET-EFFORT). The table sample goes only in the user turn, neutralized like document text, inside `<table_ID>` tags whose ID is a hash of the whole table; the sheet name is never sent.
 
+### Note: `RecordingLLMClient` requires a write guard (M1 PR 8, Follow-up M1-REC)
+- `RecordingLLMClient(inner, directory, *, before_write: Callable[[Path], None])`: the guard is a required keyword argument with no default, so the type checker makes every caller supply one. A cassette holds the model's output, which is document data.
+- Per call: inner call → `before_write(path)` → `mkdir` → `before_write(path)` again (the folder now exists, so link checks see it) → exclusive create (`open(path, "x")`: never overwrites, never follows a planted link). A refusal raises before `mkdir`, so nothing is created; a failed inner call writes nothing and skips the guard.
+- The eval runner builds it only through `evals.recordings.record_client`, whose guard is `check_recordable` (ADR 0015).
+
 ## Consequences
 - Adding a provider means adding a module in `providers/`. The Protocol, doubles, pricing and logging stay the same.
 - A model change in env changes the fingerprint, so replay fails until a live run records new cassettes (Q9 enforcement, PR 8/9).
