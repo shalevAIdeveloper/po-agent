@@ -39,6 +39,7 @@
 ### D3. Cost safety
 - **Budget wrapper** `evals/live.py:BudgetedClient(inner, cap)`. Before each call it computes a reserve: `max_output_tokens` × the output rate, plus an input estimate (text characters ÷ 2 + 2,000 tokens per image, at the input rate). If spent + reserve > cap, it raises `BudgetExceeded` and the request is never sent (exit 14). After each call it adds the actual `cost_usd`.
 - Max calls are 2 per case (schema retry). SDK transport retries are 429/5xx only, which are not billed, and a timed-out request is never re-sent (ADR 0011). Calls are sequential.
+  - **Corrected after `sec` L3 (2026-11-30):** the SDK also retries 408/409 and connection errors, which may be billed, and only the final attempt's cost is returned. Each reserve is therefore multiplied by `1 + LLM_MAX_RETRIES` (default 2: 3×), in `BudgetedClient` and in the plan's worst case.
 - **Before any request**, stdout shows: cases per input type, the private count, max calls, the worst-case USD (Σ reserves × 2) and the cap. Rough numbers for the 85 cases:
   - worst case ≈ $17 (47 non-sheet cases × 2 × 16k output tokens on Sonnet);
   - typical ≈ $2–4;
@@ -189,11 +190,12 @@ Not touched: `app/prompts/**` (hashes must stay `605c788c…` and the current `m
 ## Risks
 - **R1 committed-repo line drift.** A new check placed before the folder check would change the 22 line. Mitigation: D6 order; the three PR 9 tests run unchanged.
 - **R2 accidental real recordings.** A local `--record` in the repo creates `evals/recordings/`, which ends `_entry_point`'s assumption and could be committed by mistake. Mitigation: tests patch every root; reviewers check the diff; T10 runs the CI command last.
-- **R3 key exposure in `evals-live`.** Code from the dispatched branch runs with the key in its env. A modified branch copy of the workflow or of `run.py` could exfiltrate it. Mitigation: the owner as required reviewer on `evals` (public repo, Q-PR8-2), only write-access users can dispatch (the owner), the actor guard, the branch policy, a dedicated key with the workspace spend cap (revocable alone), agent deny rules (Q-PR8-3), and the secret only on one step.
-- **R4 cost overrun.** Mitigation: D3 (cap enforced before sending, `--yes`, ceiling 20, sequential, one-case smoke first) plus the $20/month workspace limit. The input estimate is heuristic, and an overshoot is bounded by one call's reserve.
+- **R3 key exposure in `evals-live`.** Code from the dispatched branch runs with the key in its env. A modified branch copy of the workflow or of `run.py` could exfiltrate it. Mitigation: the owner as required reviewer on `evals` (public repo, Q-PR8-2), approving only after the README checklist (`git diff dev..<sha>` of the workflow, `apps/api/evals`, `apps/api/app/llm`, `pyproject.toml`, `uv.lock` empty or reviewed), only write-access users can dispatch (the owner), the actor guard, the branch policy narrowed to `dev`, `m1/engine` and `feature/eval-baseline` (`sec` M3; the last removed after PR 9), a dedicated key with a low workspace spend cap, revoked after each recording session, agent deny rules (Q-PR8-3, extended after `sec` M2; an extra layer only), the secret only on one step, and that step running `uv run --frozen` (`sec` L1).
+- **R4 cost overrun.** Mitigation: D3 (cap enforced before sending, `--yes`, ceiling 20, sequential, one-case smoke first) plus the $20/month workspace limit. The input estimate is heuristic. Each call's reserve covers every SDK attempt (`× (1 + LLM_MAX_RETRIES)`, `sec` L3: 408/409/connection retries may be billed but only the final attempt's cost is returned), and the plan's worst case uses the same factor, so a call is sent only if all its attempts fit and the overshoot bound is the cap itself. Residual: a billed attempt before a successful retry is not counted for the later calls (rare; the workspace cap still holds).
 - **R5 nondeterministic request content** (a fingerprint that differs between record and replay) would make PR 9's recordings useless. Mitigation: the post-record replay check (16) catches it in the same run.
 - **R6 dispatchability.** `workflow_dispatch` works only for a workflow file on the default branch (`dev`). PR 8 lands on `m1/engine`, so `evals-live` can't be dispatched for PR 9 until Q-PR8-1 is settled.
 - **R7 Windows event loop vs socket guard.** See the live-test guard above.
+- **R7b write-guard race (`sec` L4, accepted 2026-11-30).** Between the second `before_write` and `open(path, "x")` a link could still be planted below `recordings/`. Only a local writer on the same machine can do that, and it could write the file itself; accepted, no code change.
 - **R8 `app/llm/fake.py` signature change** ripples into PR 7's test helpers. These are mechanical edits, and the type checker finds every caller.
 
 ## Reviewers
@@ -220,7 +222,7 @@ Not touched: `app/prompts/**` (hashes must stay `605c788c…` and the current `m
   "reviewers": ["owner (Required reviewers; available: the repo is public)"],
   "prevent_self_review": false,
   "deployment_branch_policy": { "protected_branches": false, "custom_branch_policies": true },
-  "deployment_branches": ["dev", "m1/engine", "feature/*"],
+  "deployment_branches": ["dev", "m1/engine", "feature/eval-baseline"],
   "secrets": { "LLM_API_KEY": "<a NEW Anthropic key used only here, in the capped dev workspace>" },
   "variables": {
     "LLM_EXTRACTION_MODEL": "claude-sonnet-5-5",
@@ -230,6 +232,9 @@ Not touched: `app/prompts/**` (hashes must stay `605c788c…` and the current `m
   }
 }
 ```
+- `deployment_branches` (`sec` M3, 2026-11-30): only the branches that need the key, no `feature/*` wildcard. `feature/eval-baseline` is PR 9's branch and is **removed from the policy after PR 9**.
+- Before approving a run (required reviewer), follow the checklist in `apps/api/evals/README.md` ("Approving an `evals-live` run"): `git diff dev..<sha> -- .github/workflows/evals-live.yml apps/api/evals apps/api/app/llm apps/api/pyproject.toml apps/api/uv.lock` empty or reviewed; the key's workspace cap low; the key revoked after a recording session.
+- The agent deny rules in `.claude/settings.json` (Q-PR8-3, extended in `6aa1c28` after `sec` M2) are only an extra layer, never the control.
 - Model ids are the two in `pricing.PRICES`; the owner confirms them.
 - `LLM_TIMEOUT_SECONDS` and `LLM_MAX_RETRIES` keep their defaults. They don't enter the fingerprint.
 - Effort and max tokens do enter the fingerprint, and `run.json` records them.

@@ -362,7 +362,11 @@ the settings come from the environment plus the repo `.env`, as everywhere else.
 `LLM_PROVIDER=anthropic`, `LLM_API_KEY`, `LLM_EXTRACTION_MODEL` and `LLM_MAPPING_MODEL`, and
 both models must have a price in `app/llm/pricing.py`. Otherwise it stops with 10 and
 names the missing settings, never a value. Agents can't start one: `.claude/settings.json`
-denies `evals.run ... --live` and workflow dispatches (Q-PR8-3).
+denies `evals.run ... --live`, workflow dispatches and the environment, variable, re-run and
+token routes (Q-PR8-3, extended after `sec` M2). Those deny rules are only an extra layer:
+the real controls are the owner's own approval, the `evals` environment and the key's
+workspace cap. Flags are never abbreviated: `--liv` or `--ye` is a usage error (2), not
+`--live` or `--yes` (`sec` M1).
 ```powershell
 cd apps/api
 $env:LLM_PROVIDER = "anthropic"
@@ -383,15 +387,22 @@ uv run python -m evals.run --live --max-cost-usd 5 --yes --record
 - **The plan comes first.** Before any request, every selected source is parsed (a source
   that doesn't parse is 21) and stdout shows the cases per input type, the private count,
   the call limit (2 per case: the schema retry) and the worst case (each case's first
-  request at its reserve, twice).
+  request at its reserve, times every attempt the SDK may make, twice).
 - **`--yes`** is the go-ahead. Without it the run exits 11 after the plan, with zero
   requests.
 - **The budget.** Before each call, a reserve is computed: every output token the call
   allows plus an input estimate (system and content text at 2 characters a token, 2,000
-  tokens per image), both at the model's highest price tier. A call whose reserve would push
-  the spend over the cap is never sent (14). After a call, its actual cost is added. A call
-  that fails counts at its reserve, because a timeout may have been billed. Calls are
-  sequential. The summary and the report show the spend and the cap.
+  tokens per image), both at the model's highest price tier, times `1 + LLM_MAX_RETRIES`
+  (default 2, so 3x). The factor is there because the SDK re-sends inside one call on
+  429/5xx and on 408/409/connection errors, any of those attempts may be billed, and only
+  the final attempt's cost comes back (`sec` L3). A call whose reserve would push the spend
+  over the cap is never sent (14), so a call never starts unless all of its attempts fit
+  under the cap. After a call, its actual cost is added. A call that fails counts at its
+  whole reserve, because a timeout or a retried attempt may have been billed. Calls are
+  sequential. The summary and the report show the spend and the cap. One residual: after a
+  call that succeeded on a retry, an earlier billed attempt isn't counted (the SDK doesn't
+  report it), so later calls see a lower spend than was billed. That takes a 408/409 or a
+  connection lost after the provider did the work, and the workspace cap still holds.
 - **`--case=NAME`** (repeatable, `--live` only) runs only these public committed cases (a
   real folder under `evals/fixtures/`, not `private`). A name that isn't one is 2, and so
   is `--case` with `--include-private` or another `--fixtures`. The `--case NAME` spelling
@@ -587,11 +598,31 @@ not part of `ci-ok`:
   checks them (the cost `^[0-9]{1,2}(\.[0-9]{1,2})?$`, each case name
   `^[a-z0-9][a-z0-9_-]*$`) and passes each case as `--case=NAME`. The runner checks them
   again. The run always has `--live --yes --max-cost-usd`, plus `--record` if asked. It
-  never has `--include-private`, and a step first checks that the checkout has no
-  `fixtures/private` and no `recordings/`.
+  never has `--include-private`. A step first checks that the checkout has no
+  `fixtures/private` and no `recordings/private`, and, when `record` is set, no
+  `recordings/` at all (record into a clean checkout; `sec` L2). `RECORD` reaches that
+  step through its `env` too.
+- **Dependencies:** `uv sync --frozen` runs before the secret is in any env, and the eval
+  step runs `uv run --frozen`, so the step with the key never re-locks or syncs (`sec` L1).
 - **Output:** stdout (counts and rates only) goes to the step summary. The artifacts are
   `evals-live-report` (always, 14 days) and, after a successful `record` run,
   `evals-live-recordings` (`recordings/` without `recordings/private/**`, 7 days), which
   PR 9 downloads and commits. **The repo is public**, so both artifacts and the step summary
   are readable by any signed-in GitHub user. The owner accepted this (2026-11-29): they
   hold synthetic public cases only.
+
+**Approving an `evals-live` run** (the owner, as the `evals` required reviewer). The run
+executes the dispatched ref's code with the key in its env, so review that code before you
+approve the deployment:
+1. Note the run's commit SHA (the run page shows it) and run
+   `git fetch origin; git diff dev..<sha> -- .github/workflows/evals-live.yml apps/api/evals apps/api/app/llm apps/api/pyproject.toml apps/api/uv.lock`.
+   Approve only if the diff is empty or you have reviewed every line of it.
+2. Keep the key's Anthropic workspace spend cap low (M1-COST: $20 a month), so a run can't
+   spend more than that whatever the code does.
+3. After a recording session, revoke the key in the Anthropic console and put a new one in
+   the `evals` environment only when the next session starts.
+4. The `evals` branch policy allows `dev`, `m1/engine` and `feature/eval-baseline` only
+   (`sec` M3); `feature/eval-baseline` is removed from it after PR 9.
+
+The agent deny rules in `.claude/settings.json` are an extra layer on top of this, never a
+replacement for the review.

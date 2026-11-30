@@ -60,8 +60,17 @@ jobs:
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with: { version: "0.13.7" }
       - run: uv sync --frozen
+      # Never private data (`sec` L2). The committed recordings (PR 9 on) are refused only
+      # when this run would record into them: record into a clean checkout.
       - name: No private fixtures or recordings in the checkout
-        run: test ! -e evals/fixtures/private && test ! -e evals/recordings
+        env:
+          RECORD: ${{ inputs.record }}
+        run: |
+          test ! -e evals/fixtures/private && test ! -e evals/recordings/private || exit 1
+          if [ "$RECORD" = "true" ] && [ -e evals/recordings ]; then
+            echo "::error::evals/recordings exists: record into a clean checkout"
+            exit 1
+          fi
       # The only step with the secret.
       - name: Live eval
         env:
@@ -86,7 +95,9 @@ jobs:
             [[ "$c" =~ $name_re ]] || { echo "::error::cases: a name must start with [a-z0-9]"; exit 2; }
             args+=("--case=$c")
           done
-          uv run python -m evals.run "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          # --frozen (`sec` L1): with the key in env, run what the frozen sync step
+          # installed; never re-lock or sync here.
+          uv run --frozen python -m evals.run "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

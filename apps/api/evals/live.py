@@ -5,10 +5,12 @@
   never formatted: every refusal names settings only (exit 10).
 - **Cost** (D3): `BudgetedClient` reserves each call's worst case before sending it
   (`max_output_tokens` at the output rate plus an input estimate at the input rate, both
-  at the model's highest price tier) and never sends a call whose reserve would push the
-  spend over the cap (`BudgetExceededError`, exit 14). After a call it adds the call's
-  actual cost. The plan (cases, max calls, worst case, cap) is printed before any request,
-  and nothing is sent without `--yes` (exit 11). Calls are sequential.
+  at the model's highest price tier, times every attempt the SDK may make: `1 +
+  LLM_MAX_RETRIES`, `sec` L3) and never sends a call whose reserve would push the spend
+  over the cap (`BudgetExceededError`, exit 14). After a call it adds the call's actual
+  cost (a failed call: its whole reserve). The plan (cases, max calls, worst case, cap)
+  is printed before any request, and nothing is sent without `--yes` (exit 11). Calls are
+  sequential.
 - **Run**: `run_cases` runs the selected cases one after another in one event loop; with
   `--record`, each case's client is `recordings.record_client` (the guarded writer).
 """
@@ -42,8 +44,10 @@ MAX_COST_CEILING_USD: Final = Decimal(20)
 # about 4) and tokens per image.
 CHARS_PER_TOKEN: Final = 2
 TOKENS_PER_IMAGE: Final = 2000
-# A case makes at most two calls: the first and the schema retry. SDK transport retries
-# are 429/5xx (not billed), and a timed-out request is never re-sent (ADR 0011).
+# A case makes at most two calls: the first and the schema retry. Inside one call the SDK
+# may re-send up to LLM_MAX_RETRIES times (429/5xx, and 408/409/connection errors, which
+# may be billed; a timed-out request is never re-sent, ADR 0011): every reserve covers
+# each of those attempts (`sec` L3).
 MAX_CALLS_PER_CASE: Final = 2
 _MTOK: Final = Decimal(1_000_000)
 _MICRO: Final = Decimal("0.000001")
@@ -60,6 +64,7 @@ class LiveConfigError(Exception):
 class LiveConfig:
     pipeline: PipelineSettings
     client: LLMClient
+    max_retries: int  # the SDK's transport retries per call (LLM_MAX_RETRIES)
 
 
 def load_settings() -> Settings:
@@ -105,7 +110,7 @@ def live_config() -> LiveConfig:
     except LLMError as error:
         # Our own fixed text (setting or variable names), never provider text.
         raise LiveConfigError(error.detail or error.code) from None
-    return LiveConfig(pipeline=pipeline, client=client)
+    return LiveConfig(pipeline=pipeline, client=client, max_retries=settings.llm_max_retries)
 
 
 # --- cost ------------------------------------------------------------------------------------
@@ -142,18 +147,27 @@ def reserve_usd(request: StructuredRequest[Any]) -> Decimal:
     return (total / _MTOK).quantize(_MICRO, rounding=ROUND_UP)
 
 
-class BudgetedClient:
-    """Sends a call only if `spent + reserve <= cap`, one call at a time (D3)."""
+def call_reserve_usd(request: StructuredRequest[Any], *, max_retries: int) -> Decimal:
+    """The most one `extract()` may cost: one attempt's reserve for the first attempt and
+    each SDK transport retry (`sec` L3: a retried attempt may be billed, but only the final
+    attempt's cost comes back)."""
+    return reserve_usd(request) * (1 + max_retries)
 
-    def __init__(self, inner: LLMClient, cap: Decimal) -> None:
+
+class BudgetedClient:
+    """Sends a call only if `spent + reserve <= cap`, one call at a time (D3); the reserve
+    covers every attempt the SDK may make (`call_reserve_usd`)."""
+
+    def __init__(self, inner: LLMClient, cap: Decimal, *, max_retries: int) -> None:
         self._inner = inner
         self.provider = inner.provider
         self.cap = cap
+        self.max_retries = max_retries
         self.spent = Decimal(0)
         self.sent = 0
 
     async def extract[T: BaseModel](self, request: StructuredRequest[T]) -> LLMResult[T]:
-        reserve = reserve_usd(request)
+        reserve = call_reserve_usd(request, max_retries=self.max_retries)
         if self.spent + reserve > self.cap:
             raise BudgetExceededError(reserve)
         self.sent += 1
@@ -208,6 +222,7 @@ class Plan:
     worst_case_usd: Decimal
     cap_usd: Decimal
     record: bool
+    max_retries: int
 
 
 def make_plan(
@@ -216,9 +231,11 @@ def make_plan(
     cap: Decimal,
     *,
     record: bool,
+    max_retries: int,
 ) -> Plan:
-    """Counts and a worst case: every call at its case's first-request reserve, twice per
-    case (the schema retry). Built without sending anything."""
+    """Counts and a worst case: every call at its case's first-request reserve with every
+    transport retry (`call_reserve_usd`), twice per case (the schema retry). Built without
+    sending anything."""
     types: Counter[str] = Counter()
     private = 0
     worst = Decimal(0)
@@ -229,7 +246,7 @@ def make_plan(
             types[item.meta.input_type] += 1
         request = first_request(parsed, pipeline)
         if request is not None:
-            worst += MAX_CALLS_PER_CASE * reserve_usd(request)
+            worst += MAX_CALLS_PER_CASE * call_reserve_usd(request, max_retries=max_retries)
     return Plan(
         cases=len(items),
         by_input_type=dict(sorted(types.items())),
@@ -238,6 +255,7 @@ def make_plan(
         worst_case_usd=worst,
         cap_usd=cap,
         record=record,
+        max_retries=max_retries,
     )
 
 
@@ -248,7 +266,8 @@ def plan_text(plan: Plan) -> str:
         f"evals: live plan: {plan.cases} case(s) ({kinds}), {plan.private} private",
         f"  at most {plan.max_calls} call(s), {MAX_CALLS_PER_CASE} per case (the schema retry),"
         " one at a time",
-        f"  worst case ${plan.worst_case_usd} (every call at its reserve), cap ${plan.cap_usd}",
+        f"  worst case ${plan.worst_case_usd} (every attempt at its reserve,"
+        f" {plan.max_retries} transport retries per call), cap ${plan.cap_usd}",
         f"  record: {'yes' if plan.record else 'no'}",
     ]
     if plan.private:

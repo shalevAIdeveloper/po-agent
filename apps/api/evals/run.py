@@ -176,8 +176,10 @@ def _is_valid(case: Case, root: Path) -> bool:
 
 
 def _parser() -> argparse.ArgumentParser:
+    # allow_abbrev=False (`sec` M1): a paid run or its go-ahead is asked for by the full
+    # flag name only; `--liv` or `--ye` is a usage error, not `--live` or `--yes`.
     parser = argparse.ArgumentParser(
-        prog="python -m evals.run", description="Run the extraction evals."
+        prog="python -m evals.run", description="Run the extraction evals.", allow_abbrev=False
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--replay", action="store_true", help="score recorded answers (CI)")
@@ -575,7 +577,9 @@ def _live(args: argparse.Namespace, loaded: list[LoadedCase], config: LiveConfig
             return _fail(
                 EXIT_INVALID_FIXTURE, _names(unparsed, "case(s) whose source does not parse")
             )
-        plan = live.make_plan(items, pipeline, cap, record=args.record)
+        plan = live.make_plan(
+            items, pipeline, cap, record=args.record, max_retries=config.max_retries
+        )
     print(live.plan_text(plan), end="", flush=True)
     if not args.yes:
         return _fail(EXIT_LIVE_NOT_CONFIRMED, "live run not confirmed: nothing was sent (--yes)")
@@ -585,7 +589,7 @@ def _live(args: argparse.Namespace, loaded: list[LoadedCase], config: LiveConfig
             recordings.write_run(run_settings)
         except recordings.RecordRefusedError as error:
             return _fail(EXIT_RECORD_REFUSED, f"recording refused: {error}")
-    budget = live.BudgetedClient(config.client, cap)
+    budget = live.BudgetedClient(config.client, cap, max_retries=config.max_retries)
     done: list[ExtractionResult] = []
 
     def progress() -> str:

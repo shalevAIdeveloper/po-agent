@@ -411,7 +411,7 @@ def test_live_eval_command_is_live_and_confirmed_and_never_private(live: str) ->
     assert "--write-baseline" not in live
     assert 'args=(--live --yes --max-cost-usd "$MAX_COST_USD")' in script
     assert script.rstrip().endswith(
-        'uv run python -m evals.run "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"'
+        'uv run --frozen python -m evals.run "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"'
     )
     assert "continue-on-error" not in live
     assert "|| true" not in live
@@ -425,9 +425,81 @@ def test_live_checkout_has_no_private_fixtures_or_recordings(live: str) -> None:
     eval_idx = [i for i, m in enumerate(names) if m and m.group(1) == "Live eval"]
 
     assert len(idx) == 1
-    assert "run: test ! -e evals/fixtures/private && test ! -e evals/recordings" in steps[idx[0]]
+    step = steps[idx[0]]
+    # `sec` L2: private fixtures and private recordings are refused always; a committed
+    # `recordings/` (PR 9 on) only when this run would record into it. The input reaches
+    # the script through the step's env, never as an expression.
+    # (A comment line before the next step belongs to this chunk: hence startswith.)
+    assert step.startswith(
+        f"      - name: {check}\n"
+        "        env:\n"
+        "          RECORD: ${{ inputs.record }}\n"
+        "        run: |\n"
+        # A failing command before `&&` never trips `-e`: the explicit exit does.
+        "          test ! -e evals/fixtures/private && test ! -e evals/recordings/private"
+        " || exit 1\n"
+        '          if [ "$RECORD" = "true" ] && [ -e evals/recordings ]; then\n'
+        '            echo "::error::evals/recordings exists: record into a clean checkout"\n'
+        "            exit 1\n"
+        "          fi\n"
+    )
+    assert "secrets." not in step
     assert len(eval_idx) == 1
     assert idx[0] < eval_idx[0]
+
+
+def test_live_eval_never_re_locks_or_syncs_with_the_secret(live: str) -> None:
+    # `sec` L1: the dependencies are installed from the lock before the secret is in any
+    # env; the step with the key runs them as locked (`--frozen`: no lock, no sync).
+    steps = _live_steps(live)
+    sync = [i for i, s in enumerate(steps) if s.startswith("      - run: uv sync --frozen\n")]
+    with_secret = [i for i, s in enumerate(steps) if "secrets." in s]
+
+    assert len(sync) == 1 and len(with_secret) == 1
+    assert sync[0] < with_secret[0]
+    script = _run_scripts(live)[-1]
+    assert re.findall(r"\buv [a-z].*", script) == [
+        'uv run --frozen python -m evals.run "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"'
+    ]
+    assert [s for s in _run_scripts(live) if re.search(r"\buv (sync|lock|add|pip)\b", s)] == [
+        "uv sync --frozen"
+    ]
+
+
+_CHECKOUT_CASES = [
+    # (files present, RECORD, exit code)
+    ((), "false", 0),
+    ((), "true", 0),
+    (("evals/recordings/run.json",), "false", 0),
+    (("evals/recordings/run.json",), "true", 1),
+    (("evals/recordings/private/x/c.json",), "false", 1),
+    (("evals/recordings/private/x/c.json",), "true", 1),
+    (("evals/fixtures/private/x/source.pdf",), "false", 1),
+    (("evals/fixtures/private/x/source.pdf",), "true", 1),
+]
+
+
+# Runs the real check. Skipped on Windows, where `bash` may be WSL's.
+@pytest.mark.skipif(os.name == "nt", reason="needs a POSIX bash (CI runners have it)")
+@pytest.mark.parametrize(("paths", "record", "code"), _CHECKOUT_CASES)
+def test_live_checkout_check_refuses_private_data_and_recordings_only_when_recording(
+    live: str, tmp_path: Path, paths: tuple[str, ...], record: str, code: int
+) -> None:
+    bash = shutil.which("bash")
+    assert bash
+    for rel in paths:
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("{}", encoding="utf-8")
+    proc = subprocess.run(  # noqa: S603 - fixed bash, script from our own workflow
+        [bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", _run_scripts(live)[1]],
+        cwd=tmp_path,
+        env={"PATH": os.environ["PATH"], "RECORD": record},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert proc.returncode == code, proc.stdout + proc.stderr
 
 
 def test_live_artifacts_never_include_private_recordings(live: str) -> None:
@@ -476,8 +548,8 @@ def test_live_script_validates_inputs_and_builds_the_arguments(
     assert bash
     stub = tmp_path / "bin" / "uv"
     stub.parent.mkdir()
-    # Drops `run python -m evals.run` and records the runner's arguments.
-    stub.write_text('#!/bin/sh\nshift 4\necho "$*" > "$ARGV_FILE"\n', encoding="utf-8")
+    # Records every argument `uv` gets: `run --frozen python -m evals.run` and the runner's.
+    stub.write_text('#!/bin/sh\necho "$*" > "$ARGV_FILE"\n', encoding="utf-8")
     stub.chmod(0o755)
     argv_file = tmp_path / "argv"
     proc = subprocess.run(  # noqa: S603 - fixed bash, script from our own workflow
@@ -497,7 +569,8 @@ def test_live_script_validates_inputs_and_builds_the_arguments(
     if argv is None:
         assert not argv_file.exists()
     else:
-        assert argv_file.read_text(encoding="utf-8").strip() == argv
+        uv_argv = argv_file.read_text(encoding="utf-8").strip()
+        assert uv_argv == f"run --frozen python -m evals.run {argv}"
 
 
 def test_pr_template_asks_for_the_live_eval_on_prompt_or_model_changes() -> None:

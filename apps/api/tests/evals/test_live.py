@@ -53,6 +53,8 @@ def set_live_env(monkeypatch: pytest.MonkeyPatch, **overrides: str | None) -> No
         "LLM_API_KEY": KEY_MARKER,
         "LLM_EXTRACTION_MODEL": EXTRACTION_MODEL,
         "LLM_MAPPING_MODEL": MAPPING_MODEL,
+        # The default, set so a developer's environment never changes the reserves.
+        "LLM_MAX_RETRIES": "2",
         **overrides,
     }
     for name, value in values.items():
@@ -297,7 +299,7 @@ def test_without_yes_the_plan_is_printed_and_nothing_is_sent(
     assert not run.REPORTS_DIR.exists()
 
 
-def test_the_worst_case_is_twice_each_first_requests_reserve(
+def test_the_worst_case_is_twice_each_first_requests_reserve_with_its_retries(
     fixtures: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from decimal import Decimal
@@ -310,12 +312,17 @@ def test_the_worst_case_is_twice_each_first_requests_reserve(
     for name in (PDF, EMAIL, SHEET, IMAGE):
         request = live.first_request(parsed(name), config.pipeline)
         assert request is not None
-        expected += 2 * live.reserve_usd(request)
+        # Two calls per case (the schema retry), each with LLM_MAX_RETRIES=2 transport
+        # retries that may each be billed (`sec` L3).
+        expected += 2 * 3 * live.reserve_usd(request)
 
     code, out, _ = main(capsys, *LIVE, "--max-cost-usd", "5")
 
     assert code == 11
-    assert f"  worst case ${expected} (every call at its reserve), cap $5\n" in out
+    assert (
+        f"  worst case ${expected} (every attempt at its reserve, 2 transport retries per call),"
+        " cap $5\n"
+    ) in out
 
 
 def test_a_live_run_scores_and_reports_and_writes_no_recording(
@@ -343,13 +350,14 @@ def test_a_call_over_the_cap_is_never_sent(
 ) -> None:
     from tests.evals.support import parsed
 
-    # Each call costs its full output allowance; the cap leaves room for one call only.
+    # Each call costs its full output allowance; the cap leaves room for one call (and its
+    # two transport retries) only.
     fake = FakeLLMClient(answers(PDF, EMAIL, output_tokens=16000))
     use_client(monkeypatch, fake)
     config = live.live_config()
     request = live.first_request(parsed(EMAIL), config.pipeline)
     assert request is not None
-    cap = live.reserve_usd(request) + live.reserve_usd(request) / 2
+    cap = 3 * live.reserve_usd(request) + live.reserve_usd(request) / 2
 
     code, out, err = main(
         capsys, *LIVE, "--max-cost-usd", str(cap), "--yes", "--case", EMAIL, "--case", PDF
@@ -413,6 +421,36 @@ def test_live_usage_errors_come_first_and_send_nothing(
     assert code == run.EXIT_USAGE
     assert out == ""
     assert fake.requests == []
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--liv", "--max-cost-usd", "5", "--yes"],
+        ["--l", "--max-cost-usd", "5", "--yes"],
+        ["--live", "--max-cost", "5", "--yes"],
+        ["--live", "--max-cost-usd", "5", "--ye"],
+    ],
+)
+def test_an_abbreviated_flag_is_a_usage_error_and_sends_nothing(
+    argv: list[str],
+    fixtures: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # `sec` M1: argparse expands unique prefixes by default, so `--liv` meant `--live` and
+    # `--ye` meant `--yes`: a go-ahead or a paid run must be asked for by its full name.
+    fake = FakeLLMClient(answers(PDF, EMAIL, SHEET, IMAGE))
+    use_client(monkeypatch, fake)
+
+    code = run.main(argv)
+    out, err = capsys.readouterr()
+
+    assert code == run.EXIT_USAGE == 2
+    assert out == ""
+    assert "unrecognized arguments" in err or "required" in err
+    assert fake.requests == []
+    assert not run.REPORTS_DIR.exists()
 
 
 def test_the_highest_cap_is_twenty(
@@ -491,18 +529,89 @@ def test_a_model_without_a_price_is_never_sent() -> None:
         live.reserve_usd(_request("claude-unpriced-9", TextPart("t")))
 
 
+def test_the_configuration_carries_the_transport_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_live_env(monkeypatch, LLM_MAX_RETRIES="0")
+    monkeypatch.setattr(factory, "create_llm_client", lambda _s: FakeLLMClient())
+
+    assert live.live_config().max_retries == 0
+
+
+@pytest.mark.parametrize(("max_retries", "attempts"), [(0, 1), (2, 3)])
+def test_a_calls_reserve_covers_every_transport_retry(max_retries: int, attempts: int) -> None:
+    # `sec` L3: the SDK re-sends on 408/409/connection errors inside one `extract()`; each
+    # attempt may be billed, but only the final one's cost comes back.
+    from app.llm.types import TextPart
+
+    request = _request(EXTRACTION_MODEL, TextPart("t" * 999))
+
+    reserve = live.call_reserve_usd(request, max_retries=max_retries)
+
+    assert reserve == attempts * live.reserve_usd(request)
+
+
+@pytest.mark.parametrize(("max_retries", "sent"), [(0, 1), (2, 0)])
+async def test_the_budget_reserves_every_attempt_before_sending(
+    max_retries: int, sent: int
+) -> None:
+    from app.llm.types import TextPart
+
+    request = _request(EXTRACTION_MODEL, TextPart("t" * 999))
+    cap = 2 * live.reserve_usd(request)  # one attempt fits, three don't
+    inner = FakeLLMClient([FakeResponse(raw_output='{"kind": "po", "score": 1}')])
+    budget = live.BudgetedClient(inner, cap, max_retries=max_retries)
+
+    if sent:
+        await budget.extract(request)
+    else:
+        with pytest.raises(live.BudgetExceededError):
+            await budget.extract(request)
+
+    assert (budget.sent, len(inner.requests)) == (sent, sent)
+
+
+@pytest.mark.parametrize(("max_retries", "code", "sent"), [("2", 14, 0), ("0", 0, 1)])
+def test_a_call_that_fits_once_but_not_with_its_retries_is_never_sent(
+    max_retries: str,
+    code: int,
+    sent: int,
+    fixtures: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from tests.evals.support import parsed
+
+    fake = FakeLLMClient(answers(EMAIL))
+    use_client(monkeypatch, fake)
+    monkeypatch.setenv("LLM_MAX_RETRIES", max_retries)
+    request = live.first_request(parsed(EMAIL), live.live_config().pipeline)
+    assert request is not None
+    cap = 2 * live.reserve_usd(request)  # fits 1x, not 3x
+
+    result, _, err = main(capsys, *LIVE, "--max-cost-usd", str(cap), "--yes", "--case", EMAIL)
+
+    assert result == code
+    assert len(fake.requests) == sent
+    if code:
+        assert err.startswith("evals: live budget reached, the next call was not sent (0 of 1")
+
+
 async def test_a_failed_call_counts_its_reserve() -> None:
     from decimal import Decimal
 
     from app.llm.types import TextPart
 
     request = _request(EXTRACTION_MODEL, TextPart("t" * 999))
-    budget = live.BudgetedClient(FakeLLMClient([LLMError("llm_timeout")]), Decimal(1))
+    budget = live.BudgetedClient(
+        FakeLLMClient([LLMError("llm_timeout")]), Decimal(1), max_retries=2
+    )
 
     with pytest.raises(LLMError):
         await budget.extract(request)
 
-    assert (budget.sent, budget.spent) == (1, live.reserve_usd(request))
+    # Every attempt the SDK may have made counts (`sec` L3).
+    assert (budget.sent, budget.spent) == (1, 3 * live.reserve_usd(request))
 
 
 # --- --record end to end, over the real adapter and a mock transport (T7) ------------------
@@ -791,16 +900,18 @@ async def test_a_call_whose_reserve_meets_the_cap_exactly_is_sent() -> None:
     from app.llm.types import TextPart
 
     request = _request(EXTRACTION_MODEL, TextPart("t" * 999))
-    reserve = live.reserve_usd(request)
+    reserve = live.call_reserve_usd(request, max_retries=2)
     answer = FakeResponse(raw_output='{"kind": "po", "score": 1}')
 
-    exact = live.BudgetedClient(FakeLLMClient([answer]), reserve)
+    exact = live.BudgetedClient(FakeLLMClient([answer]), reserve, max_retries=2)
     await exact.extract(request)
     assert exact.sent == 1
 
     short = FakeLLMClient([answer])
     with pytest.raises(live.BudgetExceededError):
-        await live.BudgetedClient(short, reserve - Decimal("0.000001")).extract(request)
+        await live.BudgetedClient(short, reserve - Decimal("0.000001"), max_retries=2).extract(
+            request
+        )
     assert short.requests == []
 
 
