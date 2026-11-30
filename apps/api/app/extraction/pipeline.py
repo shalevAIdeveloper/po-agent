@@ -9,20 +9,51 @@ The extraction worker (PR 14) and the eval runner (`evals/run.py`) both call
   here later changes the prompt input, so every eval recording must be made again.
 
 An `ExtractionCallError` (a transport error, or a replay miss) is raised as is.
+
+`pipeline_settings` turns the app settings into the two call settings, for the worker
+(PR 14) and `evals --live` alike (M1 PR 8, D2).
 """
 
 from dataclasses import dataclass
 
+from app.config import Settings
+from app.extraction.column_mapping import mapping_settings
 from app.extraction.extract import ExtractionResult, ExtractionSettings, extract_po
 from app.extraction.inputs import ParsedDocument
 from app.extraction.spreadsheet import extract_spreadsheet
 from app.llm.client import LLMClient
+from app.llm.errors import LLMError
 
 
 @dataclass(frozen=True, slots=True)
 class PipelineSettings:
     extraction: ExtractionSettings  # extract_po (PDF, image, email)
     mapping: ExtractionSettings  # map_columns (XLSX, CSV)
+
+
+def pipeline_settings(settings: Settings) -> PipelineSettings:
+    """extract_po: `LLM_EXTRACTION_MODEL`, `LLM_MAX_OUTPUT_TOKENS`, `LLM_EFFORT`;
+    map_columns: `LLM_MAPPING_MODEL` with the mapping's own limits (`mapping_settings`).
+    A missing model is `llm_config` with the setting names only."""
+    extraction, mapping = settings.llm_extraction_model, settings.llm_mapping_model
+    if not extraction or not mapping:
+        missing = [
+            name
+            for name, value in (
+                ("LLM_EXTRACTION_MODEL", extraction),
+                ("LLM_MAPPING_MODEL", mapping),
+            )
+            if not value
+        ]
+        raise LLMError("llm_config", detail=f"missing: {', '.join(missing)}")
+    return PipelineSettings(
+        extraction=ExtractionSettings(
+            model=extraction,
+            max_output_tokens=settings.llm_max_output_tokens,
+            effort=settings.llm_effort,
+        ),
+        mapping=mapping_settings(mapping),
+    )
 
 
 async def extract_parsed(

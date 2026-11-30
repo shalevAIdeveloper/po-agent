@@ -17,8 +17,8 @@ from typing import Any
 
 import pytest
 
-from evals import recordings, run
-from tests.evals.replay_support import RUN_SETTINGS, oracle_answer, record
+from evals import run
+from tests.evals.replay_support import RUN_SETTINGS, oracle_answer, record, write_run_file
 from tests.evals.support import parsed
 
 CASES = (
@@ -83,7 +83,7 @@ def recorded(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Recorded]:
         # fingerprints only match if both give the same document.
         folder = recordings_dir / name
         record(parsed(name), [oracle_answer(name)], folder)
-    recordings.write_run(recordings_dir, RUN_SETTINGS)
+    write_run_file(recordings_dir, RUN_SETTINGS)
 
     with pytest.MonkeyPatch.context() as patch:
         _guards(patch, root, recordings_dir)

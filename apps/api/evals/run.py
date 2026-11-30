@@ -1,52 +1,73 @@
-"""Eval runner (M1 PR 7): replays recorded answers through the real pipeline and scores them.
+"""Eval runner (M1 PR 7, PR 8): scores the real pipeline on the eval cases.
+
+- `--replay` (CI) answers from recorded cassettes: no key, no socket, never the provider
+  adapter.
+- `--live` (M1 PR 8, `evals/live.py`) calls the provider through `app.llm.factory`, under a
+  required cost cap (`--max-cost-usd`, at most 20) and only after `--yes`. `--record` also
+  writes cassettes, only where the record guard allows and only with the pinned prompts
+  (`recordings.RECORDING_PROMPTS`), then replays them and requires the same score.
 
 Owner rule (docs/plans/m1.md, PR 0b): the CI `evals` job must never pass silently. Exit 0
-only after a scored replay of every case: with `--fail-on-regression`, against a usable
-baseline with no regression (PR 9 commits the baseline). Every failure exits non-zero with
-its own code and one stderr line. Messages and the console summary never carry document
-content, field values, key values or private case names. Replay opens no socket and never
-builds the real provider adapter; `--live` stays unimplemented until PR 8 (Q-PR7-8).
+only after a scored run of every selected case: a replay with `--fail-on-regression`
+against a usable baseline with no regression (PR 9 commits the baseline). Every failure
+exits non-zero with its own code and one stderr line. Messages and the console output never
+carry document content, field values, key values or private case names.
 
 Exit codes (also in evals/README.md), checked in this order:
     2  usage error, or --help (argparse); --write-baseline with --fail-on-regression;
        --include-private, or any private case, with --fail-on-regression or
        --write-baseline (Q-PR7-5: the baseline holds public cases only); either one
-       with a --fixtures folder other than FIXTURES_DIR (`sec` M)
-    10 --live without a non-empty LLM_API_KEY
-    11 --live with a key: not implemented until PR 8
+       with a --fixtures folder other than FIXTURES_DIR (`sec` M); --record,
+       --max-cost-usd, --yes or --case without --live; --live with a baseline flag
+       (Q-PR8-5); --live without --max-cost-usd, or one not above 0 and at most 20;
+       --case with --include-private or another --fixtures folder, or naming no public
+       committed case
+    10 --live: live configuration incomplete (key, models, prices, provider; names only)
     20 no fixture cases found
     21 a case is invalid: incomplete (exactly one source.*, an expected.json, all resolving
        inside the fixtures root; symlinked case directories are skipped), an expected.json
-       or meta.json that doesn't validate, or (during the replay) a source that doesn't parse
-    22 a case has no recording folder (recordings/private/<case> for private cases), no
-       usable recordings/run.json, or (during the replay) a request with no cassette
+       or meta.json that doesn't validate, or a source that doesn't parse
+    12 --record: a loaded prompt differs from RECORDING_PROMPTS (before any request)
+    13 --record: refused by the record guard (before any request, or at a write), a case's
+       recording folder exists already, or recordings/run.json holds other settings
+    11 --live: the plan was printed, no --yes: nothing was sent
+    14 --live: the budget is reached: the next call was not sent
+    15 --live: a provider error stopped the run
+    16 --record: the cassettes just written don't replay to the live score
+    22 (replay) a case has no recording folder (recordings/private/<case> for private
+       cases), no usable recordings/run.json, recordings made with another prompt, or a
+       request with no cassette
     23 --fail-on-regression and no baseline at BASELINE_PATH
     24 --fail-on-regression and the baseline is unusable (malformed, other version, other
        scoring or schema version, other fixture set)
     40 --fail-on-regression and a regression against the baseline
 
-A scored run prints its summary on stdout and writes its report files to REPORTS_DIR.
+A live run parses every selected source before its plan, so a source that doesn't parse
+stops it (21) before anything is sent. A scored run prints its summary on stdout and
+writes its report files to REPORTS_DIR.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
-import os
 import re
 import sys
 from collections.abc import Coroutine, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, NoReturn
 
 from evals.cases import Case
 
 if TYPE_CHECKING:
+    from app.extraction.extract import ExtractionResult
     from app.extraction.inputs import ParsedDocument
     from app.extraction.pipeline import PipelineSettings
     from evals.cases import LoadedCase
+    from evals.live import LiveConfig
     from evals.scoring import CaseScore
 
 _PACKAGE: Final = Path(__file__).resolve().parent
@@ -59,8 +80,13 @@ REPORTS_DIR: Final = _PACKAGE / "reports"
 PRIVATE_DIRNAME: Final = "private"
 
 EXIT_USAGE: Final = 2
-EXIT_LIVE_NO_KEY: Final = 10
-EXIT_LIVE_NOT_IMPLEMENTED: Final = 11
+EXIT_LIVE_CONFIG: Final = 10
+EXIT_LIVE_NOT_CONFIRMED: Final = 11
+EXIT_RECORD_PROMPT: Final = 12
+EXIT_RECORD_REFUSED: Final = 13
+EXIT_LIVE_BUDGET: Final = 14
+EXIT_LIVE_PROVIDER: Final = 15
+EXIT_RECORD_REPLAY: Final = 16
 EXIT_NO_FIXTURES: Final = 20
 EXIT_INVALID_FIXTURE: Final = 21
 EXIT_MISSING_RECORDINGS: Final = 22
@@ -150,8 +176,10 @@ def _is_valid(case: Case, root: Path) -> bool:
 
 
 def _parser() -> argparse.ArgumentParser:
+    # allow_abbrev=False (`sec` M1): a paid run or its go-ahead is asked for by the full
+    # flag name only; `--liv` or `--ye` is a usage error, not `--live` or `--yes`.
     parser = argparse.ArgumentParser(
-        prog="python -m evals.run", description="Run the extraction evals."
+        prog="python -m evals.run", description="Run the extraction evals.", allow_abbrev=False
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--replay", action="store_true", help="score recorded answers (CI)")
@@ -166,7 +194,73 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--include-private", action="store_true", help="also run fixtures/private (local only)"
     )
+    live = parser.add_argument_group("live mode (--live only)")
+    live.add_argument(
+        "--max-cost-usd",
+        default=None,
+        metavar="USD",
+        help="required: hard cap on the spend of the run (above 0, at most 20)",
+    )
+    live.add_argument(
+        "--yes", action="store_true", help="go ahead after the plan (without it nothing is sent)"
+    )
+    live.add_argument(
+        "--record",
+        action="store_true",
+        help="also write cassettes (synthetic committed cases, pinned prompts only)",
+    )
+    live.add_argument(
+        "--case",
+        action="append",
+        default=None,
+        metavar="NAME",
+        help="run only this public committed case (repeatable)",
+    )
     return parser
+
+
+def _max_cost(value: str) -> Decimal | None:
+    """The cap if it is a number above 0 and at most MAX_COST_CEILING_USD, else None."""
+    from evals.live import MAX_COST_CEILING_USD
+
+    try:
+        cap = Decimal(value.strip())
+    except InvalidOperation:
+        return None
+    if not cap.is_finite() or cap <= 0 or cap > MAX_COST_CEILING_USD:
+        return None
+    return cap
+
+
+def _is_committed_case(name: str) -> bool:
+    """A public committed case: a safe name, a real folder under FIXTURES_DIR (no link)."""
+    if not _SAFE_NAME.fullmatch(name) or _is_private_name(name):
+        return False
+    path = FIXTURES_DIR / name
+    return path.is_dir() and not path.is_symlink() and not path.is_junction()
+
+
+def _live_usage(args: argparse.Namespace) -> str | None:
+    """The usage error of the live flags, if any (fixed text: a name is never echoed)."""
+    if not args.live:
+        if args.record or args.max_cost_usd is not None or args.yes or args.case is not None:
+            return "--record, --max-cost-usd, --yes and --case need --live"
+        return None
+    if args.fail_on_regression or args.write_baseline:
+        # Q-PR8-5: the gate and the baseline come from a replay of the recordings.
+        return "--live never meets the baseline (replay the recordings for it)"
+    if args.max_cost_usd is None:
+        return "--live needs --max-cost-usd (above 0, at most 20)"
+    if _max_cost(args.max_cost_usd) is None:
+        return "--max-cost-usd must be a number above 0 and at most 20"
+    if args.case is not None:
+        if args.include_private or (
+            args.fixtures is not None and args.fixtures.resolve() != FIXTURES_DIR.resolve()
+        ):
+            return "--case takes public committed cases only"
+        if not all(_is_committed_case(name) for name in args.case):
+            return "--case names no public committed case"
+    return None
 
 
 def parse_source(data: bytes) -> ParsedDocument:
@@ -227,10 +321,9 @@ def _replay(
 ) -> _Replay:
     from app.extraction.inputs import InputError
     from app.extraction.pipeline import extract_parsed
-    from app.extraction.spreadsheet import source_text
     from app.extraction.structured_call import ExtractionCallError
     from app.llm.fake import ReplayLLMClient
-    from evals import recordings, scoring
+    from evals import recordings
 
     scores: list[CaseScore] = []
     unparsed: list[Case] = []
@@ -250,19 +343,24 @@ def _replay(
                 raise
             missed.append(case)
             continue
-        text = parsed.text if parsed.table is None else source_text(parsed.table)
-        scores.append(
-            scoring.score_case(
-                name=case.name,
-                private=case.private,
-                meta=item.meta,
-                expected=item.expected,
-                result=result,
-                input_warnings=parsed.warnings,
-                source_text=text,
-            )
-        )
+        scores.append(_score(item, parsed, result))
     return _Replay(scores=scores, unparsed=unparsed, missed=missed)
+
+
+def _score(item: LoadedCase, parsed: ParsedDocument, result: ExtractionResult) -> CaseScore:
+    from app.extraction.spreadsheet import source_text
+    from evals import scoring
+
+    text = parsed.text if parsed.table is None else source_text(parsed.table)
+    return scoring.score_case(
+        name=item.case.name,
+        private=item.case.private,
+        meta=item.meta,
+        expected=item.expected,
+        result=result,
+        input_warnings=parsed.warnings,
+        source_text=text,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -280,11 +378,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     ):
         # The baseline is the committed fixture set: another folder never meets it.
         return _fail(EXIT_USAGE, "the baseline is only for the committed evals/fixtures")
+    usage = _live_usage(args)
+    if usage is not None:
+        return _fail(EXIT_USAGE, usage)
 
+    config: LiveConfig | None = None
     if args.live:
-        if not os.environ.get("LLM_API_KEY", "").strip():
-            return _fail(EXIT_LIVE_NO_KEY, "--live needs a non-empty LLM_API_KEY")
-        return _fail(EXIT_LIVE_NOT_IMPLEMENTED, "live mode not implemented until PR 8")
+        from evals import live
+
+        try:
+            config = live.live_config()
+        except live.LiveConfigError as error:
+            return _fail(EXIT_LIVE_CONFIG, f"live configuration incomplete: {error}")
 
     fixtures: Path = args.fixtures if args.fixtures is not None else FIXTURES_DIR
     cases = _discover(fixtures, args.include_private)
@@ -317,6 +422,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             EXIT_INVALID_FIXTURE,
             _names(unreadable, "case(s) with an invalid expected.json or meta.json"),
         )
+    if config is not None:
+        return _live(args, loaded, config)
 
     missing = [c for c in cases if not recordings.has_recording(RECORDINGS_DIR, c)]
     if missing:
@@ -327,6 +434,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _fail(EXIT_MISSING_RECORDINGS, str(error))
     if run_settings is None:
         return _fail(EXIT_MISSING_RECORDINGS, "no recordings/run.json (the recording settings)")
+    if run_settings.prompts != recordings.current_prompts():
+        return _fail(EXIT_MISSING_RECORDINGS, "recordings were made with another prompt")
 
     from evals import baseline as baselines
 
@@ -392,6 +501,149 @@ def main(argv: Sequence[str] | None = None) -> int:
     if regressions:
         metrics = ", ".join(r.metric for r in regressions)
         return _fail(EXIT_REGRESSION, f"regression against the baseline: {metrics}")
+    return 0
+
+
+def _parse_all(
+    loaded: Sequence[LoadedCase],
+) -> tuple[list[tuple[LoadedCase, ParsedDocument]], list[Case]]:
+    from app.extraction.inputs import InputError
+
+    parsed: list[tuple[LoadedCase, ParsedDocument]] = []
+    unparsed: list[Case] = []
+    for item in loaded:
+        try:
+            parsed.append((item, parse_source(item.source.read_bytes())))
+        except (InputError, OSError):
+            unparsed.append(item.case)
+    return parsed, unparsed
+
+
+def _live(args: argparse.Namespace, loaded: list[LoadedCase], config: LiveConfig) -> int:
+    """`--live [--record]` after the fixture checks: 12 → 13 → 21 (parse) → plan → 11 →
+    the run (13, 14, 15) → score → report → 16 (D6)."""
+    import asyncio
+
+    from app.extraction.structured_call import ExtractionCallError
+    from evals import cases as case_files
+    from evals import live, recordings, report, scoring
+
+    cap = _max_cost(args.max_cost_usd)
+    if cap is None:  # checked with the usage errors already
+        return _fail(EXIT_USAGE, "--max-cost-usd must be a number above 0 and at most 20")
+    if args.case is not None:
+        wanted = set(args.case)
+        loaded = [item for item in loaded if not item.case.private and item.case.name in wanted]
+        if not loaded:
+            return _fail(EXIT_NO_FIXTURES, "no fixtures found (expected fixtures/<case>/)")
+    pipeline = config.pipeline
+    run_settings = recordings.RunSettings(
+        recordings_version=recordings.RECORDINGS_VERSION,
+        prompts=recordings.current_prompts(),
+        extraction=recordings.CallSettings(
+            model=pipeline.extraction.model,
+            max_output_tokens=pipeline.extraction.max_output_tokens,
+            effort=pipeline.extraction.effort,
+        ),
+        mapping=recordings.CallSettings(
+            model=pipeline.mapping.model,
+            max_output_tokens=pipeline.mapping.max_output_tokens,
+            effort=pipeline.mapping.effort,
+        ),
+    )
+    if args.record:
+        unpinned = recordings.unpinned_prompts()
+        if unpinned:
+            return _fail(
+                EXIT_RECORD_PROMPT, "--record needs the pinned prompts: " + "; ".join(unpinned)
+            )
+        try:
+            refused = recordings.preflight_record(loaded, run_settings)
+        except recordings.RecordRefusedError as error:
+            return _fail(EXIT_RECORD_REFUSED, f"recording refused: {error}")
+        if refused:
+            return _fail(
+                EXIT_RECORD_REFUSED,
+                _names(
+                    refused,
+                    "case(s) refused for recording (not a synthetic committed fixture,"
+                    " or the recording folder exists)",
+                ),
+            )
+
+    with _quiet_logs():
+        items, unparsed = _parse_all(loaded)
+        if unparsed:
+            return _fail(
+                EXIT_INVALID_FIXTURE, _names(unparsed, "case(s) whose source does not parse")
+            )
+        plan = live.make_plan(
+            items, pipeline, cap, record=args.record, max_retries=config.max_retries
+        )
+    print(live.plan_text(plan), end="", flush=True)
+    if not args.yes:
+        return _fail(EXIT_LIVE_NOT_CONFIRMED, "live run not confirmed: nothing was sent (--yes)")
+
+    if args.record:
+        try:
+            recordings.write_run(run_settings)
+        except recordings.RecordRefusedError as error:
+            return _fail(EXIT_RECORD_REFUSED, f"recording refused: {error}")
+    budget = live.BudgetedClient(config.client, cap, max_retries=config.max_retries)
+    done: list[ExtractionResult] = []
+
+    def progress() -> str:
+        return f"{len(done)} of {len(items)} case(s) done, ${budget.spent} of ${cap} spent"
+
+    with _quiet_logs():
+        try:
+            asyncio.run(live.run_cases(items, pipeline, budget, record=args.record, done=done))
+        except live.BudgetExceededError:
+            return _fail(
+                EXIT_LIVE_BUDGET, f"live budget reached, the next call was not sent ({progress()})"
+            )
+        except ExtractionCallError as error:
+            return _fail(
+                EXIT_LIVE_PROVIDER,
+                f"live provider error {error.error.code}, the run stopped ({progress()})",
+            )
+        except recordings.RecordRefusedError as error:
+            return _fail(EXIT_RECORD_REFUSED, f"recording refused: {error} ({progress()})")
+        except FileExistsError:
+            return _fail(
+                EXIT_RECORD_REFUSED, f"recording refused: a cassette exists already ({progress()})"
+            )
+        scores = [
+            _score(item, parsed, result) for (item, parsed), result in zip(items, done, strict=True)
+        ]
+
+    run = scoring.aggregate(scores)
+    info = report.RunInfo(
+        created_at=datetime.now(UTC).replace(microsecond=0),
+        extraction_model=pipeline.extraction.model,
+        mapping_model=pipeline.mapping.model,
+        prompts=run_settings.prompts,
+        fixture_set_sha256=case_files.fixture_set_sha256(loaded),
+        gated=False,
+        mode="live",
+        budget=(budget.spent, cap),
+    )
+    report.write(REPORTS_DIR, run, info)
+    print(report.summary(run, info), end="")
+
+    if args.record:
+        # The cassettes just written must give the same score with no network (R5: a
+        # request that differs between record and replay would make them useless).
+        with _quiet_logs():
+            replay = _replay(loaded, RECORDINGS_DIR, run_settings.pipeline())
+        differ = len(replay.unparsed) + len(replay.missed)
+        if not differ:
+            differ = sum(1 for a, b in zip(replay.scores, scores, strict=True) if a != b)
+        if differ:
+            return _fail(
+                EXIT_RECORD_REPLAY,
+                f"{differ} recorded case(s) do not replay to the live score",
+            )
     return 0
 
 

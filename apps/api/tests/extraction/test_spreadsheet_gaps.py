@@ -27,8 +27,17 @@ from tests.extraction.test_spreadsheet import STANDARD, mapped, run
 EXTRACT_PO_V1_SHA256 = "605c788c23ff50762a16e720be3d6d80a0ecead332805a9b1942818bcb90f67c"
 
 
+# map_columns/v1 as committed (pinned in M1 PR 8 T3, no prompt change): `--record`
+# refuses to record with any other hash (`evals.recordings.RECORDING_PROMPTS`).
+MAP_COLUMNS_V1_SHA256 = "febaeb06ff5b7633272473bf21ad4dd6edcc527581afa5fce897bcdb679afe46"
+
+
 def test_the_extract_po_prompt_hash_is_pinned() -> None:
     assert load_prompt("extract_po", 1).sha256 == EXTRACT_PO_V1_SHA256
+
+
+def test_the_map_columns_prompt_hash_is_pinned() -> None:
+    assert load_prompt("map_columns", 1).sha256 == MAP_COLUMNS_V1_SHA256
 
 
 async def test_a_grounding_crash_keeps_the_spreadsheet_extraction_and_its_calls(

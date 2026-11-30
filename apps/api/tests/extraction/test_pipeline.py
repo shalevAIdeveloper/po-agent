@@ -95,3 +95,42 @@ def test_a_document_uses_the_extraction_model() -> None:
     (request,) = client.requests
     assert (request.model, request.max_output_tokens, request.effort) == ("m-extract", 100, "low")
     assert request.prompt_version == "extract_po/v1"
+
+
+def test_pipeline_settings_come_from_the_app_settings() -> None:
+    from app.config import Settings
+    from app.extraction.pipeline import pipeline_settings
+
+    settings = Settings(
+        _env_file=None,
+        llm_extraction_model="m-extract",
+        llm_mapping_model="m-map",
+        llm_max_output_tokens=9000,
+        llm_effort="low",
+    )
+
+    result = pipeline_settings(settings)
+
+    assert result == PipelineSettings(
+        extraction=ExtractionSettings(model="m-extract", max_output_tokens=9000, effort="low"),
+        mapping=ExtractionSettings(model="m-map", max_output_tokens=4000, effort=None),
+    )
+
+
+@pytest.mark.parametrize(
+    ("models", "detail"),
+    [
+        ({"llm_mapping_model": "m-map"}, "missing: LLM_EXTRACTION_MODEL"),
+        ({"llm_extraction_model": "m-extract"}, "missing: LLM_MAPPING_MODEL"),
+        ({}, "missing: LLM_EXTRACTION_MODEL, LLM_MAPPING_MODEL"),
+    ],
+)
+def test_pipeline_settings_need_both_models(models: dict[str, str], detail: str) -> None:
+    from app.config import Settings
+    from app.extraction.pipeline import pipeline_settings
+    from app.llm.errors import LLMError
+
+    with pytest.raises(LLMError) as caught:
+        pipeline_settings(Settings(_env_file=None, **models))  # type: ignore[arg-type]
+
+    assert (caught.value.code, caught.value.detail) == ("llm_config", detail)

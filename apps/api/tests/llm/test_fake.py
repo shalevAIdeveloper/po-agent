@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from app.llm.client import LLMClient
 from app.llm.errors import LLMError
 from app.llm.fake import (
     FakeLLMClient,
@@ -24,6 +25,14 @@ from tests.llm.helpers import (
     make_request,
     ok_response,
 )
+
+
+def _allow(_path: Path) -> None:
+    """A guard that allows every write (the eval runner passes the real one)."""
+
+
+def _recorder(inner: LLMClient, directory: Path) -> RecordingLLMClient:
+    return RecordingLLMClient(inner, directory, before_write=_allow)
 
 
 async def test_fake_returns_scripted_responses_and_records_requests() -> None:
@@ -56,7 +65,7 @@ async def test_record_then_replay_gives_the_same_result(tmp_path: Path) -> None:
     request = make_request()
     live = adapter(lambda _r: ok_response(request_id="req_rec"))
 
-    recorded = await RecordingLLMClient(live, tmp_path).extract(request)
+    recorded = await _recorder(live, tmp_path).extract(request)
     replayed = await ReplayLLMClient(tmp_path).extract(request)
 
     assert replayed.parsed == recorded.parsed
@@ -69,7 +78,7 @@ async def test_cassette_has_no_key_headers_or_prompt(tmp_path: Path) -> None:
     request = make_request()
     live = adapter(lambda _r: ok_response())
 
-    await RecordingLLMClient(live, tmp_path).extract(request)
+    await _recorder(live, tmp_path).extract(request)
 
     text = cassette_path(tmp_path, request).read_text(encoding="utf-8")
     for leaked in (API_KEY, "Bearer", "authorization", "anthropic-version", SYSTEM, PO_TEXT):
@@ -79,7 +88,7 @@ async def test_cassette_has_no_key_headers_or_prompt(tmp_path: Path) -> None:
 
 async def test_replay_of_a_different_request_misses(tmp_path: Path) -> None:
     live = adapter(lambda _r: ok_response())
-    await RecordingLLMClient(live, tmp_path).extract(make_request())
+    await _recorder(live, tmp_path).extract(make_request())
 
     with pytest.raises(LLMError) as raised:
         await ReplayLLMClient(tmp_path).extract(make_request(prompt_version="extract_po/v2"))
@@ -102,7 +111,7 @@ async def test_malformed_cassette_is_a_miss_without_its_content(
 ) -> None:
     # `sec` L4: never a crash that carries the file's content.
     request = make_request()
-    await RecordingLLMClient(adapter(lambda _r: ok_response()), tmp_path).extract(request)
+    await _recorder(adapter(lambda _r: ok_response()), tmp_path).extract(request)
     path = cassette_path(tmp_path, request)
     path.write_text(corrupt(json.loads(path.read_text(encoding="utf-8"))), encoding="utf-8")
 
@@ -115,7 +124,7 @@ async def test_malformed_cassette_is_a_miss_without_its_content(
 
 async def test_tampered_cassette_misses(tmp_path: Path) -> None:
     request = make_request()
-    await RecordingLLMClient(adapter(lambda _r: ok_response()), tmp_path).extract(request)
+    await _recorder(adapter(lambda _r: ok_response()), tmp_path).extract(request)
     path = cassette_path(tmp_path, request)
     cassette = json.loads(path.read_text(encoding="utf-8"))
     cassette["extra"] = "smuggled"
@@ -130,7 +139,7 @@ async def test_an_oversized_cassette_is_a_miss_read_once_up_to_the_cap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     request = make_request()
-    await RecordingLLMClient(adapter(lambda _r: ok_response()), tmp_path).extract(request)
+    await _recorder(adapter(lambda _r: ok_response()), tmp_path).extract(request)
     size = cassette_path(tmp_path, request).stat().st_size
     from app.llm import fake
 
@@ -159,7 +168,7 @@ def test_read_capped_reads_at_most_the_cap_plus_one(tmp_path: Path) -> None:
 
 async def test_a_hard_linked_cassette_is_a_miss(tmp_path: Path) -> None:
     request = make_request()
-    await RecordingLLMClient(adapter(lambda _r: ok_response()), tmp_path).extract(request)
+    await _recorder(adapter(lambda _r: ok_response()), tmp_path).extract(request)
     path = cassette_path(tmp_path, request)
     try:
         os.link(path, tmp_path / "twin.json")
@@ -179,7 +188,7 @@ async def test_a_cassette_that_vanishes_is_a_miss_without_its_path(
 ) -> None:
     request = make_request()
     folder = tmp_path / "SECRET-CUSTOMER-FOLDER"
-    await RecordingLLMClient(adapter(lambda _r: ok_response()), folder).extract(request)
+    await _recorder(adapter(lambda _r: ok_response()), folder).extract(request)
 
     def gone(*_args: object, **_kwargs: object) -> None:
         raise FileNotFoundError(2, "gone", str(folder))
@@ -206,7 +215,7 @@ async def test_a_cassette_that_vanishes_is_a_miss_without_its_path(
 async def test_a_symlinked_cassette_is_a_miss(tmp_path: Path) -> None:
     request = make_request()
     elsewhere = tmp_path / "elsewhere"
-    await RecordingLLMClient(adapter(lambda _r: ok_response()), elsewhere).extract(request)
+    await _recorder(adapter(lambda _r: ok_response()), elsewhere).extract(request)
     folder = tmp_path / "case"
     folder.mkdir()
     try:
@@ -225,7 +234,7 @@ async def test_a_cassette_swapped_after_it_was_opened_is_a_miss(
     # The path now names another file (e.g. a symlink put in place after the checks):
     # its lstat no longer matches the open handle, so the bytes are never used.
     request = make_request()
-    await RecordingLLMClient(adapter(lambda _r: ok_response()), tmp_path).extract(request)
+    await _recorder(adapter(lambda _r: ok_response()), tmp_path).extract(request)
     other = tmp_path / "other.bin"
     other.write_bytes(b"x")
     from app.llm import fake
@@ -241,3 +250,114 @@ async def test_a_cassette_swapped_after_it_was_opened_is_a_miss(
     with pytest.raises(LLMError) as raised:
         await ReplayLLMClient(tmp_path).extract(request)
     assert raised.value.code == "llm_replay_miss"
+
+
+# --- the write guard (M1-REC, M1 PR 8 T2) ---------------------------------------------------
+
+
+class _RefusedError(Exception):
+    pass
+
+
+async def test_the_guard_gets_the_exact_cassette_path_before_and_after_mkdir(
+    tmp_path: Path,
+) -> None:
+    request = make_request()
+    folder = tmp_path / "recordings" / "case"
+    seen: list[tuple[Path, bool, bool]] = []
+
+    def guard(path: Path) -> None:
+        seen.append((path, path.parent.is_dir(), path.exists()))
+
+    await RecordingLLMClient(adapter(lambda _r: ok_response()), folder, before_write=guard).extract(
+        request
+    )
+
+    path = cassette_path(folder, request)
+    # Once before the folder exists, once after mkdir, both before the file is written.
+    assert seen == [(path, False, False), (path, True, False)]
+    assert path.is_file()
+
+
+def test_the_guard_is_a_required_keyword_argument() -> None:
+    import inspect
+
+    parameter = inspect.signature(RecordingLLMClient).parameters["before_write"]
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameter.default is inspect.Parameter.empty
+    with pytest.raises(TypeError):
+        RecordingLLMClient(FakeLLMClient(), Path("x"))  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("refuse_on", [1, 2])
+async def test_a_refused_write_leaves_no_file_and_no_folder(refuse_on: int, tmp_path: Path) -> None:
+    request = make_request()
+    folder = tmp_path / "recordings" / "case"
+    calls = 0
+
+    def guard(_path: Path) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == refuse_on:
+            raise _RefusedError
+
+    with pytest.raises(_RefusedError):
+        await RecordingLLMClient(
+            adapter(lambda _r: ok_response()), folder, before_write=guard
+        ).extract(request)
+
+    assert not cassette_path(folder, request).exists()
+    if refuse_on == 1:
+        # Refused before mkdir: not even the parent folders exist.
+        assert not (tmp_path / "recordings").exists()
+    else:
+        assert os.listdir(folder) == []
+
+
+async def test_an_existing_cassette_is_never_overwritten(tmp_path: Path) -> None:
+    request = make_request()
+    path = cassette_path(tmp_path, request)
+    path.write_text("ORIGINAL", encoding="utf-8")
+
+    with pytest.raises(FileExistsError):
+        await _recorder(adapter(lambda _r: ok_response()), tmp_path).extract(request)
+
+    assert path.read_text(encoding="utf-8") == "ORIGINAL"
+    assert os.listdir(tmp_path) == [path.name]
+
+
+@pytest.mark.parametrize("dangling", [False, True])
+async def test_a_link_planted_at_the_cassette_path_is_never_followed(
+    dangling: bool, tmp_path: Path
+) -> None:
+    request = make_request()
+    folder = tmp_path / "case"
+    folder.mkdir()
+    target = tmp_path / "target.json"
+    if not dangling:
+        target.write_text("TARGET", encoding="utf-8")
+    try:
+        cassette_path(folder, request).symlink_to(target)
+    except OSError:
+        pytest.skip("this account cannot create symlinks")
+
+    # Even with a guard that allows everything, the exclusive create refuses the link.
+    with pytest.raises(FileExistsError):
+        await _recorder(adapter(lambda _r: ok_response()), folder).extract(request)
+
+    if dangling:
+        assert not target.exists()
+    else:
+        assert target.read_text(encoding="utf-8") == "TARGET"
+
+
+async def test_a_failed_inner_call_writes_nothing_and_skips_the_guard(tmp_path: Path) -> None:
+    def guard(_path: Path) -> None:
+        pytest.fail("the guard runs only for a result to write")
+
+    client = RecordingLLMClient(
+        FakeLLMClient([LLMError("llm_auth")]), tmp_path / "case", before_write=guard
+    )
+    with pytest.raises(LLMError):
+        await client.extract(make_request())
+    assert not (tmp_path / "case").exists()

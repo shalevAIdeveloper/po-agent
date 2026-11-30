@@ -3,7 +3,9 @@
 A case is recorded with `RecordingLLMClient(FakeLLMClient)` through the real pipeline
 (`extract_parsed`), so the cassettes have exactly the fingerprints replay asks for. The
 answer is the truth: `expected.json` for `extract_po`, the case's oracle mapping
-(`evals/generate/oracle.py`) for `map_columns`.
+(`evals/generate/oracle.py`) for `map_columns`. These helpers write into tmp folders the
+tests choose, so they pass a guard that allows every write (`allow_any_write`, test only);
+the runner itself records only through `evals.recordings.record_client`.
 """
 
 from pathlib import Path
@@ -20,11 +22,25 @@ from evals.run import FIXTURES_DIR, complete
 
 RUN_SETTINGS = recordings.RunSettings(
     recordings_version=1,
+    prompts=recordings.current_prompts(),
     extraction=recordings.CallSettings(
         model="claude-test-extract", max_output_tokens=16000, effort="medium"
     ),
     mapping=recordings.CallSettings(model="claude-test-map", max_output_tokens=4000, effort=None),
 )
+
+
+def allow_any_write(_path: Path) -> None:
+    """Test only: the record guard of these helpers, which write into tmp folders."""
+
+
+def write_run_file(directory: Path, settings: recordings.RunSettings) -> None:
+    """Test only: a `run.json` in any folder, with any content (`recordings.write_run`
+    writes only `run.RECORDINGS_DIR/run.json`, through its guard)."""
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / recordings.RUN_FILE).write_text(
+        recordings.run_text(settings), encoding="utf-8", newline="\n"
+    )
 
 
 def oracle_answer(name: str) -> str:
@@ -43,6 +59,6 @@ def record(
 ) -> ExtractionResult:
     """Run the pipeline once with scripted answers, writing a cassette per call."""
     fake = FakeLLMClient([FakeResponse(raw_output=answer) for answer in answers])
-    client = RecordingLLMClient(fake, directory)
+    client = RecordingLLMClient(fake, directory, before_write=allow_any_write)
     # No event loop (it would open a socket pair): the fakes never wait on anything.
     return complete(extract_parsed(client, parsed, settings.pipeline()))

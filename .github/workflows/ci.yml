@@ -54,9 +54,9 @@ jobs:
             api: ['apps/api/**', 'supabase/**', '.github/workflows/**', 'apps/web/**', '**/.railwayignore', '**/.gitignore']
             web: ['apps/web/**', 'apps/api/openapi.json', '.github/workflows/**']
             db: ['supabase/**', 'apps/api/**', '.github/workflows/**']
-            # G2 (`.github/workflows/**`) is added in M1 PR 8, not now: evals fails until the
-            # baseline (PR 9), and PRs into dev have no ci-ok exception for it.
-            evals: ['apps/api/app/prompts/**', 'apps/api/app/extraction/**', 'apps/api/app/llm/**', 'apps/api/evals/**']
+            # Workflows (G2) and the API's dependencies (a parser bump can change the request
+            # text and so every recorded fingerprint) also trigger the replay (M1 PR 8).
+            evals: ['apps/api/app/prompts/**', 'apps/api/app/extraction/**', 'apps/api/app/llm/**', 'apps/api/evals/**', 'apps/api/pyproject.toml', 'apps/api/uv.lock', '.github/workflows/**']
             images: ['apps/api/**', 'apps/web/**', '.railway/**', '.railwayignore', '.github/**']
 
   api:
@@ -264,7 +264,7 @@ jobs:
     defaults: { run: { working-directory: apps/api } }
     # No secrets and no network (owner decision Q9): replays recorded answers only. It
     # fails until there are fixtures, recordings, a baseline and scoring (M1 PRs 6-9);
-    # the live eval is a separate, manual workflow (PR 8).
+    # the live eval is a separate, manual workflow (M1 PR 8), not part of ci-ok.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { persist-credentials: false }
