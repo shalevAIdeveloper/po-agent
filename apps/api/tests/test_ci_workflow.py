@@ -207,3 +207,310 @@ def test_web_job_checks_generated_api_types_are_committed_and_current(workflow: 
     assert "git ls-files --error-unmatch src/lib/api/schema.d.ts" in web_job
     assert "pnpm gen:api" in web_job
     assert "git status --porcelain -- src/lib/api/schema.d.ts" in web_job
+
+
+# --- evals-live.yml: the manual live eval (M1 PR 8, D8) -------------------------------
+
+LIVE_WORKFLOW = CI_WORKFLOW.with_name("evals-live.yml")
+PR_TEMPLATE = CI_WORKFLOW.parents[1] / "pull_request_template.md"
+
+
+@pytest.fixture(scope="module")
+def live() -> str:
+    return LIVE_WORKFLOW.read_text(encoding="utf-8")
+
+
+def _code_lines(text: str) -> list[str]:
+    """Lines that are not YAML comments (a `#` inside a value stays)."""
+    return [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+
+
+def _live_steps(live: str) -> list[str]:
+    steps = live.split("\n    steps:\n", 1)[1]
+    return ["      - " + s for s in re.split(r"^      - ", steps, flags=re.MULTILINE)[1:]]
+
+
+def _run_scripts(text: str) -> list[str]:
+    """Every `run:` value: inline, or a block scalar (all lines indented below the key)."""
+    lines = text.splitlines()
+    scripts = []
+    for i, line in enumerate(lines):
+        m = re.match(r"^(\s*)(?:- )?run: (.+)$", line)
+        if not m:
+            continue
+        if m.group(2).strip() not in ("|", "|-", ">", ">-"):
+            scripts.append(m.group(2))
+            continue
+        indent = len(m.group(1))
+        body = []
+        for nxt in lines[i + 1 :]:
+            if nxt.strip() and len(nxt) - len(nxt.lstrip()) <= indent:
+                break
+            body.append(nxt)
+        scripts.append("\n".join(body))
+    return scripts
+
+
+def test_live_workflow_is_dispatch_only(live: str) -> None:
+    block = live.split("\non:\n", 1)[1].split("\n\n", 1)[0]
+    triggers = re.findall(r"^  ([\w-]+):", block, re.MULTILINE)
+    inputs = re.findall(r"^      ([\w-]+):$", block, re.MULTILINE)
+
+    assert triggers == ["workflow_dispatch"]
+    assert inputs == ["record", "max_cost_usd", "cases"]
+    assert re.findall(r"^on:", live, re.MULTILINE) == ["on:"]
+    code = "\n".join(_code_lines(live))
+    for trigger in ("pull_request", "push", "workflow_run", "workflow_call", "schedule"):
+        assert trigger not in code
+
+
+def test_live_workflow_permissions_are_exactly_contents_read(live: str) -> None:
+    assert re.search(r"^permissions:\n  contents: read\n\n", live, re.MULTILINE)
+    assert live.count("permissions:") == 1
+    assert "write" not in "\n".join(_code_lines(live))
+
+
+def test_live_workflow_has_one_job_in_the_evals_environment(live: str) -> None:
+    jobs = live.split("\njobs:\n", 1)[1]
+
+    assert re.findall(r"^  ([\w-]+):", jobs, re.MULTILINE) == ["live"]
+    # A literal: no expression may pick another environment (and its secrets).
+    assert re.findall(r"^\s*environment:.*$", live, re.MULTILINE) == ["    environment: evals"]
+
+
+def test_live_workflow_is_owner_only(live: str) -> None:
+    guard = (
+        "    if: github.actor == github.repository_owner "
+        "&& github.triggering_actor == github.repository_owner\n"
+    )
+    assert guard in live.split("\n  live:\n", 1)[1].split("\n    steps:\n", 1)[0]
+
+
+def test_live_runs_are_serial_and_never_cancelled(live: str) -> None:
+    assert re.search(
+        r"^concurrency:\n  group: evals-live\n  cancel-in-progress: false\n", live, re.MULTILINE
+    )
+    assert "    timeout-minutes: 90\n" in live
+    assert re.search(r"^defaults:\n  run:\n(?:    #.*\n)*    shell: bash\n", live, re.MULTILINE)
+
+
+def test_live_secret_is_only_in_the_eval_step_env(live: str) -> None:
+    code = "\n".join(_code_lines(live))
+
+    assert code.count("secrets.") == 1
+    assert [line for line in _code_lines(live) if "LLM_API_KEY" in line] == [
+        "          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}"
+    ]
+    assert "secrets: inherit" not in code
+    # No env at workflow or job level, which every step would inherit.
+    assert not re.search(r"^(  )?(    )?env:", live, re.MULTILINE)
+    with_secret = [s for s in _live_steps(live) if "secrets." in s]
+    assert len(with_secret) == 1
+    step = with_secret[0]
+    assert step.startswith("      - name: Live eval\n        env:\n")
+    env = step.split("\n        env:\n", 1)[1].split("\n        run: |\n", 1)[0]
+    assert "          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}" in env.splitlines()
+    assert "          LLM_PROVIDER: anthropic" in env.splitlines()
+
+
+def test_live_expressions_never_reach_a_script(live: str) -> None:
+    scripts = _run_scripts(live)
+
+    assert len(scripts) == 3  # uv sync, the checkout check, the live eval
+    assert [s for s in scripts if "${{" in s] == []
+    # Every expression is a plain env value of the eval step (inputs reach bash via env).
+    exprs = [line for line in _code_lines(live) if "${{" in line]
+    allowed = re.compile(r"^          [A-Z_]+: \$\{\{ (secrets|vars|inputs)\.[A-Za-z_]+ \}\}$")
+    assert exprs
+    assert [line for line in exprs if not allowed.match(line)] == []
+
+
+def test_live_actions_are_pinned_and_checkout_keeps_no_credentials(live: str) -> None:
+    refs = re.findall(r"uses:\s*(\S+)", live)
+
+    assert len(refs) == 4
+    assert [ref for ref in refs if not _PINNED.match(ref)] == []
+    checkouts = re.findall(
+        r"uses: actions/checkout@\S+.*\n\s+with: \{ persist-credentials: false \}", live
+    )
+    assert len(checkouts) == live.count("uses: actions/checkout@") == 1
+
+
+def test_live_eval_command_is_live_and_confirmed_and_never_private(live: str) -> None:
+    script = _run_scripts(live)[-1]
+
+    assert "include-private" not in live
+    assert "--fail-on-regression" not in live
+    assert "--write-baseline" not in live
+    assert 'args=(--live --yes --max-cost-usd "$MAX_COST_USD")' in script
+    assert script.rstrip().endswith(
+        'uv run --no-sync python -m evals.run "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"'
+    )
+    assert "continue-on-error" not in live
+    assert "|| true" not in live
+
+
+def test_live_checkout_has_no_private_fixtures_or_recordings(live: str) -> None:
+    steps = _live_steps(live)
+    names = [re.match(r"      - name: (.+)", s) for s in steps]
+    check = "No private fixtures or recordings in the checkout"
+    idx = [i for i, m in enumerate(names) if m and m.group(1) == check]
+    eval_idx = [i for i, m in enumerate(names) if m and m.group(1) == "Live eval"]
+
+    assert len(idx) == 1
+    step = steps[idx[0]]
+    # `sec` L2: private fixtures and private recordings are refused always; a committed
+    # `recordings/` (PR 9 on) only when this run would record into it. The input reaches
+    # the script through the step's env, never as an expression.
+    # (A comment line before the next step belongs to this chunk: hence startswith.)
+    assert step.startswith(
+        f"      - name: {check}\n"
+        "        env:\n"
+        "          RECORD: ${{ inputs.record }}\n"
+        "        run: |\n"
+        # A failing command before `&&` never trips `-e`: the explicit exit does.
+        "          test ! -e evals/fixtures/private && test ! -e evals/recordings/private"
+        " || exit 1\n"
+        '          if [ "$RECORD" = "true" ] && [ -e evals/recordings ]; then\n'
+        '            echo "::error::evals/recordings exists: record into a clean checkout"\n'
+        "            exit 1\n"
+        "          fi\n"
+    )
+    assert "secrets." not in step
+    assert len(eval_idx) == 1
+    assert idx[0] < eval_idx[0]
+
+
+def test_live_eval_never_re_locks_or_syncs_with_the_secret(live: str) -> None:
+    # `sec` L1: the dependencies are installed from the lock before the secret is in any
+    # env; the step with the key runs them as installed (`--no-sync`: no lock, no sync).
+    steps = _live_steps(live)
+    sync = [i for i, s in enumerate(steps) if s.startswith("      - run: uv sync --frozen\n")]
+    with_secret = [i for i, s in enumerate(steps) if "secrets." in s]
+
+    assert len(sync) == 1 and len(with_secret) == 1
+    assert sync[0] < with_secret[0]
+    script = _run_scripts(live)[-1]
+    assert re.findall(r"\buv [a-z].*", script) == [
+        'uv run --no-sync python -m evals.run "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"'
+    ]
+    assert [s for s in _run_scripts(live) if re.search(r"\buv (sync|lock|add|pip)\b", s)] == [
+        "uv sync --frozen"
+    ]
+
+
+_CHECKOUT_CASES = [
+    # (files present, RECORD, exit code)
+    ((), "false", 0),
+    ((), "true", 0),
+    (("evals/recordings/run.json",), "false", 0),
+    (("evals/recordings/run.json",), "true", 1),
+    (("evals/recordings/private/x/c.json",), "false", 1),
+    (("evals/recordings/private/x/c.json",), "true", 1),
+    (("evals/fixtures/private/x/source.pdf",), "false", 1),
+    (("evals/fixtures/private/x/source.pdf",), "true", 1),
+]
+
+
+# Runs the real check. Skipped on Windows, where `bash` may be WSL's.
+@pytest.mark.skipif(os.name == "nt", reason="needs a POSIX bash (CI runners have it)")
+@pytest.mark.parametrize(("paths", "record", "code"), _CHECKOUT_CASES)
+def test_live_checkout_check_refuses_private_data_and_recordings_only_when_recording(
+    live: str, tmp_path: Path, paths: tuple[str, ...], record: str, code: int
+) -> None:
+    bash = shutil.which("bash")
+    assert bash
+    for rel in paths:
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("{}", encoding="utf-8")
+    proc = subprocess.run(  # noqa: S603 - fixed bash, script from our own workflow
+        [bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", _run_scripts(live)[1]],
+        cwd=tmp_path,
+        env={"PATH": os.environ["PATH"], "RECORD": record},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert proc.returncode == code, proc.stdout + proc.stderr
+
+
+def test_live_artifacts_never_include_private_recordings(live: str) -> None:
+    uploads = [s for s in _live_steps(live) if "uses: actions/upload-artifact@" in s]
+
+    assert len(uploads) == 2
+    report, recordings = uploads
+    assert report.startswith("      - if: always()\n")
+    assert "          path: apps/api/evals/reports/\n" in report
+    assert "recordings" not in report
+    assert "retention-days: 14" in report
+    assert recordings.startswith("      - if: success() && inputs.record\n")
+    assert (
+        "          path: |\n"
+        "            apps/api/evals/recordings/\n"
+        "            !apps/api/evals/recordings/private/**\n"
+    ) in recordings
+    assert "if-no-files-found: error" in recordings
+    assert "retention-days: 7" in recordings
+
+
+_LIVE_SCRIPT_CASES = [
+    ({"MAX_COST_USD": "5", "RECORD": "false", "CASES": ""}, 0, "--live --yes --max-cost-usd 5"),
+    (
+        {"MAX_COST_USD": "2.5", "RECORD": "true", "CASES": "pdf_basic  eml_two"},
+        0,
+        "--live --yes --max-cost-usd 2.5 --record --case=pdf_basic --case=eml_two",
+    ),
+    ({"MAX_COST_USD": "5", "RECORD": "yes", "CASES": ""}, 0, "--live --yes --max-cost-usd 5"),
+    ({"MAX_COST_USD": "200", "RECORD": "false", "CASES": ""}, 2, None),
+    ({"MAX_COST_USD": "5; id", "RECORD": "false", "CASES": ""}, 2, None),
+    ({"MAX_COST_USD": "", "RECORD": "false", "CASES": ""}, 2, None),
+    ({"MAX_COST_USD": "5", "RECORD": "false", "CASES": "a$(id)"}, 2, None),
+    ({"MAX_COST_USD": "5", "RECORD": "false", "CASES": "--include-private"}, 2, None),
+    ({"MAX_COST_USD": "5", "RECORD": "false", "CASES": "ok -x"}, 2, None),
+]
+
+
+# Runs the real script with a stub `uv`. Skipped on Windows, where `bash` may be WSL's.
+@pytest.mark.skipif(os.name == "nt", reason="needs a POSIX bash (CI runners have it)")
+@pytest.mark.parametrize(("env", "code", "argv"), _LIVE_SCRIPT_CASES)
+def test_live_script_validates_inputs_and_builds_the_arguments(
+    live: str, tmp_path: Path, env: dict[str, str], code: int, argv: str | None
+) -> None:
+    bash = shutil.which("bash")
+    assert bash
+    stub = tmp_path / "bin" / "uv"
+    stub.parent.mkdir()
+    # Records every argument `uv` gets: `run --no-sync python -m evals.run` and the runner's.
+    stub.write_text('#!/bin/sh\necho "$*" > "$ARGV_FILE"\n', encoding="utf-8")
+    stub.chmod(0o755)
+    argv_file = tmp_path / "argv"
+    proc = subprocess.run(  # noqa: S603 - fixed bash, script from our own workflow
+        [bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", _run_scripts(live)[-1]],
+        env={
+            "PATH": f"{stub.parent}{os.pathsep}{os.environ['PATH']}",
+            "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+            "ARGV_FILE": str(argv_file),
+            **env,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert proc.returncode == code, proc.stdout + proc.stderr
+    if argv is None:
+        assert not argv_file.exists()
+    else:
+        uv_argv = argv_file.read_text(encoding="utf-8").strip()
+        assert uv_argv == f"run --no-sync python -m evals.run {argv}"
+
+
+def test_pr_template_asks_for_the_live_eval_on_prompt_or_model_changes() -> None:
+    # Q9 / Q-PR8-9: a prompt or model change links its evals-live run and baseline diff.
+    template = PR_TEMPLATE.read_text(encoding="utf-8")
+
+    assert (
+        "- [ ] Prompt or model change: link to the evals-live run and the baseline diff "
+        "(N/A otherwise)\n"
+    ) in template

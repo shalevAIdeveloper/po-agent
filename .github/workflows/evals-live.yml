@@ -1,0 +1,116 @@
+name: evals-live
+
+# Live eval against the real provider (M1 PR 8, ADR 0015). Manual only, owner only,
+# never a PR check and not part of ci-ok. It is the only place in GitHub Actions where an
+# LLM key is used: the `evals` environment's LLM_API_KEY, passed to the one step that
+# needs it. CI's `evals` job stays a secret-free replay of committed recordings.
+#
+# Cost: the runner prints its plan and worst-case estimate first and never sends a call
+# that would push spend over max_cost_usd (hard ceiling 20; the workspace is capped too).
+# Recording (`record`): cassettes are uploaded as an artifact for the baseline PR to
+# commit. Public synthetic cases only: a CI checkout has no private fixtures, the run
+# never asks for private cases, and recordings/private/** is excluded from the upload.
+#
+# Inputs never appear as ${{ }} inside a script: they reach the shell through env only
+# and are validated there (and again by the runner).
+
+on:
+  workflow_dispatch:
+    inputs:
+      record:
+        description: "Write cassettes (uploaded as an artifact)"
+        type: boolean
+        default: false
+      max_cost_usd:
+        description: "Hard cap in USD (max 20)"
+        type: string
+        default: "5"
+      cases:
+        description: "Optional: space-separated public case names"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+# One live run at a time, and never cancelled halfway (spend and cassettes are per run).
+concurrency:
+  group: evals-live
+  cancel-in-progress: false
+
+defaults:
+  run:
+    # Explicit bash adds -o pipefail: a failing `uv run ... | tee` fails the step.
+    shell: bash
+
+jobs:
+  live:
+    # Owner only, also on a re-run. The real controls are the `evals` environment
+    # (required reviewer, branch policy) and write access to dispatch at all.
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: evals
+    defaults:
+      run:
+        working-directory: apps/api
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with: { version: "0.13.7" }
+      - run: uv sync --frozen
+      # Never private data (`sec` L2). The committed recordings (PR 9 on) are refused only
+      # when this run would record into them: record into a clean checkout.
+      - name: No private fixtures or recordings in the checkout
+        env:
+          RECORD: ${{ inputs.record }}
+        run: |
+          test ! -e evals/fixtures/private && test ! -e evals/recordings/private || exit 1
+          if [ "$RECORD" = "true" ] && [ -e evals/recordings ]; then
+            echo "::error::evals/recordings exists: record into a clean checkout"
+            exit 1
+          fi
+      # The only step with the secret.
+      - name: Live eval
+        env:
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_PROVIDER: anthropic
+          LLM_EXTRACTION_MODEL: ${{ vars.LLM_EXTRACTION_MODEL }}
+          LLM_MAPPING_MODEL: ${{ vars.LLM_MAPPING_MODEL }}
+          LLM_EFFORT: ${{ vars.LLM_EFFORT }}
+          LLM_MAX_OUTPUT_TOKENS: ${{ vars.LLM_MAX_OUTPUT_TOKENS }}
+          RECORD: ${{ inputs.record }}
+          MAX_COST_USD: ${{ inputs.max_cost_usd }}
+          CASES: ${{ inputs.cases }}
+        run: |
+          cost_re='^[0-9]{1,2}(\.[0-9]{1,2})?$'
+          cases_re='^[a-z0-9_ -]*$'
+          name_re='^[a-z0-9][a-z0-9_-]*$'
+          [[ "$MAX_COST_USD" =~ $cost_re ]] || { echo "::error::max_cost_usd must be a number up to 20"; exit 2; }
+          [[ "$CASES" =~ $cases_re ]] || { echo "::error::cases: names are [a-z0-9_-], space-separated"; exit 2; }
+          args=(--live --yes --max-cost-usd "$MAX_COST_USD")
+          if [ "$RECORD" = "true" ]; then args+=(--record); fi
+          for c in $CASES; do
+            [[ "$c" =~ $name_re ]] || { echo "::error::cases: a name must start with [a-z0-9]"; exit 2; }
+            args+=("--case=$c")
+          done
+          # --no-sync (`sec` L1): with the key in env, run what the frozen sync step
+          # installed; never re-lock or sync here.
+          uv run --no-sync python -m evals.run "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: evals-live-report
+          path: apps/api/evals/reports/
+          retention-days: 14
+          if-no-files-found: ignore
+      - if: success() && inputs.record
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: evals-live-recordings
+          path: |
+            apps/api/evals/recordings/
+            !apps/api/evals/recordings/private/**
+          retention-days: 7
+          if-no-files-found: error
