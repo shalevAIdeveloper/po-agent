@@ -778,3 +778,173 @@ def test_the_live_runner_never_names_the_recording_client() -> None:
     package = Path(run.__file__).resolve().parent
     for name in ("run.py", "live.py"):
         assert "RecordingLLMClient" not in (package / name).read_text(encoding="utf-8")
+
+
+# --- T10 (qa): tests for the mutants that survived the hand-mutation pass -------------------
+
+
+async def test_a_call_whose_reserve_meets_the_cap_exactly_is_sent() -> None:
+    # The rule is "never over the cap" (spent + reserve > cap refuses): a reserve equal to
+    # the room left is still sent, a millionth more is not.
+    from decimal import Decimal
+
+    from app.llm.types import TextPart
+
+    request = _request(EXTRACTION_MODEL, TextPart("t" * 999))
+    reserve = live.reserve_usd(request)
+    answer = FakeResponse(raw_output='{"kind": "po", "score": 1}')
+
+    exact = live.BudgetedClient(FakeLLMClient([answer]), reserve)
+    await exact.extract(request)
+    assert exact.sent == 1
+
+    short = FakeLLMClient([answer])
+    with pytest.raises(live.BudgetExceededError):
+        await live.BudgetedClient(short, reserve - Decimal("0.000001")).extract(request)
+    assert short.requests == []
+
+
+def test_record_without_yes_writes_nothing_and_sends_nothing(
+    three: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mock_adapter: Callable[[Handler], list[Any]],
+) -> None:
+    # The preflight passes, the plan is printed, and then nothing: not even run.json.
+    set_live_env(monkeypatch)
+    provider = Provider()
+    mock_adapter(provider)
+
+    code, out, err = main(capsys, *LIVE, "--max-cost-usd", "5", "--record")
+
+    assert code == run.EXIT_LIVE_NOT_CONFIRMED == 11
+    assert err == "evals: live run not confirmed: nothing was sent (--yes)\n"
+    assert out.endswith("  record: yes\n")
+    assert provider.requests == []
+    assert not run.RECORDINGS_DIR.exists()
+    assert not run.REPORTS_DIR.exists()
+
+
+def test_a_cassette_that_replays_to_another_score_exits_16(
+    three: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mock_adapter: Callable[[Handler], list[Any]],
+) -> None:
+    # Every request replays (no miss), but one cassette now holds another answer than the
+    # live call returned: the post-record check compares scores, not only misses.
+    set_live_env(monkeypatch)
+    provider = Provider()
+    mock_adapter(provider)
+    real_replay = run._replay
+
+    def replay_after_an_edit(*args: Any, **kwargs: Any) -> Any:
+        (path,) = (run.RECORDINGS_DIR / EMAIL).glob("*.json")
+        cassette = json.loads(path.read_text(encoding="utf-8"))
+        answer = json.loads(cassette["raw_output"])
+        answer["header"]["customer_po_number"] = "OTHER-1"
+        cassette["raw_output"] = json.dumps(answer)
+        path.write_text(json.dumps(cassette), encoding="utf-8")
+        return real_replay(*args, **kwargs)
+
+    monkeypatch.setattr(run, "_replay", replay_after_an_edit)
+
+    code, out, err = main(capsys, *LIVE, "--max-cost-usd", "5", "--yes", "--record")
+
+    assert code == run.EXIT_RECORD_REPLAY == 16
+    assert err == "evals: 1 recorded case(s) do not replay to the live score\n"
+    assert "3 case(s) scored" in out
+    assert len(provider.requests) == 3
+
+
+def test_the_pin_check_comes_before_the_preflight(
+    three: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mock_adapter: Callable[[Handler], list[Any]],
+) -> None:
+    # Every refusal applies: an unpinned prompt (12) wins over an existing case folder and
+    # a run.json with other settings (13, the second one raised by the preflight itself).
+    from tests.evals.replay_support import RUN_SETTINGS, write_run_file
+
+    set_live_env(monkeypatch)
+    provider = Provider()
+    mock_adapter(provider)
+    monkeypatch.setitem(recordings.RECORDING_PROMPTS, "map_columns/v1", "e" * 64)
+    (run.RECORDINGS_DIR / EMAIL).mkdir(parents=True)
+    write_run_file(run.RECORDINGS_DIR, RUN_SETTINGS)
+
+    code, out, err = main(capsys, *LIVE, "--max-cost-usd", "5", "--yes", "--record")
+
+    assert code == run.EXIT_RECORD_PROMPT == 12
+    assert err.startswith("evals: --record needs the pinned prompts: map_columns/v1 loaded ")
+    assert out == ""
+    assert provider.requests == []
+    assert _tree(run.RECORDINGS_DIR) == sorted([EMAIL, "run.json"])
+
+
+def test_a_source_that_does_not_parse_stops_a_live_run_before_the_plan(
+    three: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mock_adapter: Callable[[Handler], list[Any]],
+) -> None:
+    # Every source is parsed before the plan (as built, ahead of D6): a broken one is 21
+    # with no plan printed and no request, even with --yes.
+    from app.extraction.inputs import InputError, parse_document
+
+    set_live_env(monkeypatch)
+    provider = Provider()
+    mock_adapter(provider)
+    broken = (three / EMAIL / "source.eml").read_bytes()
+
+    def parse(data: bytes) -> Any:
+        if data == broken:
+            raise InputError("empty_document")
+        return parse_document(data)
+
+    monkeypatch.setattr(run, "parse_source", parse)
+
+    code, out, err = main(capsys, *LIVE, "--max-cost-usd", "5", "--yes", "--record")
+
+    assert code == run.EXIT_INVALID_FIXTURE == 21
+    assert err == f"evals: 1 case(s) whose source does not parse: {EMAIL}\n"
+    assert out == ""
+    assert provider.requests == []
+    assert not run.RECORDINGS_DIR.exists()
+
+
+def test_a_cassette_that_appears_before_the_exclusive_create_exits_13(
+    three: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mock_adapter: Callable[[Handler], list[Any]],
+) -> None:
+    # A file planted at the cassette path after the guard's second check: the exclusive
+    # create refuses it, the planted file is left as it is, and the run stops with 13.
+    set_live_env(monkeypatch)
+    provider = Provider()
+    mock_adapter(provider)
+    real = recordings.check_recordable
+    planted: list[Path] = []
+
+    def plant_after_mkdir(case: Any, meta: Any, cassette: Path) -> None:
+        real(case, meta, cassette)
+        if cassette.parent.is_dir() and not planted:
+            cassette.write_text("PLANTED", encoding="utf-8")
+            planted.append(cassette)
+
+    monkeypatch.setattr(recordings, "check_recordable", plant_after_mkdir)
+
+    code, out, err = main(capsys, *LIVE, "--max-cost-usd", "5", "--yes", "--record")
+
+    assert code == run.EXIT_RECORD_REFUSED == 13
+    # The spend is the mock answer's real cost: only the fixed parts are pinned.
+    assert err.startswith(
+        "evals: recording refused: a cassette exists already (0 of 3 case(s) done, $"
+    )
+    assert err.endswith(" of $5 spent)\n")
+    assert "scored" not in out
+    assert len(provider.requests) == 1
+    (path,) = planted
+    assert path.read_text(encoding="utf-8") == "PLANTED"
