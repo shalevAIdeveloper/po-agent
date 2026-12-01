@@ -47,7 +47,7 @@ Commit real recordings of all 85 public cases against `extract_po/v1` `605c788c�
 - Agents never dispatch, approve, run `--live` / `--record`, or touch the key (deny rules in `.claude/settings.json` are an extra layer).
 
 ### D3. Smoke run: one case, with `record=true`
-- **Case:** `pdf_grid_basic`. It is a clean single-page text PDF, the main path (about 25 of the 47 non-sheet cases are text PDFs or emails), and among the cheapest.
+- **Case:** `pdf_grid_basic`. It is a clean single-page text PDF, the main path (30 of the 41 non-sheet cases are PDFs and 7 are emails), and among the cheapest.
 - **Why `record=true`.** It costs the same as without, and it also exercises, before the full spend:
   - the record guard and the run-level preflight in CI;
   - the post-record replay (16);
@@ -74,14 +74,14 @@ The rest of the checklist stays:
 
 ### D5. Full run
 - **Inputs:** `record` = true, `cases` empty (all 85), `max_cost_usd` = **`10`** by default, adjusted after the smoke (Q-PR9-4).
-  - Rule: cap = max(10, ceil(3 × smoke cost × 47 + 1)), at most 15, and at most the workspace's remaining monthly budget minus $2.
+  - Rule: cap = max(10, ceil(3 × smoke cost × 41 + 1)), at most 15, and at most the workspace's remaining monthly budget minus $2.
 - **Expected cost:**
   - plan's worst case **$45.476124** (T2, exact): 41 non-sheet cases on Sonnet, $42.514272 (2 calls × 3 attempts × $0.168226–0.183696 per attempt), plus 44 sheet cases (csv 9, xlsx 35) on Haiku, $2.961852 (2 calls × 3 attempts × $0.011030–0.012570 per attempt, at Haiku's long-prompt rate). At most 170 calls.
   - **That is above the cap by design.** The cap is enforced call by call: a call is sent only if `spent + its reserve ≤ cap`. The worst case is never reached in practice.
-  - Actual ≈ **$1.5–4**, roughly smoke cost × 47 + $0.2.
+  - Actual ≈ **$1.5–4**, roughly smoke cost × 41 + $0.2.
   - With cap $10, the run stops (14) only once the actual spend is past about $9.45 (10 − the largest Sonnet call reserve, 3 × $0.183696 = $0.551088).
 - **Why the margin matters:** exit 14, 15 or 16 or a timeout fails the job, and the recordings artifact is then **not** uploaded (`if: success() && inputs.record`). A stopped run has to be repeated in full (R2).
-- **Duration:** smoke duration × 47 plus about 5 min (parse and post-record replay). The job allows 90 min. If the extrapolation is over 60 min, we stop and ask before the full run.
+- **Duration:** smoke duration × 41 plus about 5 min (parse and post-record replay). The job allows 90 min. If the extrapolation is over 60 min, we stop and ask before the full run.
 
 ### D6. Bringing the recordings into the branch (agent, after the full run)
 1. `gh run view <id> --json headSha,headBranch,event,conclusion,workflowName`, parsed with `ConvertFrom-Json` (PowerShell 5.1 drops quotes in `--jq`). It must show `headSha` = S1, `headBranch` = `feature/eval-baseline`, `event` = `workflow_dispatch`, `workflowName` = `evals-live` and `conclusion` = `success`.
@@ -124,7 +124,7 @@ The rest of the checklist stays:
 - A wrong truth found by qa (a bad `expected.json`) is fixed in this PR only if the source is unchanged. That re-baselines by replay (Q-PR7-11) with no new run. A source change means re-recording that case, so it goes to a later PR.
 
 ### D9. M1-SHEET-EFFORT: defer (not even a check in PR 9)
-- A check would need a live call with mapping `effort` set. `mapping_settings` hard-codes `effort=None`, and no workflow input changes it. A check therefore means a code change, a new `run.json` and new fingerprints for all 38 sheet cases.
+- A check would need a live call with mapping `effort` set. `mapping_settings` hard-codes `effort=None`, and no workflow input changes it. A check therefore means a code change, a new `run.json` and new fingerprints for all 44 sheet cases.
 - That is a measured change on its own, after the baseline: set `effort="low"`, re-record everything, and compare with the gate.
 - The Follow-up target moves to "after the PR 9 baseline". ADR 0011's "effort tuned with evals in PR 9" (`LLM_EFFORT` for extraction) moves to the same follow-up. PR 9 records with the `evals` variables as they are (`medium`, 16000).
 
@@ -201,7 +201,7 @@ Not touched: `app/prompts/**`, `app/extraction/**`, `evals/fixtures/**`, `evals-
 | Run | SHA on `feature/eval-baseline` | Inputs | Plan worst case | Expected actual | Result |
 |---|---|---|---|---|---|
 | Smoke | S1 = _(T3a)_ | `record` true, `max_cost_usd` `2`, `cases` `pdf_grid_basic` | $1.036872 (2 calls; T2) | $0.02–0.10 | _(run id, cost, duration, fingerprint match)_ |
-| Full | **same S1** | `record` true, `max_cost_usd` `10` (or per D5 rule), `cases` empty | $45.476124 (170 calls: 41 non-sheet $42.514272 + 44 sheet $2.961852; T2), above the cap by design | $1.5–4 (smoke × 47 + $0.2) | _(run id, cost, duration)_ |
+| Full | **same S1** | `record` true, `max_cost_usd` `10` (or per D5 rule), `cases` empty | $45.476124 (170 calls: 41 non-sheet $42.514272 + 44 sheet $2.961852; T2), above the cap by design | $1.5–4 (smoke × 41 + $0.2) | _(run id, cost, duration)_ |
 
 ## Owner actions (in order, with timing)
 1. **OA1 now:** answer Q-PR9-1…11 and approve this plan.
@@ -220,7 +220,7 @@ Not touched: `app/prompts/**`, `app/extraction/**`, `evals/fixtures/**`, `evals-
 6. **OA6 full run:**
    - Same dispatch with `cases` **empty**, `record` ✔, `max_cost_usd` per T3b (default `10`).
    - Before approving: the commit is still **S1** (no push since); D4 passes; the cap fits the workspace's remaining budget.
-   - Approve. Expect about smoke duration × 47 + 5 min. Send the agent the run URL.
+   - Approve. Expect about smoke duration × 41 + 5 min. Send the agent the run URL.
 7. **OA7 after the full run succeeds:** revoke the key in the Anthropic console (README step 3; the artifacts don't need it). A new key is needed only for a repeat (R2).
 8. **OA8:** review and merge PR 9 (fully green `ci-ok`).
 9. **OA9 after the merge:**
