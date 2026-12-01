@@ -22,7 +22,7 @@ from app.llm.providers.anthropic import (
     AnthropicLLMClient,
     provider_schema,
 )
-from app.llm.types import ImagePart, TextPart
+from app.llm.types import TextPart
 from app.logging import configure_logging
 from tests.llm.helpers import (
     API_KEY,
@@ -32,6 +32,7 @@ from tests.llm.helpers import (
     Answer,
     adapter,
     body_of,
+    fake_image,
     make_request,
     message_body,
     ok_response,
@@ -47,7 +48,7 @@ async def test_request_is_schema_constrained_without_tools_or_sampling() -> None
         seen.append(request)
         return ok_response()
 
-    image = ImagePart(data=b"\x89PNG-bytes", media_type="image/png")
+    image = fake_image(b"\x89PNG-bytes")
     await adapter(handler).extract(make_request(content=(TextPart(PO_TEXT), image)))
 
     [request] = seen

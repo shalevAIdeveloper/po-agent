@@ -10,6 +10,13 @@ Version 2 (M1 PR 5) adds the spreadsheet `table`: re-checked like everything els
 row, column, cell and table caps, increasing row and column numbers, cleaned cells,
 sheet names cleaned and capped, counts consistent with the warnings, warnings allowed
 for the kind, a table exactly for the spreadsheet kinds).
+
+Version 3 (M1 PR 9b) adds each image's identity (`ImagePart.content_key`: mode, width,
+height, SHA-256 of the decoded pixels), computed in the child where the image is encoded.
+The parent checks its shape and range (RGB, at most MAX_IMAGE_SIDE, 64 lower-case hex)
+but never decodes the bytes: no image decoder runs in the API or worker process. A
+compromised child could claim another identity, but it already chooses the bytes and
+text, so this gives it nothing new (the identity only keys replay and `document_id`).
 """
 
 import itertools
@@ -25,6 +32,7 @@ from app.extraction.inputs.email import acceptable_address, acceptable_date
 from app.extraction.inputs.errors import InputErrorCode, InputWarningCode
 from app.extraction.inputs.limits import (
     MAX_CELL_CHARS,
+    MAX_IMAGE_SIDE,
     MAX_PDF_PAGES,
     MAX_ROWS_READ,
     MAX_SHEET_COLUMN,
@@ -39,7 +47,7 @@ from app.extraction.inputs.limits import (
 from app.extraction.inputs.table import SheetTable, TableRow, clean_cell, clean_sheet_name
 from app.llm.types import ImageMediaType, ImagePart
 
-VERSION: Final = 2
+VERSION: Final = 3
 _LENGTH: Final = struct.Struct(">Q")
 # UTF-8 JSON: at most 4 bytes per character, 6 for a control character escaped as
 # `\u00XX` (`sec` delta L-4), plus the small fields. A table adds up to 8 bytes of
@@ -80,6 +88,9 @@ _KIND_WARNINGS: Final[dict[str, frozenset[str]]] = {
 }
 assert set().union(*_KIND_WARNINGS.values()) == set(get_args(InputWarningCode))  # noqa: S101
 _MEDIA_TYPES: Final = frozenset({"image/png", "image/jpeg"})
+_IMAGE_KEYS: Final = frozenset({"media_type", "length", "mode", "width", "height", "pixels_sha256"})
+_IMAGE_MODES: Final = frozenset({"RGB"})  # `encode_for_model` sends RGB only
+_SHA256_RE: Final = re.compile(r"[0-9a-f]{64}")
 
 
 class WireError(Exception):
@@ -109,7 +120,7 @@ def encode(outcome: ParsedDocument | Rejection) -> bytes:
             "claimed_date": None
             if outcome.claimed_date is None
             else outcome.claimed_date.isoformat(),
-            "images": [{"media_type": i.media_type, "length": len(i.data)} for i in images],
+            "images": [{**i.content_key(), "length": len(i.data)} for i in images],
             "table": None if outcome.table is None else _encode_table(outcome.table),
         }
     raw = json.dumps(header, ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -194,12 +205,26 @@ def _decode_images(specs: object, body: bytes) -> tuple[ImagePart, ...]:
     images: list[ImagePart] = []
     offset = 0
     for spec in specs:
-        _expect(isinstance(spec, dict) and set(spec) == {"media_type", "length"})
+        _expect(isinstance(spec, dict) and set(spec) == _IMAGE_KEYS)
         media_type, length = spec["media_type"], spec["length"]
         _expect(_member(media_type, _MEDIA_TYPES))
         _expect(type(length) is int and 0 < length <= len(body) - offset)
+        _expect(_member(spec["mode"], _IMAGE_MODES))
+        width = _int_in(spec["width"], 1, MAX_IMAGE_SIDE)
+        height = _int_in(spec["height"], 1, MAX_IMAGE_SIDE)
+        pixels = spec["pixels_sha256"]
+        _expect(isinstance(pixels, str) and _SHA256_RE.fullmatch(pixels) is not None)
         media: ImageMediaType = media_type
-        images.append(ImagePart(data=body[offset : offset + length], media_type=media))
+        images.append(
+            ImagePart(
+                data=body[offset : offset + length],
+                media_type=media,
+                mode=spec["mode"],
+                width=width,
+                height=height,
+                pixels_sha256=pixels,
+            )
+        )
         offset += length
     _expect(offset == len(body))
     return tuple(images)

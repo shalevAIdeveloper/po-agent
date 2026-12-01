@@ -7,7 +7,12 @@ from typing import Any
 import pytest
 
 from app.extraction.inputs import ParsedDocument, Rejection, run_parsers
-from app.extraction.inputs.limits import MAX_PDF_PAGES, MAX_TEXT_CHARS, MAX_TOTAL_IMAGE_BYTES
+from app.extraction.inputs.limits import (
+    MAX_IMAGE_SIDE,
+    MAX_PDF_PAGES,
+    MAX_TEXT_CHARS,
+    MAX_TOTAL_IMAGE_BYTES,
+)
 from app.extraction.inputs.wire import MAX_REPLY_BYTES, WireError, decode, encode
 from tests.extraction.inputs.files import make_email, make_image, make_pdf
 
@@ -17,9 +22,23 @@ def frame(header: dict[str, Any] | str, body: bytes = b"") -> bytes:
     return struct.pack(">Q", len(raw)) + raw + body
 
 
+def image_spec(**changes: Any) -> dict[str, Any]:
+    """A valid wire v3 image entry for 3 body bytes (M1 PR 9b: with its identity)."""
+    spec: dict[str, Any] = {
+        "media_type": "image/png",
+        "length": 3,
+        "mode": "RGB",
+        "width": 2,
+        "height": 1,
+        "pixels_sha256": "0" * 64,
+    }
+    spec.update(changes)
+    return spec
+
+
 def ok_header(**changes: Any) -> dict[str, Any]:
     header: dict[str, Any] = {
-        "v": 2,
+        "v": 3,
         "status": "ok",
         "kind": "png",
         "text": None,
@@ -27,7 +46,7 @@ def ok_header(**changes: Any) -> dict[str, Any]:
         "warnings": [],
         "claimed_from": None,
         "claimed_date": None,
-        "images": [{"media_type": "image/png", "length": 3}],
+        "images": [image_spec()],
         "table": None,
     }
     header.update(changes)
@@ -40,6 +59,14 @@ def ok_header(**changes: Any) -> dict[str, Any]:
 def test_round_trip(data: bytes) -> None:
     outcome = run_parsers(data)
     assert decode(encode(outcome)) == outcome
+
+
+def test_the_base_header_is_accepted() -> None:
+    # The refusal cases below change one thing each from this; it must decode by itself.
+    document = decode(frame(ok_header(), b"abc"))
+    assert isinstance(document, ParsedDocument)
+    [image] = document.images
+    assert (image.data, image.mode, image.width, image.height) == (b"abc", "RGB", 2, 1)
 
 
 def test_round_trip_keeps_the_claimed_date_and_zone() -> None:
@@ -68,10 +95,11 @@ def test_a_rejection_round_trips() -> None:
         pickle.dumps(Rejection(code="invalid_file")),  # never unpickled
         frame("[]"),
         frame("not json"),
-        frame('{"v": 2, "status": "ok", "page_count": NaN}'),
+        frame('{"v": 3, "status": "ok", "page_count": NaN}'),
         frame(ok_header(v=1), b"abc"),
+        frame(ok_header(v=2), b"abc"),  # images without their identity (before PR 9b)
         frame(ok_header(v=True), b"abc"),  # JSON true == 1 in Python
-        frame(ok_header(v=2.0), b"abc"),
+        frame(ok_header(v=3.0), b"abc"),
         frame(ok_header(status="maybe"), b"abc"),
         frame(ok_header(extra=1), b"abc"),
         frame(ok_header(kind="exe"), b"abc"),
@@ -85,16 +113,29 @@ def test_a_rejection_round_trips() -> None:
         frame(ok_header(claimed_from="x" * 255), b"abc"),
         frame(ok_header(claimed_date="2026-11-16T09:30:00"), b"abc"),  # no zone
         frame(ok_header(claimed_date="yesterday"), b"abc"),
-        frame(ok_header(images=[{"media_type": "image/svg+xml", "length": 3}]), b"abc"),
-        frame(ok_header(images=[{"media_type": "image/png", "length": 0}]), b""),
-        frame(ok_header(images=[{"media_type": "image/png", "length": 4}]), b"abc"),
+        frame(ok_header(images=[image_spec(media_type="image/svg+xml")]), b"abc"),
+        frame(ok_header(images=[image_spec(length=0)]), b""),
+        frame(ok_header(images=[image_spec(length=4)]), b"abc"),
         frame(ok_header(), b"abcd"),  # trailing bytes
         frame(ok_header(images=[]), b""),  # neither text nor images
-        frame(ok_header(images=[{"media_type": "image/png", "length": 3, "x": 1}]), b"abc"),
-        frame({"v": 2, "status": "rejected", "code": "rm -rf", "kind": None, "error_type": None}),
+        frame(ok_header(images=[image_spec(x=1)]), b"abc"),
+        frame(ok_header(images=[{"media_type": "image/png", "length": 3}]), b"abc"),  # v2 entry
+        # M1 PR 9b: the identity, checked without decoding the bytes.
+        frame(ok_header(images=[image_spec(mode="L")]), b"abc"),  # we only send RGB
+        frame(ok_header(images=[image_spec(mode="RGBA")]), b"abc"),
+        frame(ok_header(images=[image_spec(mode=None)]), b"abc"),
+        frame(ok_header(images=[image_spec(width=0)]), b"abc"),
+        frame(ok_header(images=[image_spec(height=MAX_IMAGE_SIDE + 1)]), b"abc"),
+        frame(ok_header(images=[image_spec(width=True)]), b"abc"),
+        frame(ok_header(images=[image_spec(width=2.0)]), b"abc"),
+        frame(ok_header(images=[image_spec(pixels_sha256="0" * 63)]), b"abc"),
+        frame(ok_header(images=[image_spec(pixels_sha256="A" * 64)]), b"abc"),
+        frame(ok_header(images=[image_spec(pixels_sha256="0" * 64 + "\n")]), b"abc"),
+        frame(ok_header(images=[image_spec(pixels_sha256=7)]), b"abc"),
+        frame({"v": 3, "status": "rejected", "code": "rm -rf", "kind": None, "error_type": None}),
         frame(
             {
-                "v": 2,
+                "v": 3,
                 "status": "rejected",
                 "code": "invalid_file",
                 "kind": None,
@@ -103,7 +144,7 @@ def test_a_rejection_round_trips() -> None:
         ),
         frame(
             {
-                "v": 2,
+                "v": 3,
                 "status": "rejected",
                 "code": "invalid_file",
                 "kind": None,
@@ -126,7 +167,8 @@ def test_a_malformed_reply_is_refused(reply: bytes) -> None:
         # `sec` delta L-1: unhashable values where a literal belongs are WireError.
         ok_header(kind=["png"]),
         ok_header(warnings=[["attachments_ignored"]]),
-        ok_header(images=[{"media_type": ["image/png"], "length": 3}]),
+        ok_header(images=[image_spec(media_type=["image/png"])]),
+        ok_header(images=[image_spec(mode=["RGB"])]),
         # `sec` delta L-2: the parent re-applies the parsers' sanitizing.
         ok_header(text="PO" + chr(0) + "4500"),
         ok_header(text=chr(0xD800)),  # a lone surrogate, sent as a JSON escape
@@ -145,7 +187,7 @@ def test_a_reply_a_parser_could_not_produce_is_refused(header: dict[str, Any]) -
 
 
 def test_a_rejection_with_an_unhashable_code_is_refused() -> None:
-    header = {"v": 2, "status": "rejected", "code": {}, "kind": None, "error_type": None}
+    header = {"v": 3, "status": "rejected", "code": {}, "kind": None, "error_type": None}
     with pytest.raises(WireError):
         decode(frame(header))
 
@@ -153,7 +195,7 @@ def test_a_rejection_with_an_unhashable_code_is_refused() -> None:
 def test_image_bytes_over_the_total_cap_are_refused() -> None:
     # `sec` delta L-3.
     length = MAX_TOTAL_IMAGE_BYTES + 1
-    header = ok_header(images=[{"media_type": "image/png", "length": length}])
+    header = ok_header(images=[image_spec(length=length)])
     with pytest.raises(WireError):
         decode(frame(header, b"\0" * length))
 

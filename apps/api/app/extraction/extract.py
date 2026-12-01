@@ -187,15 +187,15 @@ def document_id(document: DocumentInput) -> str:
 
     The document can't contain the hash of itself, so it can't forge the closing tag,
     whatever look-alike tricks it uses; this also covers text printed on page images.
-    Deterministic, so replay cassettes still match.
+    Deterministic, so replay cassettes still match. An image counts by its decoded content
+    (`ImagePart.content_key`, v2, M1 PR 9b), so the same pixels give the same id on every
+    platform; that still holds the property: the pixels are part of the hashed input.
     """
     received_at = None if document.received_at is None else document.received_at.isoformat()
     payload = {
-        "v": 1,
+        "v": 2,
         "text": document.text,
-        "images": [
-            [image.media_type, hashlib.sha256(image.data).hexdigest()] for image in document.images
-        ],
+        "images": [image.content_key() for image in document.images],
         "sender_email": document.sender_email,
         "received_at": received_at,
     }

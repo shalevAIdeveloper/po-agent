@@ -22,13 +22,14 @@ from app.extraction.schema import SCHEMA_VERSION
 from app.llm.errors import LLMError
 from app.llm.fake import FakeLLMClient, FakeResponse
 from app.llm.prompts import PromptError, load_prompt, parse_prompt
-from app.llm.types import ContentPart, ImagePart, StructuredRequest, TextPart, ValidationIssue
+from app.llm.types import ContentPart, StructuredRequest, TextPart, ValidationIssue
 from tests.extraction.test_schema import a_document, a_line
+from tests.llm.helpers import fake_image
 
 PROMPT = load_prompt("extract_po", 1)
 SETTINGS = ExtractionSettings(model="claude-sonnet-5-5", max_output_tokens=4000, effort="medium")
 SOURCE = "PO 4500012345\n1  00123-A  Widget, blue  12 CS  $1,234.50\n"
-PNG = ImagePart(data=b"\x89PNG fake", media_type="image/png")
+PNG = fake_image(b"\x89PNG fake")
 
 # Characters a model may treat as "<" or "/" (not all are NFKC-equivalent).
 _LOOKALIKES = str.maketrans(
@@ -120,7 +121,7 @@ def test_document_id_is_deterministic_and_depends_on_every_input() -> None:
         ),
         DocumentInput(
             text="a",
-            images=(ImagePart(data=b"other", media_type="image/png"),),
+            images=(fake_image(b"other"),),
             sender_email="x@y.com",
         ),
     ]

@@ -512,9 +512,10 @@ def test_the_reserve_of_a_text_request() -> None:
 def test_the_reserve_of_an_image_request_at_the_highest_tier() -> None:
     from decimal import Decimal
 
-    from app.llm.types import ImagePart, TextPart
+    from app.llm.types import TextPart
+    from tests.llm.helpers import fake_image
 
-    image = ImagePart(data=b"\x89PNG", media_type="image/png")
+    image = fake_image(b"\x89PNG")
     request = _request(MAPPING_MODEL, TextPart("t" * 100), image, image, max_output_tokens=4000)
 
     # 100 tokens of text + 2 x 2,000 per image, at Haiku's long-prompt rates ($0.50 / $2.50).

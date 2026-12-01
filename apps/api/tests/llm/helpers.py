@@ -1,3 +1,4 @@
+import hashlib
 import json
 from collections.abc import Callable
 from typing import Any, Literal
@@ -6,7 +7,7 @@ import httpx2
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from app.llm.providers.anthropic import AnthropicLLMClient
-from app.llm.types import ContentPart, StructuredRequest, TextPart
+from app.llm.types import ContentPart, ImageMediaType, ImagePart, StructuredRequest, TextPart
 
 API_KEY = "sk-ant-test-0123456789abcdef"
 SYSTEM = "SYSTEM-PROMPT-MARKER: you extract purchase orders"
@@ -22,6 +23,19 @@ class Answer(BaseModel):
 
 
 VALID_OUTPUT = '{"kind": "po", "score": 0.9}'
+
+
+def fake_image(data: bytes, media_type: ImageMediaType = "image/png") -> ImagePart:
+    """Bytes that are no real image, with an identity derived from them (other bytes,
+    other identity). Real images get theirs from `image.image_part`."""
+    return ImagePart(
+        data=data,
+        media_type=media_type,
+        mode="RGB",
+        width=1,
+        height=1,
+        pixels_sha256=hashlib.sha256(data).hexdigest(),
+    )
 
 
 def make_request(
