@@ -8,7 +8,9 @@
   at the model's highest price tier, times every attempt the SDK may make: `1 +
   LLM_MAX_RETRIES`, `sec` L3) and never sends a call whose reserve would push the spend
   over the cap (`BudgetExceededError`, exit 14). After a call it adds the call's actual
-  cost (a failed call: its whole reserve). The plan (cases, max calls, worst case, cap)
+  cost plus one attempt's reserve per transport retry the SDK took (`retries_taken`: those
+  attempts may have been billed, but only the final one's cost comes back); a call with
+  no cost, or a failed one, adds its whole reserve. The plan (cases, max calls, worst case, cap)
   is printed before any request, and nothing is sent without `--yes` (exit 11). Calls are
   sequential.
 - **Run**: `run_cases` runs the selected cases one after another in one event loop; with
@@ -156,7 +158,8 @@ def call_reserve_usd(request: StructuredRequest[Any], *, max_retries: int) -> De
 
 class BudgetedClient:
     """Sends a call only if `spent + reserve <= cap`, one call at a time (D3); the reserve
-    covers every attempt the SDK may make (`call_reserve_usd`)."""
+    covers every attempt the SDK may make (`call_reserve_usd`). After it: `cost_usd +
+    retries_taken * reserve_usd(request)`."""
 
     def __init__(self, inner: LLMClient, cap: Decimal, *, max_retries: int) -> None:
         self._inner = inner
@@ -177,7 +180,12 @@ class BudgetedClient:
             # A failed call may still have been billed (a timeout): its reserve counts.
             self.spent += reserve
             raise
-        self.spent += reserve if result.cost_usd is None else result.cost_usd
+        if result.cost_usd is None:
+            self.spent += reserve
+        else:
+            # Only the final attempt's cost comes back: each SDK transport retry before
+            # it may also have been billed, at most one attempt's reserve (M1-LIVE-RETRIES).
+            self.spent += result.cost_usd + result.retries_taken * reserve_usd(request)
         return result
 
 
