@@ -118,7 +118,11 @@ async def test_the_salt_is_made_after_parsing_and_never_sent_to_the_child(
     monkeypatch.setattr(extract_module, "new_document_salt", spy_new_salt)
     source = (FIXTURES_DIR / "scan_png_screenshot" / "source.png").read_bytes()
 
-    # A pipeline that already holds a marker salt when the file is parsed.
+    # A pipeline that already holds a marker salt when the file is parsed. Today the
+    # parse path never sees the pipeline, so the argv/env/stdin checks below are a
+    # backstop; the guarantees are `parse_isolated`'s signature (tested above) and the
+    # spawn-before-salt order. PR 14 repeats this spy through the worker's real
+    # parse-then-extract entry point (follow-up M1-SALT-WORKER).
     marked = replace(PIPELINE, document_salt=MARKER)
     parsed = parse_isolated(source)
     marked_client, default_client = answer(), answer()
