@@ -449,8 +449,11 @@ Owner decision Q-PR7-6 (instead of `recordings/<prompt_version>/<model>/`):
 - `recordings/<case>/<fingerprint>.json` is one recorded answer (a cassette, `app/llm/fake.py`:
   the model's output, usage, model, latency, provider request id; never the prompt, a
   header or the key). `<fingerprint>` is `StructuredRequest.fingerprint()`: prompt version,
-  schema hash, model, effort, max tokens, the full system text and the content (images by
-  hash). Any change to one of them is a miss. A schema retry is its own request and has its
+  schema hash, model, effort, max tokens, the full system text and the content. An image
+  counts by its decoded content (media type, mode, size, SHA-256 of the pixels), not its
+  encoded bytes, which differ between Windows and Linux (zlib; M1 PR 9b, ADR 0011): a
+  cassette recorded on the Ubuntu runner replays on Windows. Any change to one of them is
+  a miss. A schema retry is its own request and has its
   own cassette, if the recording run made one.
 - `recordings/run.json` is the settings the recording run used; replay reads its models
   from here, never from the environment, so CI needs no variable:
