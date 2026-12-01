@@ -399,10 +399,12 @@ uv run python -m evals.run --live --max-cost-usd 5 --yes --record
   over the cap is never sent (14), so a call never starts unless all of its attempts fit
   under the cap. After a call, its actual cost is added. A call that fails counts at its
   whole reserve, because a timeout or a retried attempt may have been billed. Calls are
-  sequential. The summary and the report show the spend and the cap. One residual: after a
-  call that succeeded on a retry, an earlier billed attempt isn't counted (the SDK doesn't
-  report it), so later calls see a lower spend than was billed. That takes a 408/409 or a
-  connection lost after the provider did the work, and the workspace cap still holds.
+  sequential. The summary and the report show the spend and the cap. A call that succeeded
+  on a transport retry also adds one attempt's reserve for each retry (`retries_taken` on
+  the result: the SDK's count, never below the requests the adapter saw leave), because an
+  earlier attempt (a 408/409 or a connection lost after the provider did the work) may have
+  been billed while only the final attempt's cost comes back (M1-LIVE-RETRIES, ADR 0011).
+  `retries_taken` is 0 in replay and never stored in a cassette.
 - **`--case=NAME`** (repeatable, `--live` only) runs only these public committed cases (a
   real folder under `evals/fixtures/`, not `private`). A name that isn't one is 2, and so
   is `--case` with `--include-private` or another `--fixtures`. The `--case NAME` spelling
