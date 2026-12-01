@@ -3,6 +3,7 @@ import base64
 import io
 import json
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import anthropic
@@ -13,6 +14,7 @@ from pydantic import BaseModel, SecretStr, ValidationError
 from app.extraction.column_mapping import ColumnMapping
 from app.extraction.schema import PurchaseOrderExtraction
 from app.llm.errors import LLMError
+from app.llm.fake import RecordingLLMClient
 from app.llm.providers import anthropic as adapter_module
 from app.llm.providers.anthropic import (
     BASE_URL,
@@ -183,7 +185,7 @@ async def test_other_sdk_errors_map_to_a_code_without_sdk_text(
     async def boom(**_kwargs: object) -> None:
         raise anthropic.AnthropicError(PO_TEXT)
 
-    monkeypatch.setattr(client._client.messages, "create", boom)
+    monkeypatch.setattr(client._client.messages.with_raw_response, "create", boom)
     with pytest.raises(LLMError) as raised:
         await client.extract(make_request())
 
@@ -460,6 +462,153 @@ async def test_whole_call_is_bounded_by_a_deadline(monkeypatch: pytest.MonkeyPat
     with pytest.raises(LLMError) as raised:
         await client.extract(make_request())
     assert raised.value.code == "llm_timeout"
+
+
+# ----- transport retries on the result (M1-LIVE-RETRIES) -----
+
+_RETRY_NOW = {"retry-after-ms": "1"}  # the SDK's backoff shrunk, as above
+
+
+def _error(status: int) -> httpx2.Response:
+    return httpx2.Response(status, json={"type": "error"}, headers=_RETRY_NOW)
+
+
+def _connection_lost(request: httpx2.Request) -> httpx2.Response:
+    raise httpx2.ConnectError("lost", request=request)
+
+
+@pytest.fixture
+def traces(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Every `_CallTrace` an `extract()` creates, kept for a look after the call."""
+    made: list[Any] = []
+    real = adapter_module._CallTrace
+
+    def make() -> Any:
+        trace = real()
+        made.append(trace)
+        return trace
+
+    monkeypatch.setattr(adapter_module, "_CallTrace", make)
+    # A connection error has no retry-after: the SDK's own backoff, shrunk.
+    monkeypatch.setattr(anthropic._base_client, "INITIAL_RETRY_DELAY", 0.001)
+    return made
+
+
+def _scripted(*first: Any) -> tuple[list[int], Any]:
+    """A handler answering `first` in order (a status or a raising callable), then 200."""
+    calls: list[int] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        calls.append(1)
+        if len(calls) <= len(first):
+            step = first[len(calls) - 1]
+            return step(request) if callable(step) else _error(step)
+        return ok_response(request_id="req_final")
+
+    return calls, handler
+
+
+async def test_an_unretried_call_has_no_retries(traces: list[Any]) -> None:
+    calls, handler = _scripted()
+
+    result = await adapter(handler, max_retries=2).extract(make_request())
+
+    assert result.retries_taken == 0
+    assert len(calls) == 1
+    [trace] = traces
+    assert trace.sent - 1 == 0
+
+
+@pytest.mark.parametrize("first", [408, 409, 429, 500, 529, _connection_lost])
+async def test_a_call_that_succeeds_on_a_retry_reports_it(first: Any, traces: list[Any]) -> None:
+    calls, handler = _scripted(first)
+
+    result = await adapter(handler, max_retries=2).extract(make_request())
+
+    assert result.retries_taken == 1
+    assert len(calls) == 2
+    [trace] = traces
+    assert result.retries_taken == trace.sent - 1
+    # Everything else is the final attempt's, as without a retry.
+    assert result.outcome == "ok"
+    assert result.parsed == Answer(kind="po", score=0.9)
+    assert result.provider_request_id == "req_final"
+    assert (result.input_tokens, result.output_tokens) == (1000, 200)
+    assert result.cost_usd == Decimal("0.004000")
+
+
+async def test_two_retries_are_counted(traces: list[Any]) -> None:
+    calls, handler = _scripted(529, _connection_lost)
+
+    result = await adapter(handler, max_retries=2).extract(make_request())
+
+    assert result.retries_taken == 2
+    assert len(calls) == 3
+    [trace] = traces
+    assert result.retries_taken == trace.sent - 1
+    assert result.provider_request_id == "req_final"
+
+
+async def test_retries_taken_is_logged_on_the_call_line(traces: list[Any]) -> None:
+    stream = io.StringIO()
+    configure_logging(stream=stream)
+    _calls, handler = _scripted(408)
+
+    await adapter(handler, max_retries=2).extract(make_request())
+
+    [line] = [entry for entry in _lines(stream) if entry["event"] == "llm.call"]
+    assert line["retries_taken"] == 1
+
+
+async def test_parsing_the_reply_is_inside_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A reply whose parsing runs past the deadline is a timeout (the 200 was billed),
+    # never a result delivered late.
+    monkeypatch.setattr(adapter_module, "DEADLINE_SLACK_SECONDS", 0.0)
+    real_parse = anthropic.AsyncAPIResponse.parse
+
+    async def slow_parse(self: Any, **kwargs: Any) -> Any:
+        await asyncio.sleep(5)
+        return await real_parse(self, **kwargs)
+
+    monkeypatch.setattr(anthropic.AsyncAPIResponse, "parse", slow_parse)
+
+    client = adapter(lambda _r: ok_response(), timeout_seconds=0.1, max_retries=2)
+    with pytest.raises(LLMError) as raised:
+        await client.extract(make_request())
+
+    assert raised.value.code == "llm_timeout"
+    assert not raised.value.transient
+
+
+async def test_a_retried_call_records_the_same_cassette_as_an_unretried_one(
+    tmp_path: Path, traces: list[Any]
+) -> None:
+    # Q-PR9-2: retries_taken describes the transport, not the answer; never recorded.
+    request = make_request()
+    _calls, retried_handler = _scripted(529)
+
+    retried = await RecordingLLMClient(
+        adapter(retried_handler, max_retries=2), tmp_path / "retried", before_write=_allow
+    ).extract(request)
+    plain = await RecordingLLMClient(
+        adapter(lambda _r: ok_response(request_id="req_final"), max_retries=2),
+        tmp_path / "plain",
+        before_write=_allow,
+    ).extract(request)
+
+    assert (retried.retries_taken, plain.retries_taken) == (1, 0)
+    [retried_file] = (tmp_path / "retried").iterdir()
+    [plain_file] = (tmp_path / "plain").iterdir()
+    assert retried_file.name == plain_file.name == f"{request.fingerprint()}.json"
+    retried_cassette = json.loads(retried_file.read_text(encoding="utf-8"))
+    plain_cassette = json.loads(plain_file.read_text(encoding="utf-8"))
+    assert set(retried_cassette) == set(plain_cassette)
+    assert "retries_taken" not in retried_cassette
+    assert retried_cassette | {"latency_ms": 0} == plain_cassette | {"latency_ms": 0}
+
+
+def _allow(_path: Path) -> None:
+    """A guard that allows every write."""
 
 
 # ----- logging -----

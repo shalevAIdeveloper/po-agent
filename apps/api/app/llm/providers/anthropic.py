@@ -9,6 +9,8 @@
   bounded by `max_retries`. The whole call is bounded by our deadline (one full attempt
   + slack); the SDK's own timeout is set beyond it, so a timed-out request (likely
   billed) is never re-sent, and the SDK's unbounded `retry-after` sleep is cut too.
+  The call goes through `with_raw_response` so the result carries the SDK's
+  `retries_taken` (each retried attempt may have been billed: M1-LIVE-RETRIES).
 - Everything the SDK would otherwise take from the environment is pinned: the key, the
   base URL, telemetry. Env vars that would change where the key goes, add headers or
   log requests are refused.
@@ -205,13 +207,17 @@ class AnthropicLLMClient:
         token = _call_trace.set(trace)
         try:
             async with asyncio.timeout(self.deadline_seconds):
-                message = await self._client.messages.create(
+                # The raw response carries `retries_taken` (M1-LIVE-RETRIES); parsing it
+                # stays inside the deadline like the request itself.
+                raw = await self._client.messages.with_raw_response.create(
                     model=request.model,
                     max_tokens=request.max_output_tokens,
                     system=request.system,
                     messages=messages,
                     output_config=output_config,
                 )
+                message = await raw.parse()
+                retries_taken = raw.retries_taken
         except TimeoutError:
             code = _deadline_code(trace)
             self._fail(request, code, started)
@@ -241,6 +247,7 @@ class AnthropicLLMClient:
             latency_ms=_elapsed_ms(started),
             input_tokens=message.usage.input_tokens,
             output_tokens=message.usage.output_tokens,
+            retries_taken=retries_taken,
         )
 
     def _fail(self, request: StructuredRequest[Any], code: str, started: float) -> None:
