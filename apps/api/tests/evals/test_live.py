@@ -614,6 +614,95 @@ async def test_a_failed_call_counts_its_reserve() -> None:
     assert (budget.sent, budget.spent) == (1, 3 * live.reserve_usd(request))
 
 
+# --- billed transport retries (M1-LIVE-RETRIES) --------------------------------------------
+
+
+@pytest.mark.parametrize("retries_taken", [0, 1, 2])
+async def test_each_transport_retry_adds_one_attempts_reserve(retries_taken: int) -> None:
+    from decimal import Decimal
+
+    from app.llm.types import TextPart
+
+    request = _request(EXTRACTION_MODEL, TextPart("t" * 999))
+    answer = FakeResponse(
+        raw_output='{"kind": "po", "score": 1}',
+        input_tokens=1000,
+        output_tokens=200,
+        retries_taken=retries_taken,
+    )
+    budget = live.BudgetedClient(FakeLLMClient([answer]), Decimal(1), max_retries=2)
+
+    result = await budget.extract(request)
+
+    assert result.cost_usd == Decimal("0.004000")
+    # One attempt's reserve per retry, not the whole call's (which covers every attempt).
+    assert budget.spent == Decimal("0.004000") + retries_taken * live.reserve_usd(request)
+
+
+async def test_a_call_without_a_cost_still_adds_its_whole_reserve() -> None:
+    from decimal import Decimal
+
+    from app.llm.types import TextPart
+
+    request = _request(EXTRACTION_MODEL, TextPart("t" * 999))
+    answer = FakeResponse(raw_output='{"kind": "po", "score": 1}', retries_taken=1)
+
+    class _NoCost:
+        """A result whose cost is unknown (a reply priced by neither model id)."""
+
+        provider = "fake"
+
+        async def extract(self, req: Any) -> Any:
+            from dataclasses import replace
+
+            return replace(await FakeLLMClient([answer]).extract(req), cost_usd=None)
+
+    budget = live.BudgetedClient(_NoCost(), Decimal(1), max_retries=2)
+
+    result = await budget.extract(request)
+
+    assert result.cost_usd is None
+    assert budget.spent == live.call_reserve_usd(request, max_retries=2)
+
+
+@pytest.mark.parametrize(("retries_taken", "code", "sent"), [(0, 0, 2), (1, 14, 1)])
+def test_a_billed_retry_can_stop_the_next_call(
+    retries_taken: int,
+    code: int,
+    sent: int,
+    fixtures: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from dataclasses import replace
+
+    from tests.evals.support import parsed
+
+    first, second = answers(EMAIL, PDF)  # run order: the eml, then the pdf
+    fake = FakeLLMClient([replace(first, retries_taken=retries_taken), second])
+    use_client(monkeypatch, fake)
+    pipeline = live.live_config().pipeline
+    eml = live.first_request(parsed(EMAIL), pipeline)
+    pdf = live.first_request(parsed(PDF), pipeline)
+    assert eml is not None and pdf is not None
+    # The eml's answer costs nothing (no tokens): the pdf's call (3 attempts) fits after
+    # it, unless the eml's billed retry (one attempt's reserve) is charged too.
+    cap = 3 * live.reserve_usd(pdf) + live.reserve_usd(eml) / 2
+    assert 3 * live.reserve_usd(eml) <= cap  # the first call fits either way
+
+    result, _, err = main(
+        capsys, *LIVE, "--max-cost-usd", str(cap), "--yes", "--case", EMAIL, "--case", PDF
+    )
+
+    assert result == code
+    assert len(fake.requests) == sent
+    if code:
+        assert err == (
+            "evals: live budget reached, the next call was not sent"
+            f" (1 of 2 case(s) done, ${live.reserve_usd(eml)} of ${cap} spent)\n"
+        )
+
+
 # --- --record end to end, over the real adapter and a mock transport (T7) ------------------
 
 # One case per kind of call: a PDF and an EML (extract_po), a CSV (map_columns).

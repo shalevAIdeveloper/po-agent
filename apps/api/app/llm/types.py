@@ -101,3 +101,12 @@ class LLMResult[T: BaseModel]:
     input_tokens: int
     output_tokens: int
     cost_usd: Decimal | None
+    # Transport retries the SDK made inside this call (each may have been billed: the
+    # live eval budget charges them, M1-LIVE-RETRIES). 0 for fake and replay; never in a
+    # cassette (Q-PR9-2).
+    retries_taken: int = 0
+
+    def __post_init__(self) -> None:
+        # A negative count would lower the live budget's charge (`sec` L1, PR 9a).
+        if self.retries_taken < 0:
+            raise ValueError(f"retries_taken must be >= 0, got {self.retries_taken}")

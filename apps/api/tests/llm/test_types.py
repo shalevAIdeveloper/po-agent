@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import pytest
 
-from app.llm.types import ImagePart, TextPart
+from app.llm.types import ImagePart, LLMResult, TextPart
 from tests.llm.helpers import PO_TEXT, Answer, make_request
 
 
@@ -51,3 +51,59 @@ def test_repr_does_not_include_prompt_content_or_image_bytes() -> None:
     assert PO_TEXT not in repr(request)
     assert "IMGBYTES" not in repr(request)
     assert "SYSTEM-PROMPT-MARKER" not in repr(request)
+
+
+def test_an_llm_result_built_without_retries_taken_has_none() -> None:
+    # The field's own default (not only `build_result`'s): any direct construction, e.g. a
+    # test builder or a later `llm_calls` reader, must not invent billed retries.
+    result: LLMResult[Answer] = LLMResult(
+        outcome="ok",
+        parsed=None,
+        validation_errors=(),
+        raw_output=None,
+        provider="fake",
+        model="m",
+        provider_request_id=None,
+        stop_reason="end_turn",
+        latency_ms=0,
+        input_tokens=0,
+        output_tokens=0,
+        cost_usd=None,
+    )
+    assert result.retries_taken == 0
+
+
+def _result_with_retries(retries_taken: int) -> LLMResult[Answer]:
+    return LLMResult(
+        outcome="ok",
+        parsed=None,
+        validation_errors=(),
+        raw_output=None,
+        provider="fake",
+        model="m",
+        provider_request_id=None,
+        stop_reason="end_turn",
+        latency_ms=0,
+        input_tokens=0,
+        output_tokens=0,
+        cost_usd=None,
+        retries_taken=retries_taken,
+    )
+
+
+@pytest.mark.parametrize("retries_taken", [-1, -5])
+def test_a_negative_retries_taken_is_refused(retries_taken: int) -> None:
+    # `sec` L1 (PR 9a): a negative count would lower the live budget's charge.
+    with pytest.raises(ValueError, match="retries_taken"):
+        _result_with_retries(retries_taken)
+
+
+@pytest.mark.parametrize("retries_taken", [0, 1, 3])
+def test_zero_and_positive_retries_taken_are_accepted(retries_taken: int) -> None:
+    assert _result_with_retries(retries_taken).retries_taken == retries_taken
+
+
+def test_replace_with_a_negative_retries_taken_is_refused() -> None:
+    # `dataclasses.replace` builds a new instance, so the check covers it too.
+    with pytest.raises(ValueError, match="retries_taken"):
+        replace(_result_with_retries(0), retries_taken=-1)

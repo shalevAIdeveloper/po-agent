@@ -53,6 +53,8 @@ class FakeResponse:
     input_tokens: int = 0
     output_tokens: int = 0
     model: str | None = None  # defaults to the request's model
+    # The SDK's transport retries a live call would report (budget tests); never recorded.
+    retries_taken: int = 0
 
 
 class FakeLLMClient:
@@ -82,6 +84,7 @@ class FakeLLMClient:
             latency_ms=0,
             input_tokens=response.input_tokens,
             output_tokens=response.output_tokens,
+            retries_taken=response.retries_taken,
         )
 
 

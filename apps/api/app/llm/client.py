@@ -67,6 +67,7 @@ def build_result[T: BaseModel](
     latency_ms: int,
     input_tokens: int,
     output_tokens: int,
+    retries_taken: int = 0,
 ) -> LLMResult[T]:
     parsed: T | None = None
     issues: tuple[ValidationIssue, ...] = ()
@@ -104,6 +105,7 @@ def build_result[T: BaseModel](
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         cost_usd=cost,
+        retries_taken=retries_taken,
     )
     log_call(request, result)
     return result
@@ -125,6 +127,7 @@ def log_call(request: StructuredRequest[Any], result: LLMResult[Any]) -> None:
         cost_usd=None if result.cost_usd is None else str(result.cost_usd),
         validation_error_count=len(result.validation_errors),
         provider_request_id=result.provider_request_id,
+        retries_taken=result.retries_taken,
     )
 
 
