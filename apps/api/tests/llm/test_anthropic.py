@@ -549,6 +549,47 @@ async def test_two_retries_are_counted(traces: list[Any]) -> None:
     assert result.provider_request_id == "req_final"
 
 
+def _sdk_reports_retries(monkeypatch: pytest.MonkeyPatch, value: int) -> None:
+    """Every raw response the SDK builds reports `value` retries, whatever it made."""
+    real_init = anthropic.AsyncAPIResponse.__init__
+
+    def init(self: Any, **kwargs: Any) -> None:
+        real_init(self, **kwargs)
+        self.retries_taken = value
+
+    monkeypatch.setattr(anthropic.AsyncAPIResponse, "__init__", init)
+
+
+async def test_the_adapters_own_send_count_is_a_floor_under_the_sdks_value(
+    monkeypatch: pytest.MonkeyPatch, traces: list[Any]
+) -> None:
+    # `sec` L2 (PR 9a): an SDK reporting fewer retries than the requests the adapter saw
+    # leave must not lower the live budget's charge.
+    _sdk_reports_retries(monkeypatch, 0)
+    calls, handler = _scripted(408)
+
+    result = await adapter(handler, max_retries=2).extract(make_request())
+
+    assert len(calls) == 2
+    [trace] = traces
+    assert trace.sent == 2
+    assert result.retries_taken == 1
+
+
+async def test_the_sdks_value_is_kept_when_above_the_send_count(
+    monkeypatch: pytest.MonkeyPatch, traces: list[Any]
+) -> None:
+    # The floor never lowers the SDK's own count.
+    _sdk_reports_retries(monkeypatch, 3)
+    _calls, handler = _scripted()
+
+    result = await adapter(handler, max_retries=2).extract(make_request())
+
+    [trace] = traces
+    assert trace.sent == 1
+    assert result.retries_taken == 3
+
+
 async def test_retries_taken_is_logged_on_the_call_line(traces: list[Any]) -> None:
     stream = io.StringIO()
     configure_logging(stream=stream)

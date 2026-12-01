@@ -10,7 +10,8 @@
   + slack); the SDK's own timeout is set beyond it, so a timed-out request (likely
   billed) is never re-sent, and the SDK's unbounded `retry-after` sleep is cut too.
   The call goes through `with_raw_response` so the result carries the SDK's
-  `retries_taken` (each retried attempt may have been billed: M1-LIVE-RETRIES).
+  `retries_taken` (each retried attempt may have been billed: M1-LIVE-RETRIES), floored
+  by the adapter's own count of requests sent.
 - Everything the SDK would otherwise take from the environment is pinned: the key, the
   base URL, telemetry. Env vars that would change where the key goes, add headers or
   log requests are refused.
@@ -217,7 +218,9 @@ class AnthropicLLMClient:
                     output_config=output_config,
                 )
                 message = await raw.parse()
-                retries_taken = raw.retries_taken
+                # The requests this adapter saw leave are a floor under the SDK's count:
+                # an SDK under-reporting can't lower the live budget's charge (`sec` L2).
+                retries_taken = max(raw.retries_taken, trace.sent - 1)
         except TimeoutError:
             code = _deadline_code(trace)
             self._fail(request, code, started)
