@@ -56,10 +56,9 @@ Commit real recordings of all 85 public cases against `extract_po/v1` `605c788c�
   A full run whose artifact turned out unusable would waste the whole spend. The smoke artifact is **not** committed: the full run re-records every case in a fresh checkout.
 - **Inputs:** `record` = true, `max_cost_usd` = `2`, `cases` = `pdf_grid_basic`.
 - **Expected cost:**
-  - plan's worst case ≈ **$1.1–1.2**: 2 calls × 3 attempts × about $0.19. Each attempt's reserve is dominated by 16,000 output tokens × $10/Mtok = $0.16.
+  - plan's worst case **$1.036872** (T2, exact): 2 calls × 3 attempts × $0.172812 (Sonnet, 16,000 output tokens × $10/Mtok = $0.16 plus about 6,400 estimated input tokens × $2/Mtok). Per call (3 attempts): $0.518436.
   - actual ≈ **$0.02–0.10**.
-  - T2 computes the exact worst case before S1 is pushed.
-- With cap $2 the schema retry is never refused (0 + 0.58 ≤ 2, and then about 0.05 + 0.58 ≤ 2).
+- With cap $2 the schema retry is never refused (0 + 0.518436 ≤ 2, and then about 0.05 + 0.518436 ≤ 2).
 
 ### D4. Approval check for this PR (adapts README "Approving an `evals-live` run" step 1)
 `git diff dev..<sha> -- .github apps/api` is the whole M1 engine, which was reviewed and merged PR by PR into `m1/engine`. For PR 9's two runs the owner instead runs:
@@ -77,10 +76,10 @@ The rest of the checklist stays:
 - **Inputs:** `record` = true, `cases` empty (all 85), `max_cost_usd` = **`10`** by default, adjusted after the smoke (Q-PR9-4).
   - Rule: cap = max(10, ceil(3 × smoke cost × 47 + 1)), at most 15, and at most the workspace's remaining monthly budget minus $2.
 - **Expected cost:**
-  - plan's worst case ≈ **$55–60**: 47 non-sheet cases × 2 × about $0.58, plus 38 sheet cases × 2 × about $0.04 on Haiku. The exact figure comes from T2.
+  - plan's worst case **$45.476124** (T2, exact): 41 non-sheet cases on Sonnet, $42.514272 (2 calls × 3 attempts × $0.168226–0.183696 per attempt), plus 44 sheet cases (csv 9, xlsx 35) on Haiku, $2.961852 (2 calls × 3 attempts × $0.011030–0.012570 per attempt, at Haiku's long-prompt rate). At most 170 calls.
   - **That is above the cap by design.** The cap is enforced call by call: a call is sent only if `spent + its reserve ≤ cap`. The worst case is never reached in practice.
   - Actual ≈ **$1.5–4**, roughly smoke cost × 47 + $0.2.
-  - With cap $10, the run stops (14) only once the actual spend is past about $9.4.
+  - With cap $10, the run stops (14) only once the actual spend is past about $9.45 (10 − the largest Sonnet call reserve, 3 × $0.183696 = $0.551088).
 - **Why the margin matters:** exit 14, 15 or 16 or a timeout fails the job, and the recordings artifact is then **not** uploaded (`if: success() && inputs.record`). A stopped run has to be repeated in full (R2).
 - **Duration:** smoke duration × 47 plus about 5 min (parse and post-record replay). The job allows 90 min. If the extrapolation is over 60 min, we stop and ask before the full run.
 
@@ -201,8 +200,8 @@ Not touched: `app/prompts/**`, `app/extraction/**`, `evals/fixtures/**`, `evals-
 ## Run sheet (filled in by T2 / T3 / T4)
 | Run | SHA on `feature/eval-baseline` | Inputs | Plan worst case | Expected actual | Result |
 |---|---|---|---|---|---|
-| Smoke | S1 = _(T3a)_ | `record` true, `max_cost_usd` `2`, `cases` `pdf_grid_basic` | ≈ $1.1–1.2 _(exact: T2)_ | $0.02–0.10 | _(run id, cost, duration, fingerprint match)_ |
-| Full | **same S1** | `record` true, `max_cost_usd` `10` (or per D5 rule), `cases` empty | ≈ $55–60, above the cap by design _(exact: T2)_ | $1.5–4 (smoke × 47 + $0.2) | _(run id, cost, duration)_ |
+| Smoke | S1 = _(T3a)_ | `record` true, `max_cost_usd` `2`, `cases` `pdf_grid_basic` | $1.036872 (2 calls; T2) | $0.02–0.10 | _(run id, cost, duration, fingerprint match)_ |
+| Full | **same S1** | `record` true, `max_cost_usd` `10` (or per D5 rule), `cases` empty | $45.476124 (170 calls: 41 non-sheet $42.514272 + 44 sheet $2.961852; T2), above the cap by design | $1.5–4 (smoke × 47 + $0.2) | _(run id, cost, duration)_ |
 
 ## Owner actions (in order, with timing)
 1. **OA1 now:** answer Q-PR9-1…11 and approve this plan.
