@@ -22,6 +22,7 @@ from app.extraction.inputs.image import encode_for_model, image_part
 from app.extraction.inputs.limits import MAX_IMAGE_SIDE
 from app.extraction.inputs.wire import decode, encode
 from app.llm.types import FINGERPRINT_VERSION, ImageMediaType, ImagePart, TextPart
+from tests.extraction.test_extract import SALT
 from tests.llm.helpers import make_request
 
 # 4 x 3, every pixel different: a pixel-level change can't hide in a flat area.
@@ -49,7 +50,7 @@ def fingerprint(image: ImagePart) -> str:
 
 
 def doc_id(image: ImagePart) -> str:
-    return document_id(DocumentInput(text="PO 1", images=(image,)))
+    return document_id(DocumentInput(text="PO 1", images=(image,)), salt=SALT)
 
 
 def both(image: ImagePart) -> tuple[str, str]:
@@ -179,11 +180,12 @@ def test_pinned_identity_of_a_jpeg() -> None:
 
 
 def test_pinned_fingerprint_and_document_id() -> None:
-    # Changes only with FINGERPRINT_VERSION / document_id's "v", the key layout, or decoding.
+    # Changes only with FINGERPRINT_VERSION / document_id's "v" (3: HMAC keyed by the salt,
+    # here the tests' SALT), the key layout, or decoding.
     image = part(png(synthetic()))
     assert FINGERPRINT_VERSION == 2
     assert fingerprint(image) == "ab20c5fe8c03fdb52dbd1cf2be11249ceccea21b65e25b081483f151398e5a06"
-    assert doc_id(image) == "a793f19a5a726e23c6613d5f30261133"
+    assert doc_id(image) == "c366bc20da79128603033c2fc4e1ee8d"
 
 
 # ----- bad parts -----

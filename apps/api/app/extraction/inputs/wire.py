@@ -14,9 +14,12 @@ for the kind, a table exactly for the spreadsheet kinds).
 Version 3 (M1 PR 9b) adds each image's identity (`ImagePart.content_key`: mode, width,
 height, SHA-256 of the decoded pixels), computed in the child where the image is encoded.
 The parent checks its shape and range (RGB, at most MAX_IMAGE_SIDE, 64 lower-case hex)
-but never decodes the bytes: no image decoder runs in the API or worker process. A
-compromised child could claim another identity, but it already chooses the bytes and
-text, so this gives it nothing new (the identity only keys replay and `document_id`).
+but never decodes the bytes: no image decoder runs in the API or worker process. So a
+compromised child can claim an identity that doesn't match the bytes. Keyed by that
+claim, a plain hash would let it compute `document_id` and draw the forged closing tag
+into the pixels (`sec` M of PR 9b); `document_id` is therefore an HMAC keyed by a salt
+made in the parent after parsing, which never crosses this wire or reaches the child
+(`extract.document_id`). A lying identity otherwise only makes its own replay miss.
 """
 
 import itertools

@@ -25,12 +25,17 @@ may be recorded where git can see them; a private case records only under
 - `preflight_record` runs the same checks for every selected case before the first
   request, so nothing is spent on a run the guard would refuse halfway.
 `RECORDING_PROMPTS` pins the prompt hashes a recording may be made with (D5).
+
+`EVAL_DOCUMENT_SALT` keys `document_id` in every eval run (record, replay, live): a
+fixed constant, so a case's fingerprints are the same on every run and platform. It is
+not a secret and protects nothing here (see `eval_pipeline`).
 """
 
 from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Final, Literal
@@ -61,6 +66,9 @@ RECORDING_PROMPTS: Final[dict[str, str]] = {
     "extract_po/v1": "605c788c23ff50762a16e720be3d6d80a0ecead332805a9b1942818bcb90f67c",
     "map_columns/v1": "febaeb06ff5b7633272473bf21ad4dd6edcc527581afa5fce897bcdb679afe46",
 }
+# The evals' `document_id` key (M1 PR 9b). Public on purpose: production never uses it
+# (`pipeline_settings` leaves the salt unset, so every extraction draws a random one).
+EVAL_DOCUMENT_SALT: Final = b"po-agent evals document_id salt v1: not a secret"
 # A cassette name the preflight checks a case's folder with (no request is made yet).
 _PROBE_CASSETTE: Final = "0" * 64 + CASSETTE_SUFFIX
 
@@ -91,9 +99,20 @@ class RunSettings(_Model):
     mapping: CallSettings  # map_columns
 
     def pipeline(self) -> PipelineSettings:
-        return PipelineSettings(
-            extraction=self.extraction.settings(), mapping=self.mapping.settings()
+        return eval_pipeline(
+            PipelineSettings(extraction=self.extraction.settings(), mapping=self.mapping.settings())
         )
+
+
+def eval_pipeline(pipeline: PipelineSettings) -> PipelineSettings:
+    """`pipeline` keyed with `EVAL_DOCUMENT_SALT`: what every eval run extracts with.
+
+    A fixed salt makes the delimiter id predictable, which is what a secret salt prevents
+    in production (a compromised parse child forging the closing tag, `sec` M of PR 9b).
+    That is acceptable here only: the evals run synthetic, committed, public cases (and
+    private cases the owner supplies), in a CLI, never in the worker.
+    """
+    return replace(pipeline, document_salt=EVAL_DOCUMENT_SALT)
 
 
 class RecordingsError(Exception):

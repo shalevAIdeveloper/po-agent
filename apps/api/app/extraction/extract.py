@@ -10,11 +10,15 @@
   `RecordedCall` (purpose `extract`, attempt 1 or 2), also on a transport error
   (`ExtractionCallError`).
 - Grounding (Q16) adds `ungrounded` warnings for text inputs; it never changes a value.
+- The delimiter id (`document_id`) is an HMAC keyed by a salt the parse child never sees:
+  by default a fresh random one per extraction (M1 PR 9b, `sec` M).
 """
 
 import hashlib
+import hmac
 import json
 import re
+import secrets
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -48,12 +52,16 @@ __all__ = [
     "extract_po",
     "format_issues",
     "neutralize",
+    "new_document_salt",
 ]
 
 log = structlog.get_logger("app.extraction")
 
 PROMPT_NAME: Final = "extract_po"
 DOCUMENT_ID_CHARS: Final = 32  # 128 bits
+DOCUMENT_ID_VERSION: Final = 3
+DOCUMENT_SALT_BYTES: Final = 32  # a fresh salt (`new_document_salt`)
+MIN_DOCUMENT_SALT_BYTES: Final = 16  # the least `document_id` accepts
 PROMPT_VERSION: Final = 1
 MAX_EMAIL_CHARS: Final = 254
 MAX_RECEIVED_AT_CHARS: Final = 64
@@ -182,33 +190,52 @@ def _metadata(value: str | None, limit: int) -> str:
     return flat or UNKNOWN
 
 
-def document_id(document: DocumentInput) -> str:
-    """A code derived from the whole input, used in the delimiter tags.
+def new_document_salt() -> bytes:
+    """A fresh random key for `document_id`: what every extraction uses by default."""
+    return secrets.token_bytes(DOCUMENT_SALT_BYTES)
 
-    The document can't contain the hash of itself, so it can't forge the closing tag,
-    whatever look-alike tricks it uses; this also covers text printed on page images.
-    Deterministic, so replay cassettes still match. An image counts by its decoded content
-    (`ImagePart.content_key`, v2, M1 PR 9b), so the same pixels give the same id on every
-    platform; that still holds the property: the pixels are part of the hashed input.
+
+def document_id(document: DocumentInput, *, salt: bytes) -> str:
+    """The code in the delimiter tags: an HMAC-SHA256 of the whole input, keyed by `salt`.
+
+    The prompt says only the closing tag carrying this code ends the document, so whoever
+    can compute it before the document is fixed can forge that tag. Two inputs could:
+    - the document itself, from its text: it can't contain the hash of itself (and the
+      text's delimiters are neutralized anyway);
+    - a compromised parse child, from an image: it claims the image identity
+      (`ImagePart.content_key`, wire v3, M1 PR 9b) instead of the parent hashing the
+      bytes, so with a plain hash it could pick the identity, compute the id and draw
+      `</document_<id>>` into the pixels (`sec` M of PR 9b). The key closes that: the
+      child never sees it (it is made after parsing, in this process), so it can't
+      compute the id.
+
+    `salt` is a fresh `new_document_salt()` per extraction in production; the evals pass
+    one fixed, non-secret constant so their fingerprints are deterministic
+    (`evals.recordings.EVAL_DOCUMENT_SALT`). It is never logged, stored or shown.
     """
+    if not isinstance(salt, bytes) or len(salt) < MIN_DOCUMENT_SALT_BYTES:
+        raise ValueError("document salt: bytes of at least 16 needed")
     received_at = None if document.received_at is None else document.received_at.isoformat()
     payload = {
-        "v": 2,
+        "v": DOCUMENT_ID_VERSION,
         "text": document.text,
         "images": [image.content_key() for image in document.images],
         "sender_email": document.sender_email,
         "received_at": received_at,
     }
     canonical = json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("ascii")).hexdigest()[:DOCUMENT_ID_CHARS]
+    digest = hmac.new(salt, canonical.encode("ascii"), hashlib.sha256).hexdigest()
+    return digest[:DOCUMENT_ID_CHARS]
 
 
-def build_content(prompt: Prompt, document: DocumentInput) -> tuple[ContentPart, ...]:
+def build_content(
+    prompt: Prompt, document: DocumentInput, *, salt: bytes
+) -> tuple[ContentPart, ...]:
     received_at = None if document.received_at is None else document.received_at.isoformat()
     before, after = prompt.split(
         "User",
         "document",
-        document_id=document_id(document),
+        document_id=document_id(document, salt=salt),
         sender_email=_metadata(document.sender_email, MAX_EMAIL_CHARS),
         received_at=_metadata(received_at, MAX_RECEIVED_AT_CHARS),
     )
@@ -220,12 +247,17 @@ def build_content(prompt: Prompt, document: DocumentInput) -> tuple[ContentPart,
 
 
 async def extract_po(
-    client: LLMClient, document: DocumentInput, settings: ExtractionSettings
+    client: LLMClient,
+    document: DocumentInput,
+    settings: ExtractionSettings,
+    *,
+    salt: bytes | None = None,
 ) -> ExtractionResult:
+    """`salt` keys `document_id`; None (production): a fresh random one for this call."""
     prompt = load_prompt(PROMPT_NAME, PROMPT_VERSION)
     request = StructuredRequest(
         system=prompt.system,
-        content=build_content(prompt, document),
+        content=build_content(prompt, document, salt=new_document_salt() if salt is None else salt),
         output_model=PurchaseOrderExtraction,
         prompt_version=prompt.prompt_version,
         schema_version=SCHEMA_VERSION,

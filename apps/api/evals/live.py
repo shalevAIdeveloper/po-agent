@@ -105,9 +105,10 @@ def live_config() -> LiveConfig:
         raise LiveConfigError(", ".join(problems))
 
     from app.extraction.pipeline import pipeline_settings
+    from evals.recordings import eval_pipeline
 
     try:
-        pipeline = pipeline_settings(settings)
+        pipeline = eval_pipeline(pipeline_settings(settings))
         client = factory.create_llm_client(settings)
     except LLMError as error:
         # Our own fixed text (setting or variable names), never provider text.

@@ -114,6 +114,8 @@ def test_a_complete_configuration_builds_the_adapter_through_the_factory(
         "high",
     )
     assert (mapping.model, mapping.max_output_tokens, mapping.effort) == (MAPPING_MODEL, 4000, None)
+    # M1 PR 9b: a live run keys document_id like replay does, so recordings replay.
+    assert config.pipeline.document_salt == recordings.EVAL_DOCUMENT_SALT
 
 
 @pytest.mark.parametrize(
@@ -790,6 +792,10 @@ def test_record_writes_cassettes_and_run_json_that_replay_to_the_live_score(
     # The marker is really the key the adapter sent, and it is nowhere else.
     assert {r.headers["authorization"] for r in provider.requests} == {f"Bearer {KEY_MARKER}"}
     assert KEY_MARKER not in _every_output(out, err)
+    # Nor the evals' document_id salt (public, but a salt is never written anywhere).
+    salt = recordings.EVAL_DOCUMENT_SALT
+    for form in (salt.decode("ascii"), salt.hex(), salt.hex().upper()):
+        assert form not in _every_output(out, err)
     tree = _tree(run.RECORDINGS_DIR)
     assert [t for t in tree if "/" not in t] == sorted([*RECORDED, "run.json"])
     assert all(len(list((run.RECORDINGS_DIR / n).glob("*.json"))) == 1 for n in RECORDED)

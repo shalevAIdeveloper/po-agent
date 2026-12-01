@@ -25,6 +25,7 @@ from app.extraction.inputs.limits import MAX_IMAGE_SIDE, MAX_PNG_BYTES, MAX_SOUR
 from app.extraction.inputs.wire import WireError, decode
 from app.llm.types import ImagePart
 from tests.extraction.inputs.test_wire import frame, image_spec, ok_header
+from tests.extraction.test_extract import SALT
 from tests.llm.helpers import make_request
 
 
@@ -146,8 +147,8 @@ def test_the_same_pixel_bytes_and_size_in_another_mode_change_both() -> None:
     assert (
         make_request(content=(as_l,)).fingerprint() != make_request(content=(as_p,)).fingerprint()
     )
-    assert document_id(DocumentInput(text="PO 1", images=(as_l,))) != document_id(
-        DocumentInput(text="PO 1", images=(as_p,))
+    assert document_id(DocumentInput(text="PO 1", images=(as_l,)), salt=SALT) != document_id(
+        DocumentInput(text="PO 1", images=(as_p,)), salt=SALT
     )
 
 

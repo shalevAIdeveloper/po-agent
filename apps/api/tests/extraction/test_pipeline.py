@@ -19,8 +19,10 @@ _SETTINGS = RUN_SETTINGS.pipeline()
 def _spy(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, Any, Any]]:
     seen: list[tuple[str, Any, Any]] = []
 
-    async def fake_po(client: Any, document: DocumentInput, settings: ExtractionSettings) -> str:
-        seen.append(("extract_po", document, settings))
+    async def fake_po(
+        client: Any, document: DocumentInput, settings: ExtractionSettings, *, salt: Any
+    ) -> str:
+        seen.append(("extract_po", document, (settings, salt)))
         return "po"
 
     async def fake_sheet(client: Any, table: Any, settings: ExtractionSettings, **kw: Any) -> str:
@@ -52,10 +54,22 @@ def test_everything_else_goes_to_extract_po_with_to_document_input(
 
     asyncio.run(extract_parsed(FakeLLMClient(), document, _SETTINGS))
 
-    ((kind, given, settings),) = seen
+    ((kind, given, (settings, salt)),) = seen
     assert kind == "extract_po"
     assert settings == _SETTINGS.extraction
+    assert salt == _SETTINGS.document_salt  # the evals' constant here (M1 PR 9b)
     assert given == document.to_document_input()
+
+
+def test_unset_salt_reaches_extract_po_as_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    # None: extract_po draws a fresh random salt (production).
+    seen = _spy(monkeypatch)
+    unsalted = dataclasses.replace(_SETTINGS, document_salt=None)
+
+    asyncio.run(extract_parsed(FakeLLMClient(), parsed("pdf_grid_basic"), unsalted))
+
+    ((_kind, _given, (_settings, salt)),) = seen
+    assert salt is None
 
 
 def test_an_email_keeps_only_its_claimed_from_and_date_as_metadata() -> None:
