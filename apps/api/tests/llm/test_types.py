@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import pytest
 
-from app.llm.types import ImagePart, TextPart
+from app.llm.types import ImagePart, LLMResult, TextPart
 from tests.llm.helpers import PO_TEXT, Answer, make_request
 
 
@@ -51,3 +51,23 @@ def test_repr_does_not_include_prompt_content_or_image_bytes() -> None:
     assert PO_TEXT not in repr(request)
     assert "IMGBYTES" not in repr(request)
     assert "SYSTEM-PROMPT-MARKER" not in repr(request)
+
+
+def test_an_llm_result_built_without_retries_taken_has_none() -> None:
+    # The field's own default (not only `build_result`'s): any direct construction, e.g. a
+    # test builder or a later `llm_calls` reader, must not invent billed retries.
+    result: LLMResult[Answer] = LLMResult(
+        outcome="ok",
+        parsed=None,
+        validation_errors=(),
+        raw_output=None,
+        provider="fake",
+        model="m",
+        provider_request_id=None,
+        stop_reason="end_turn",
+        latency_ms=0,
+        input_tokens=0,
+        output_tokens=0,
+        cost_usd=None,
+    )
+    assert result.retries_taken == 0
