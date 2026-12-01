@@ -101,3 +101,7 @@ class LLMResult[T: BaseModel]:
     input_tokens: int
     output_tokens: int
     cost_usd: Decimal | None
+    # Transport retries the SDK made inside this call (each may have been billed: the
+    # live eval budget charges them, M1-LIVE-RETRIES). 0 for fake and replay; never in a
+    # cassette (Q-PR9-2).
+    retries_taken: int = 0

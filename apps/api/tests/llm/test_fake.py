@@ -9,11 +9,14 @@ import pytest
 from app.llm.client import LLMClient
 from app.llm.errors import LLMError
 from app.llm.fake import (
+    _CASSETTE_KEYS,
+    CASSETTE_VERSION,
     FakeLLMClient,
     FakeResponse,
     RecordingLLMClient,
     ReplayLLMClient,
     cassette_path,
+    to_cassette,
 )
 from tests.llm.helpers import (
     API_KEY,
@@ -361,3 +364,70 @@ async def test_a_failed_inner_call_writes_nothing_and_skips_the_guard(tmp_path: 
     with pytest.raises(LLMError):
         await client.extract(make_request())
     assert not (tmp_path / "case").exists()
+
+
+# ----- transport retries are not part of a cassette (M1-LIVE-RETRIES, Q-PR9-2) -----
+
+# The cassette v1 format, pinned: `retries_taken` describes one run's transport, not the
+# model's answer, so it is never recorded.
+CASSETTE_V1_KEYS = frozenset(
+    {
+        "cassette_version",
+        "fingerprint",
+        "prompt_version",
+        "schema_version",
+        "provider",
+        "model",
+        "raw_output",
+        "stop_reason",
+        "provider_request_id",
+        "latency_ms",
+        "input_tokens",
+        "output_tokens",
+    }
+)
+
+
+async def test_fake_passes_retries_taken_through() -> None:
+    fake = FakeLLMClient([FakeResponse(VALID_OUTPUT), FakeResponse(VALID_OUTPUT, retries_taken=2)])
+
+    assert (await fake.extract(make_request())).retries_taken == 0
+    assert (await fake.extract(make_request())).retries_taken == 2
+
+
+def test_the_cassette_format_is_unchanged() -> None:
+    assert CASSETTE_VERSION == 1
+    assert _CASSETTE_KEYS == CASSETTE_V1_KEYS
+
+
+async def test_a_retried_result_writes_the_same_cassette_keys_and_replays_as_zero(
+    tmp_path: Path,
+) -> None:
+    request = make_request()
+    retried = await FakeLLMClient([FakeResponse(VALID_OUTPUT, retries_taken=2)]).extract(request)
+
+    assert set(to_cassette(request, retried)) == CASSETTE_V1_KEYS
+
+    await _recorder(FakeLLMClient([FakeResponse(VALID_OUTPUT, retries_taken=2)]), tmp_path).extract(
+        request
+    )
+    written = json.loads(cassette_path(tmp_path, request).read_text(encoding="utf-8"))
+    assert set(written) == CASSETTE_V1_KEYS
+
+    replayed = await ReplayLLMClient(tmp_path).extract(request)
+    assert replayed.retries_taken == 0
+    assert replayed.parsed == retried.parsed
+
+
+async def test_a_cassette_carrying_retries_taken_is_a_miss(tmp_path: Path) -> None:
+    request = make_request()
+    await _recorder(FakeLLMClient([FakeResponse(VALID_OUTPUT)]), tmp_path).extract(request)
+    path = cassette_path(tmp_path, request)
+    path.write_text(
+        json.dumps(json.loads(path.read_text(encoding="utf-8")) | {"retries_taken": 1}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(LLMError) as raised:
+        await ReplayLLMClient(tmp_path).extract(request)
+    assert raised.value.code == "llm_replay_miss"

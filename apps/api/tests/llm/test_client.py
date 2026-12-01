@@ -1,7 +1,9 @@
+import io
 import json
 
 from app.llm.client import MAX_ISSUES, MAX_PATH_SEGMENT, build_result
-from tests.llm.helpers import PO_TEXT, VALID_OUTPUT, make_request
+from app.logging import configure_logging
+from tests.llm.helpers import PO_TEXT, SYSTEM, VALID_OUTPUT, make_request
 
 
 def _result(raw_output: str | None, stop_reason: str | None = "end_turn"):  # type: ignore[no-untyped-def]
@@ -74,3 +76,56 @@ def test_refusal_output_is_not_parsed_even_if_valid() -> None:
     assert result.outcome == "refusal"
     assert result.parsed is None
     assert result.validation_errors == ()
+
+
+# ----- transport retries (M1-LIVE-RETRIES) -----
+
+
+def test_retries_taken_defaults_to_zero() -> None:
+    assert _result(VALID_OUTPUT).retries_taken == 0
+
+
+def test_retries_taken_is_passed_through() -> None:
+    result = build_result(
+        make_request(),
+        provider="anthropic",
+        model="claude-sonnet-5-5",
+        raw_output=VALID_OUTPUT,
+        stop_reason="end_turn",
+        provider_request_id="req_r",
+        latency_ms=1,
+        input_tokens=10,
+        output_tokens=5,
+        retries_taken=2,
+    )
+    assert result.retries_taken == 2
+    assert result.outcome == "ok"
+
+
+def test_the_log_line_carries_retries_taken_and_no_content() -> None:
+    stream = io.StringIO()
+    configure_logging(stream=stream)
+
+    build_result(
+        make_request(),
+        provider="anthropic",
+        model="claude-sonnet-5-5",
+        raw_output=VALID_OUTPUT,
+        stop_reason="end_turn",
+        provider_request_id=None,
+        latency_ms=1,
+        input_tokens=10,
+        output_tokens=5,
+        retries_taken=1,
+    )
+
+    output = stream.getvalue()
+    for leaked in (SYSTEM, PO_TEXT, VALID_OUTPUT, '"po"'):
+        assert leaked not in output
+    [line] = [
+        json.loads(entry)
+        for entry in output.splitlines()
+        if entry and json.loads(entry)["event"] == "llm.call"
+    ]
+    assert line["retries_taken"] == 1
+    assert type(line["retries_taken"]) is int
