@@ -35,6 +35,11 @@ class ImagePart:
     computed once where the image is encoded (`app.extraction.inputs.image.image_part`, in
     the parse child) and carried with it. PNG/JPEG encoders differ by platform (zlib
     version), so the same page gives other bytes on Windows and Linux but the same pixels.
+
+    The identity must come from `image_part` (or, in the parent, from the checked wire
+    reply in `wire.py`): never build one elsewhere in `app/`, an identity that matches
+    nothing would key replay and `document_id` wrongly. Enforced by
+    `tests/test_image_part_construction.py`.
     """
 
     data: bytes = field(repr=False)

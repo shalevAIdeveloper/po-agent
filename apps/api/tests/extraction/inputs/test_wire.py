@@ -124,7 +124,10 @@ def test_a_rejection_round_trips() -> None:
         frame(ok_header(images=[image_spec(mode="L")]), b"abc"),  # we only send RGB
         frame(ok_header(images=[image_spec(mode="RGBA")]), b"abc"),
         frame(ok_header(images=[image_spec(mode=None)]), b"abc"),
+        frame(ok_header(images=[image_spec(mode="rgb")]), b"abc"),  # one spelling only
         frame(ok_header(images=[image_spec(width=0)]), b"abc"),
+        frame(ok_header(images=[image_spec(height=0)]), b"abc"),
+        frame(ok_header(images=[image_spec(pixels_sha256=None)]), b"abc"),
         frame(ok_header(images=[image_spec(height=MAX_IMAGE_SIDE + 1)]), b"abc"),
         frame(ok_header(images=[image_spec(width=True)]), b"abc"),
         frame(ok_header(images=[image_spec(width=2.0)]), b"abc"),

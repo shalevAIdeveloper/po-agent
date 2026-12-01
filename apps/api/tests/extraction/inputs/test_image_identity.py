@@ -213,6 +213,18 @@ def test_an_image_larger_than_we_send_is_refused_before_decoding() -> None:
     assert error.value.code == "invalid_file"
 
 
+def test_a_truncated_part_raises_pillows_error_with_no_content_in_it_or_the_logs() -> None:
+    # `sec` L (PR 9b): `image_part` directly. In the child, `run_parsers` turns this
+    # OSError into `invalid_file` (the test below); here it must carry no content.
+    data = png(synthetic(size=(64, 64)))[:-40] + b"SECRET-CONTENT-9b2c"
+    with structlog.testing.capture_logs() as logs, pytest.raises(OSError) as error:
+        image_part(data, "image/png")
+    assert type(error.value) is OSError
+    assert "SECRET-CONTENT-9b2c" not in str(error.value)
+    assert "SECRET-CONTENT-9b2c" not in repr(error.value.args)
+    assert "SECRET-CONTENT-9b2c" not in repr(logs)
+
+
 def test_a_truncated_upload_is_invalid_file_with_no_content_in_logs() -> None:
     data = png(synthetic(size=(64, 64)))[:-40] + b"SECRET-CONTENT-7f3a"
     with structlog.testing.capture_logs() as logs, pytest.raises(InputError) as error:
