@@ -114,6 +114,8 @@ def test_a_complete_configuration_builds_the_adapter_through_the_factory(
         "high",
     )
     assert (mapping.model, mapping.max_output_tokens, mapping.effort) == (MAPPING_MODEL, 4000, None)
+    # M1 PR 9b: a live run keys document_id like replay does, so recordings replay.
+    assert config.pipeline.document_salt == recordings.EVAL_DOCUMENT_SALT
 
 
 @pytest.mark.parametrize(
@@ -512,9 +514,10 @@ def test_the_reserve_of_a_text_request() -> None:
 def test_the_reserve_of_an_image_request_at_the_highest_tier() -> None:
     from decimal import Decimal
 
-    from app.llm.types import ImagePart, TextPart
+    from app.llm.types import TextPart
+    from tests.llm.helpers import fake_image
 
-    image = ImagePart(data=b"\x89PNG", media_type="image/png")
+    image = fake_image(b"\x89PNG")
     request = _request(MAPPING_MODEL, TextPart("t" * 100), image, image, max_output_tokens=4000)
 
     # 100 tokens of text + 2 x 2,000 per image, at Haiku's long-prompt rates ($0.50 / $2.50).
@@ -789,6 +792,10 @@ def test_record_writes_cassettes_and_run_json_that_replay_to_the_live_score(
     # The marker is really the key the adapter sent, and it is nowhere else.
     assert {r.headers["authorization"] for r in provider.requests} == {f"Bearer {KEY_MARKER}"}
     assert KEY_MARKER not in _every_output(out, err)
+    # Nor the evals' document_id salt (public, but a salt is never written anywhere).
+    salt = recordings.EVAL_DOCUMENT_SALT
+    for form in (salt.decode("ascii"), salt.hex(), salt.hex().upper()):
+        assert form not in _every_output(out, err)
     tree = _tree(run.RECORDINGS_DIR)
     assert [t for t in tree if "/" not in t] == sorted([*RECORDED, "run.json"])
     assert all(len(list((run.RECORDINGS_DIR / n).glob("*.json"))) == 1 for n in RECORDED)
