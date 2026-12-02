@@ -20,6 +20,7 @@ from evals import recordings
 from evals.generate.cases import by_name
 from evals.run import BASELINE_PATH, FIXTURES_DIR, RECORDINGS_DIR, _discover
 
+MIN_CASES = 85  # the first baseline (M1 PR 9)
 _CASSETTE_PATH = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}/[0-9a-f]{64}\.json$")
 # Anything that looks like a key or a machine path must never be in a committed file.
 _FORBIDDEN = ("sk-ant-", "LLM_API_KEY", "/home/", "/Users/", "\\Users\\", "C:\\")
@@ -93,6 +94,9 @@ def test_the_baseline_is_usable_and_matches_the_recordings(
     baselines.check_usable(baseline, case_files.fixture_set_sha256(loaded))
     assert baseline.mode == "replay"
     assert baseline.case_count == len(loaded) == len(by_name())
+    # A floor: shrinking the eval set is an explicit change here, not just a regenerated
+    # registry and baseline (PR 9 `sec` L2).
+    assert baseline.case_count >= MIN_CASES
     assert {p.prompt_version: p.sha256 for p in baseline.prompts} == run_settings.prompts
     assert baseline.models.extraction == run_settings.extraction.model
     assert baseline.models.mapping == run_settings.mapping.model

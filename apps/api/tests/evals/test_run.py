@@ -12,6 +12,7 @@ over a mock transport.
 import itertools
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -1293,6 +1294,30 @@ def test_ci_command_passes_on_the_committed_repo() -> None:
 
     assert proc.stdout.startswith(f"evals: {len(by_name())} case(s) scored (0 private)")
     assert proc.stdout.rstrip().endswith("gate: passed")
+    # The replay equals the committed baseline exactly, not just "no drop": a PR that
+    # lowers baseline.json must also show a matching change in the code (PR 9 `sec` L2).
+    from evals import baseline as baselines
+
+    committed = baselines.load(Path(run.__file__).resolve().parent / "baseline.json")
+    ratios = {
+        "header accuracy": committed.header_accuracy,
+        "line field accuracy": committed.line_field_accuracy,
+        "document_type accuracy": committed.document_type_accuracy,
+        "invented values": committed.invented,
+        "correct nulls": committed.correct_null,
+    }
+    for label, ratio in ratios.items():
+        line = f"({ratio.numerator} / {ratio.denominator})"
+        assert any(
+            r.strip().startswith(label) and r.endswith(line) for r in proc.stdout.splitlines()
+        ), label
+    counts = {
+        "extra lines": committed.lines.extra,
+        "known-gap lines": committed.lines.known_gap,
+        "calls": committed.calls,
+    }
+    for label, value in counts.items():
+        assert re.search(rf"^  {re.escape(label)} +{value}\b", proc.stdout, re.MULTILINE), label
 
 
 def test_help_through_the_entry_point_exits_usage() -> None:

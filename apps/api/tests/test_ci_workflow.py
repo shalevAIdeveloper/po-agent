@@ -120,6 +120,30 @@ def test_ci_ok_excuses_no_job(workflow: str) -> None:
     assert "continue-on-error" not in workflow
 
 
+# The whole job, so an excuse in the shell (`|| true`, `set +e`, an `if:` on the step, a
+# second step) fails here too, also where jq is missing (PR 9 `sec` L1).
+_CI_OK_JOB = r"""    if: always()
+    # Every job must be listed here, or it isn't covered by the required check.
+    needs: [changes, api, web, e2e-auth, db, images, evals]
+    runs-on: ubuntu-latest
+    steps:
+      # No job is excused (the m1/engine evals exception ended with the baseline, M1 PR 9).
+      - name: All jobs succeeded or were skipped
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e '
+            .changes.result == "success"
+            and (to_entries | all(.value.result == "success" or .value.result == "skipped"))
+          ' > /dev/null
+"""
+
+
+def test_ci_ok_job_is_exactly_the_strict_check(workflow: str) -> None:
+    assert workflow.endswith("\n  ci-ok:\n" + _CI_OK_JOB)
+
+
 _ALL_GREEN = {"changes": "success", "api": "success", "web": "skipped", "evals": "success"}
 
 

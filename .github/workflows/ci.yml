@@ -4,8 +4,8 @@ on:
     # m1/engine: temporary M1 integration branch (docs/plans/m1.md), deleted after it
     # merges into dev. No push trigger for it: nothing deploys from it.
     # `edited` re-runs CI when a PR's base changes (m1/engine -> dev, also automatic when
-    # m1/engine is deleted), so a ci-ok computed under the m1/engine evals exception never
-    # stays attached to a PR into dev (sec H1).
+    # m1/engine is deleted), so a ci-ok computed for one base never stays attached to a PR
+    # into another (sec H1; the path filters diff against the base).
     types: [opened, synchronize, reopened, edited]
     branches: [dev, main, m1/engine]
   push:
