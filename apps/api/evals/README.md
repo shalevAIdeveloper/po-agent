@@ -535,13 +535,20 @@ the fixture set hash (every case's name and the SHA-256 of its `source.*`, `expe
 and `meta.json`), the case count, the UTC time, the mode, the headline numerators and
 denominators, the line counts (expected, matched, extra, known gap), the invented and
 correct-null ratios, failed cases, calls, latency and cost. No rate, no value, no case
-name, no private case. **PR 9 commits it**: its existence ends the `m1/engine` evals
-exception.
+name, no private case. **Committed by PR 9** (from the recordings of the owner's
+`evals-live` run 46864838003, 2026-12-02); CI gates every PR against it.
 
 `--fail-on-regression` fails (40) when a headline metric drops by more than 0.5 percentage
 points, or the invented count or the extra line count rises. When only `expected.json` /
 `meta.json` change and the recordings still match, `--replay --write-baseline` produces the
 new baseline, reviewed in the PR diff (Q-PR7-11); a prompt or model change needs a live run.
+
+**Re-recording** (a prompt, schema, model or request change; owner decision Q-PR9-9): delete
+`recordings/` and record **all** committed cases in one `evals-live` run with `record` set
+(the workflow refuses a checkout that already has `recordings/`), then commit the artifact
+unedited and write the new baseline with `--replay --write-baseline`. Partial re-recording
+is not done: one `run.json` describes every cassette. The PR's branch is added to the `evals`
+environment's branch policy for that run only and removed after the merge.
 
 ## Exit codes
 The runner never passes silently (owner rule, M1 PR 0b): **0 only after a scored replay**
@@ -580,10 +587,10 @@ The `evals` job (`.github/workflows/ci.yml`) runs on pull requests that touch
 `apps/api/uv.lock` or `.github/workflows/**`. The workflows path is G2 (M1 PR 8). The
 dependency files are Q-PR8-7: a parser bump can change the request text, and with it every
 recorded fingerprint. The job uses no secrets, no variables and no network, and runs exactly
-`uv run python -m evals.run --replay --fail-on-regression`. It stays in `ci-ok`. Only on PRs
-into `m1/engine`, and only until `baseline.json` exists, does `ci-ok` accept its failure.
-A PR into `dev` uses `dev`'s own `ci.yml` until the final `m1/engine → dev` PR, so G2 adds no
-red state there.
+`uv run python -m evals.run --replay --fail-on-regression`. It stays in `ci-ok`, and no job
+is excused: the temporary `m1/engine` exception (a failed `evals` accepted until
+`baseline.json` existed) ended with PR 9. A PR into `dev` uses `dev`'s own `ci.yml` until the
+final `m1/engine → dev` PR brings this one.
 
 **`evals-live`** (`.github/workflows/evals-live.yml`, M1 PR 8) is the live run in GitHub
 Actions. It is the only place there that uses an LLM key, it is not a PR check, and it is
@@ -624,6 +631,10 @@ approve the deployment:
 1. Note the run's commit SHA (the run page shows it) and run
    `git fetch origin; git diff dev..<sha> -- .github apps/api`.
    Approve only if the diff is empty or you have reviewed every line of it.
+   For a branch based on `m1/engine` (whose engine code isn't on `dev` yet), compare with
+   `m1/engine` instead: `git merge-base --is-ancestor origin/m1/engine <sha>` must exit 0,
+   and `git diff origin/m1/engine <sha> -- .github apps/api` must be empty or every line of
+   it reviewed (M1 PR 9, D4). This variant ends when `m1/engine` is deleted.
 2. Keep the key's Anthropic workspace spend cap low (M1-COST: $20 a month), so a run can't
    spend more than that whatever the code does.
 3. After a recording session, revoke the key in the Anthropic console and put a new one in
