@@ -1,0 +1,14 @@
+{
+  "cassette_version": 1,
+  "fingerprint": "16588caf62c33b71fc773605d535262ddc51109d8d1e15268beab1f715461201",
+  "prompt_version": "map_columns/v1",
+  "schema_version": "column_mapping.v1",
+  "provider": "anthropic",
+  "model": "claude-haiku-5-5",
+  "raw_output": "{\"schema_version\":\"column_mapping.v1\",\"document_type\":\"purchase_order\",\"first_data_row\":3,\"columns\":[{\"column\":\"A\",\"field\":\"line_no\"},{\"column\":\"B\",\"field\":\"customer_part_number\"},{\"column\":\"C\",\"field\":\"description\"},{\"column\":\"D\",\"field\":\"qty\"},{\"column\":\"E\",\"field\":\"uom\"},{\"column\":\"F\",\"field\":\"unit_price\"},{\"column\":\"G\",\"field\":\"extended_price\"}],\"header_values\":[{\"field\":\"customer_po_number\",\"row\":1,\"column\":\"A\",\"value\":\"SGA-1077\"},{\"field\":\"order_total\",\"row\":62,\"column\":\"G\",\"value\":\"29006.32\"}],\"addresses\":[],\"footer_rows\":[62],\"confidence\":0.85}",
+  "stop_reason": "end_turn",
+  "provider_request_id": "req_011ChcnKA97RvHRKRt9fxTpN",
+  "latency_ms": 3475,
+  "input_tokens": 6935,
+  "output_tokens": 769
+}

@@ -1,0 +1,17 @@
+{
+  "recordings_version": 1,
+  "prompts": {
+    "extract_po/v1": "605c788c23ff50762a16e720be3d6d80a0ecead332805a9b1942818bcb90f67c",
+    "map_columns/v1": "febaeb06ff5b7633272473bf21ad4dd6edcc527581afa5fce897bcdb679afe46"
+  },
+  "extraction": {
+    "model": "claude-sonnet-5-5",
+    "max_output_tokens": 16000,
+    "effort": "medium"
+  },
+  "mapping": {
+    "model": "claude-haiku-5-5",
+    "max_output_tokens": 4000,
+    "effort": null
+  }
+}

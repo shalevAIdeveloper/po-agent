@@ -1,0 +1,14 @@
+{
+  "cassette_version": 1,
+  "fingerprint": "d9bab296a27692a01cad9a44531f92c6ecf5ba88fe0e8d5e4079a8cebcdda0b9",
+  "prompt_version": "map_columns/v1",
+  "schema_version": "column_mapping.v1",
+  "provider": "anthropic",
+  "model": "claude-haiku-5-5",
+  "raw_output": "{\"schema_version\":\"column_mapping.v1\",\"document_type\":\"purchase_order\",\"first_data_row\":5,\"columns\":[{\"column\":\"A\",\"field\":\"line_no\"},{\"column\":\"B\",\"field\":\"customer_part_number\"},{\"column\":\"C\",\"field\":\"description\"},{\"column\":\"D\",\"field\":\"qty\"},{\"column\":\"E\",\"field\":\"uom\"},{\"column\":\"F\",\"field\":\"unit_price\"},{\"column\":\"G\",\"field\":\"extended_price\"}],\"header_values\":[{\"field\":\"customer_po_number\",\"row\":1,\"column\":\"B\",\"value\":\"JHC-118390\"},{\"field\":\"customer_name\",\"row\":2,\"column\":\"B\",\"value\":\"Juniperdell Clinics\"}],\"addresses\":[],\"footer_rows\":[10],\"confidence\":0.9}",
+  "stop_reason": "end_turn",
+  "provider_request_id": "req_011Chcmf9QtoBQaYog665Nqf",
+  "latency_ms": 2413,
+  "input_tokens": 3511,
+  "output_tokens": 487
+}

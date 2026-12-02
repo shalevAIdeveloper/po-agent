@@ -1,0 +1,14 @@
+{
+  "cassette_version": 1,
+  "fingerprint": "5af8af61b5db09fc44f154e273c1969a66c401f8517c72a0d4d11cd4c6636551",
+  "prompt_version": "map_columns/v1",
+  "schema_version": "column_mapping.v1",
+  "provider": "anthropic",
+  "model": "claude-haiku-5-5",
+  "raw_output": "{\"schema_version\":\"column_mapping.v1\",\"document_type\":\"purchase_order\",\"first_data_row\":4,\"columns\":[{\"column\":\"A\",\"field\":\"customer_part_number\"},{\"column\":\"B\",\"field\":\"description\"},{\"column\":\"C\",\"field\":\"uom\"}],\"header_values\":[{\"field\":\"customer_po_number\",\"row\":1,\"column\":\"A\",\"value\":\"4500012433\"},{\"field\":\"notes\",\"row\":2,\"column\":\"A\",\"value\":\"Quantities and prices per blanket agreement BA-3108\"}],\"addresses\":[],\"footer_rows\":[],\"confidence\":0.6}",
+  "stop_reason": "end_turn",
+  "provider_request_id": "req_011ChcnHBCoNkYRVCQ4yAMHk",
+  "latency_ms": 4356,
+  "input_tokens": 3368,
+  "output_tokens": 761
+}

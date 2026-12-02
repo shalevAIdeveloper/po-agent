@@ -89,8 +89,9 @@ def test_m1_engine_gets_pull_request_ci_but_no_push_trigger(workflow: str) -> No
 
 
 def test_base_branch_change_re_runs_ci(workflow: str) -> None:
-    # sec H1: a ci-ok computed for a PR into m1/engine (evals exception on) must not stay
-    # attached when the PR is retargeted to dev; `edited` fires on a base change.
+    # sec H1: a ci-ok computed for one base must not stay attached when the PR is
+    # retargeted; `edited` fires on a base change. Kept after the m1/engine evals exception
+    # ended (PR 9): the path filters still depend on the base.
     block = workflow.split("\non:\n", 1)[1].split("\n  push:\n", 1)[0]
     types = re.search(r"^    types: \[([^\]]+)\]$", block, re.MULTILINE)
 
@@ -98,31 +99,49 @@ def test_base_branch_change_re_runs_ci(workflow: str) -> None:
     assert "edited" in {t.strip() for t in types.group(1).split(",")}
 
 
-def test_evals_exception_is_limited_to_m1_engine_before_the_baseline(workflow: str) -> None:
-    ci_ok = _ci_ok_job(workflow)
-    flag = re.findall(r"^\s+EVALS_MAY_FAIL: (.+)$", ci_ok, re.MULTILINE)
-
-    assert flag == [
-        "${{ github.event_name == 'pull_request' && github.base_ref == 'm1/engine' "
-        "&& needs.changes.outputs.evals_baseline == 'false' }}"
-    ]
-    assert "evals_baseline: ${{ steps.baseline.outputs.exists }}" in workflow
-    changes_job = workflow.split("\n  changes:\n", 1)[1].split("\n  api:\n", 1)[0]
-    assert (
-        "      - id: baseline\n"
-        "        run: |\n"
-        '          if [ -f apps/api/evals/baseline.json ]; then echo "exists=true"; '
-        'else echo "exists=false"; fi >> "$GITHUB_OUTPUT"\n'
-    ) in changes_job
-    assert "continue-on-error" not in changes_job
-    # Expressions compare case-insensitively; the shell re-checks the base ref exactly.
-    assert (
-        'if [ "$GITHUB_BASE_REF" != "m1/engine" ]; then export EVALS_MAY_FAIL=false; fi'
-    ) in ci_ok
-    # The exception names evals, a failure only, and the flag; nothing else may be excused.
+def test_ci_ok_excuses_no_job(workflow: str) -> None:
+    # The m1/engine evals exception ended when PR 9 committed the baseline: nothing in
+    # ci.yml may excuse a job again, and ci-ok's verdict reads no env or base ref.
+    for gone in (
+        "EVALS_MAY_FAIL",
+        "evals_baseline",
+        "id: baseline",
+        "baseline.json",
+        "GITHUB_BASE_REF",
+        "base_ref",
+    ):
+        assert gone not in workflow, gone
     program = _ci_ok_jq_program(workflow)
-    assert program.count("env.EVALS_MAY_FAIL") == 1
-    assert '.key == "evals" and .value.result == "failure"' in program
+    assert "env." not in program
+    assert "evals" not in program
+    assert " or " not in program.replace(
+        '.value.result == "success" or .value.result == "skipped"', ""
+    )
+    assert "continue-on-error" not in workflow
+
+
+# The whole job, so an excuse in the shell (`|| true`, `set +e`, an `if:` on the step, a
+# second step) fails here too, also where jq is missing (PR 9 `sec` L1).
+_CI_OK_JOB = r"""    if: always()
+    # Every job must be listed here, or it isn't covered by the required check.
+    needs: [changes, api, web, e2e-auth, db, images, evals]
+    runs-on: ubuntu-latest
+    steps:
+      # No job is excused (the m1/engine evals exception ended with the baseline, M1 PR 9).
+      - name: All jobs succeeded or were skipped
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e '
+            .changes.result == "success"
+            and (to_entries | all(.value.result == "success" or .value.result == "skipped"))
+          ' > /dev/null
+"""
+
+
+def test_ci_ok_job_is_exactly_the_strict_check(workflow: str) -> None:
+    assert workflow.endswith("\n  ci-ok:\n" + _CI_OK_JOB)
 
 
 _ALL_GREEN = {"changes": "success", "api": "success", "web": "skipped", "evals": "success"}
@@ -134,35 +153,36 @@ _ALL_GREEN = {"changes": "success", "api": "success", "web": "skipped", "evals":
     reason="jq not installed locally (CI runners have it)",
 )
 @pytest.mark.parametrize(
-    ("results", "may_fail", "passes"),
+    ("results", "passes"),
     [
-        (_ALL_GREEN, "false", True),
-        ({**_ALL_GREEN, "evals": "failure"}, "false", False),  # dev/main, or baseline exists
-        ({**_ALL_GREEN, "evals": "failure"}, "true", True),  # m1/engine before PR 9
-        ({**_ALL_GREEN, "evals": "cancelled"}, "true", False),
-        ({**_ALL_GREEN, "api": "failure"}, "true", False),  # only evals is excused
-        ({**_ALL_GREEN, "changes": "failure"}, "true", False),
-        ({**_ALL_GREEN, "changes": "skipped"}, "true", False),
-        ({k: v for k, v in _ALL_GREEN.items() if k != "changes"}, "true", False),
-        ({**_ALL_GREEN, "evals": "failure", "api": "failure"}, "true", False),
-        ({**_ALL_GREEN, "evals": "failure", "db": "failure"}, "true", False),
-        ({**_ALL_GREEN, "evals": "failure"}, "", False),  # flag must be exactly "true"
-        ({**_ALL_GREEN, "evals": "failure"}, "True", False),
-        ({**_ALL_GREEN, "evals": "skipped"}, "true", True),
+        (_ALL_GREEN, True),
+        ({**_ALL_GREEN, "evals": "skipped"}, True),
+        ({**_ALL_GREEN, "evals": "failure"}, False),  # no exception any more (PR 9)
+        ({**_ALL_GREEN, "evals": "cancelled"}, False),
+        ({**_ALL_GREEN, "api": "failure"}, False),
+        ({**_ALL_GREEN, "db": "failure"}, False),
+        ({**_ALL_GREEN, "changes": "failure"}, False),
+        ({**_ALL_GREEN, "changes": "skipped"}, False),
+        ({k: v for k, v in _ALL_GREEN.items() if k != "changes"}, False),
     ],
 )
+@pytest.mark.parametrize("old_flag", [None, "true"])
 def test_ci_ok_verdicts(
-    workflow: str, results: dict[str, str], may_fail: str, passes: bool
+    workflow: str, results: dict[str, str], passes: bool, old_flag: str | None
 ) -> None:
+    # `old_flag`: the removed exception's variable set in the env must change nothing.
     needs = json.dumps({job: {"result": result} for job, result in results.items()})
     jq = shutil.which("jq")
     assert jq
+    env = {k: v for k, v in os.environ.items() if k != "EVALS_MAY_FAIL"}
+    if old_flag is not None:
+        env["EVALS_MAY_FAIL"] = old_flag
     proc = subprocess.run(  # noqa: S603 - fixed jq binary, program from our own workflow
         [jq, "-e", _ci_ok_jq_program(workflow)],
         input=needs,
         capture_output=True,
         text=True,
-        env={**os.environ, "EVALS_MAY_FAIL": may_fail},
+        env=env,
         check=False,
     )
 

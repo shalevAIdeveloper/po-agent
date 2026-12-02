@@ -1,0 +1,14 @@
+{
+  "cassette_version": 1,
+  "fingerprint": "de597ab3ec74798ffe42171d75e4cf44a84b2d124deaf4e8dac3e29fb5d4b239",
+  "prompt_version": "map_columns/v1",
+  "schema_version": "column_mapping.v1",
+  "provider": "anthropic",
+  "model": "claude-haiku-5-5",
+  "raw_output": "{\"schema_version\":\"column_mapping.v1\",\"document_type\":\"not_a_po\",\"first_data_row\":null,\"columns\":[],\"header_values\":[],\"addresses\":[],\"footer_rows\":[],\"confidence\":0.9}",
+  "stop_reason": "end_turn",
+  "provider_request_id": "req_011ChcnGAtBJhF89DPpETwKV",
+  "latency_ms": 2530,
+  "input_tokens": 3652,
+  "output_tokens": 327
+}
