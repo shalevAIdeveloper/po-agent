@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Final, Literal
@@ -14,7 +15,11 @@ ImageMediaType = Literal["image/png", "image/jpeg", "image/gif", "image/webp"]
 # results (with usage and cost), not exceptions, so every paid call can be recorded.
 Outcome = Literal["ok", "invalid_output", "refusal", "truncated"]
 
-FINGERPRINT_VERSION: Final = 1
+# 2 (M1 PR 9b): an image is keyed by its decoded content (`ImagePart.content_key`), not
+# the SHA-256 of its encoded bytes, which differ by platform for the same pixels.
+FINGERPRINT_VERSION: Final = 2
+_SHA256_HEX: Final = re.compile(r"[0-9a-f]{64}")
+_MODE: Final = re.compile(r"[A-Za-z0-9;]{1,16}")  # a Pillow mode name, e.g. RGB, L, I;16
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,8 +29,45 @@ class TextPart:
 
 @dataclass(frozen=True, slots=True)
 class ImagePart:
+    """Image bytes sent as they are, plus what identifies them: the decoded content.
+
+    `mode`, `width`, `height` and `pixels_sha256` (SHA-256 of the decoded pixel bytes) are
+    computed once where the image is encoded (`app.extraction.inputs.image.image_part`, in
+    the parse child) and carried with it. PNG/JPEG encoders differ by platform (zlib
+    version), so the same page gives other bytes on Windows and Linux but the same pixels.
+
+    The identity must come from `image_part` (or, in the parent, from the checked wire
+    reply in `wire.py`): never build one elsewhere in `app/`, an identity that matches
+    nothing would key replay and `document_id` wrongly. Enforced by
+    `tests/test_image_part_construction.py`.
+    """
+
     data: bytes = field(repr=False)
     media_type: ImageMediaType
+    mode: str
+    width: int
+    height: int
+    pixels_sha256: str
+
+    def __post_init__(self) -> None:
+        # Messages name the field, never a value (the part holds document content).
+        if not (isinstance(self.mode, str) and _MODE.fullmatch(self.mode)):
+            raise ValueError("image part: bad mode")
+        for size in (self.width, self.height):
+            if type(size) is not int or size <= 0:
+                raise ValueError("image part: bad size")
+        if not (isinstance(self.pixels_sha256, str) and _SHA256_HEX.fullmatch(self.pixels_sha256)):
+            raise ValueError("image part: bad pixels_sha256")
+
+    def content_key(self) -> dict[str, str | int]:
+        """What identifies the image in a fingerprint and a document id (one place)."""
+        return {
+            "media_type": self.media_type,
+            "mode": self.mode,
+            "width": self.width,
+            "height": self.height,
+            "pixels_sha256": self.pixels_sha256,
+        }
 
 
 ContentPart = TextPart | ImagePart
@@ -47,13 +89,12 @@ class StructuredRequest[T: BaseModel]:
 
     def fingerprint(self) -> str:
         """Stable key of everything that decides the output (replay cassettes, PR 7)."""
-        parts: list[dict[str, str]] = []
+        parts: list[dict[str, str | int]] = []
         for part in self.content:
             if isinstance(part, TextPart):
                 parts.append({"type": "text", "text": part.text})
             else:
-                digest = hashlib.sha256(part.data).hexdigest()
-                parts.append({"type": "image", "media_type": part.media_type, "sha256": digest})
+                parts.append({"type": "image", **part.content_key()})
         # The schema itself, not only its version label: an edit without a version bump
         # must not replay old answers (`sec` L5).
         schema = json.dumps(

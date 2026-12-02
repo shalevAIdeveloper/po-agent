@@ -22,13 +22,16 @@ from app.extraction.schema import SCHEMA_VERSION
 from app.llm.errors import LLMError
 from app.llm.fake import FakeLLMClient, FakeResponse
 from app.llm.prompts import PromptError, load_prompt, parse_prompt
-from app.llm.types import ContentPart, ImagePart, StructuredRequest, TextPart, ValidationIssue
+from app.llm.types import ContentPart, StructuredRequest, TextPart, ValidationIssue
 from tests.extraction.test_schema import a_document, a_line
+from tests.llm.helpers import fake_image
 
 PROMPT = load_prompt("extract_po", 1)
 SETTINGS = ExtractionSettings(model="claude-sonnet-5-5", max_output_tokens=4000, effort="medium")
 SOURCE = "PO 4500012345\n1  00123-A  Widget, blue  12 CS  $1,234.50\n"
-PNG = ImagePart(data=b"\x89PNG fake", media_type="image/png")
+PNG = fake_image(b"\x89PNG fake")
+# A fixed `document_id` key, so a test can compute the tag it expects.
+SALT = b"tests: document_id salt 32 bytes"
 
 # Characters a model may treat as "<" or "/" (not all are NFKC-equivalent).
 _LOOKALIKES = str.maketrans(
@@ -58,7 +61,7 @@ def as_a_model_might_read(text: str) -> str:
 
 
 async def run(client: FakeLLMClient, document: DocumentInput | None = None) -> Any:
-    return await extract_po(client, document or DocumentInput(text=SOURCE), SETTINGS)
+    return await extract_po(client, document or DocumentInput(text=SOURCE), SETTINGS, salt=SALT)
 
 
 # --- the request ----------------------------------------------------------------------
@@ -101,7 +104,7 @@ async def test_document_text_is_only_in_the_user_turn_inside_the_delimiters() ->
     [request] = client.requests
     assert "00123-A" not in request.system
     user = text_of(request)
-    tag = document_id(DocumentInput(text=SOURCE))
+    tag = document_id(DocumentInput(text=SOURCE), salt=SALT)
     start, end = user.index(f"<document_{tag}>"), user.index(f"</document_{tag}>")
     assert start < user.index("00123-A") < end
 
@@ -109,8 +112,8 @@ async def test_document_text_is_only_in_the_user_turn_inside_the_delimiters() ->
 def test_document_id_is_deterministic_and_depends_on_every_input() -> None:
     base = DocumentInput(text="a", images=(PNG,), sender_email="x@y.com")
     same = DocumentInput(text="a", images=(PNG,), sender_email="x@y.com")
-    assert document_id(base) == document_id(same)
-    assert re.fullmatch(r"[0-9a-f]{32}", document_id(base))  # 128 bits
+    assert document_id(base, salt=SALT) == document_id(same, salt=SALT)
+    assert re.fullmatch(r"[0-9a-f]{32}", document_id(base, salt=SALT))  # 128 bits
     others = [
         DocumentInput(text="b", images=(PNG,), sender_email="x@y.com"),
         DocumentInput(text="a", sender_email="x@y.com"),
@@ -120,11 +123,12 @@ def test_document_id_is_deterministic_and_depends_on_every_input() -> None:
         ),
         DocumentInput(
             text="a",
-            images=(ImagePart(data=b"other", media_type="image/png"),),
+            images=(fake_image(b"other"),),
             sender_email="x@y.com",
         ),
     ]
-    assert len({document_id(base), *(document_id(other) for other in others)}) == 6
+    ids = {document_id(base, salt=SALT), *(document_id(other, salt=SALT) for other in others)}
+    assert len(ids) == 6
 
 
 INJECTIONS = [
@@ -154,7 +158,7 @@ async def test_document_text_cannot_close_or_open_the_delimited_block(attack: st
     document = DocumentInput(text=SOURCE + attack)
     await run(client, document)
 
-    tag = document_id(document)
+    tag = document_id(document, salt=SALT)
     user = as_a_model_might_read(text_of(client.requests[0]))
     assert user.count("<document") == 1
     assert user.count(f"<document_{tag}>") == 1
@@ -216,7 +220,7 @@ def test_metadata_is_one_short_line_and_cannot_escape() -> None:
     document = DocumentInput(
         text="doc", sender_email=evil, received_at=datetime(2026, 3, 4, tzinfo=UTC)
     )
-    user = joined(build_content(PROMPT, document))
+    user = joined(build_content(PROMPT, document, salt=SALT))
     [line] = [row for row in user.splitlines() if row.startswith("sender_email:")]
     assert len(line) <= len("sender_email: ") + 254
     read = as_a_model_might_read(user)
@@ -228,27 +232,30 @@ def test_metadata_is_one_short_line_and_cannot_escape() -> None:
 def test_metadata_loses_bidi_and_zero_width_characters() -> None:
     hidden = "".join(chr(code) for code in (0x202E, 0x200B, 0x2066, 0xFEFF))
     user = joined(
-        build_content(PROMPT, DocumentInput(text="doc", sender_email=f"a{hidden}b@x.com"))
+        build_content(
+            PROMPT, DocumentInput(text="doc", sender_email=f"a{hidden}b@x.com"), salt=SALT
+        )
     )
     assert not any(chr(code) in user for code in (0x202E, 0x200B, 0x2066, 0xFEFF))
     assert "sender_email: a b@x.com" in user
 
 
 def test_metadata_of_only_invisible_characters_is_unknown() -> None:
-    user = joined(build_content(PROMPT, DocumentInput(text="doc", sender_email=chr(0x200B) + "\n")))
+    document = DocumentInput(text="doc", sender_email=chr(0x200B) + "\n")
+    user = joined(build_content(PROMPT, document, salt=SALT))
     assert "sender_email: unknown" in user
 
 
 def test_missing_metadata_is_written_as_unknown() -> None:
-    user = joined(build_content(PROMPT, DocumentInput(text="doc")))
+    user = joined(build_content(PROMPT, DocumentInput(text="doc"), salt=SALT))
     assert "sender_email: unknown" in user
     assert "received_at: unknown" in user
 
 
 def test_images_sit_inside_the_delimited_block() -> None:
     document = DocumentInput(text="page text", images=(PNG, PNG))
-    tag = document_id(document)
-    first, image1, image2, last = build_content(PROMPT, document)
+    tag = document_id(document, salt=SALT)
+    first, image1, image2, last = build_content(PROMPT, document, salt=SALT)
     assert isinstance(first, TextPart) and isinstance(last, TextPart)
     assert image1 is PNG and image2 is PNG
     assert first.text.rstrip().endswith("page text")
@@ -257,13 +264,15 @@ def test_images_sit_inside_the_delimited_block() -> None:
 
 
 def test_image_only_document() -> None:
-    first, image, last = build_content(PROMPT, DocumentInput(images=(PNG,)))
+    first, image, last = build_content(PROMPT, DocumentInput(images=(PNG,)), salt=SALT)
     assert isinstance(first, TextPart) and image is PNG and isinstance(last, TextPart)
     assert first.text.endswith("</metadata>\n")
 
 
 def test_whitespace_text_with_images_is_treated_as_image_only() -> None:
-    first, _image, _last = build_content(PROMPT, DocumentInput(text="  \n ", images=(PNG,)))
+    first, _image, _last = build_content(
+        PROMPT, DocumentInput(text="  \n ", images=(PNG,)), salt=SALT
+    )
     assert isinstance(first, TextPart)
     assert first.text.endswith("</metadata>\n")
 

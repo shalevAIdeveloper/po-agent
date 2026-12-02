@@ -19,6 +19,7 @@ from app.extraction.inputs.limits import (
 from app.extraction.inputs.table import SheetTable, TableRow
 from app.extraction.inputs.wire import MAX_HEADER_BYTES, WireError, decode, encode
 from tests.extraction.inputs.sheets import Sheet, make_xlsx, sheet_xml, text_rows
+from tests.extraction.inputs.test_wire import image_spec
 
 
 def frame(header: dict[str, Any]) -> bytes:
@@ -41,7 +42,7 @@ def table(**changes: Any) -> dict[str, Any]:
 
 def header(warnings: list[str] | None = None, kind: str = "xlsx", **changes: Any) -> dict[str, Any]:
     value: dict[str, Any] = {
-        "v": 2,
+        "v": 3,
         "status": "ok",
         "kind": kind,
         "text": None,
@@ -113,7 +114,7 @@ def test_the_largest_table_fits_in_the_header() -> None:
         header(table=None),  # a spreadsheet without its table
         header(kind="eml", text="t"),  # a table on another kind
         header(text="t"),
-        header(images=[{"media_type": "image/png", "length": 3}]),
+        header(images=[image_spec()]),
         header(page_count=2),
         header(claimed_from="a@b.example"),
         header(table=[]),
