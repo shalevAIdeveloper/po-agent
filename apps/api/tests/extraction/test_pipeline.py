@@ -2,13 +2,22 @@
 
 import asyncio
 import dataclasses
+import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from app.extraction import pipeline
-from app.extraction.extract import DocumentInput, ExtractionSettings
+from app.extraction.extract import (
+    DocumentInput,
+    ExtractionResult,
+    ExtractionSettings,
+    extract_po,
+)
 from app.extraction.pipeline import PipelineSettings, extract_parsed
+from app.extraction.schema import PurchaseOrderExtraction
+from app.extraction.spreadsheet import extract_spreadsheet
 from app.llm.fake import FakeLLMClient, FakeResponse
 from tests.evals.replay_support import RUN_SETTINGS, oracle_answer
 from tests.evals.support import parsed
@@ -21,9 +30,9 @@ def _spy(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, Any, Any]]:
 
     async def fake_po(
         client: Any, document: DocumentInput, settings: ExtractionSettings, *, salt: Any
-    ) -> str:
+    ) -> SimpleNamespace:
         seen.append(("extract_po", document, (settings, salt)))
-        return "po"
+        return SimpleNamespace(status="failed", extraction=None)
 
     async def fake_sheet(client: Any, table: Any, settings: ExtractionSettings, **kw: Any) -> str:
         seen.append(("extract_spreadsheet", kw["input_warnings"], settings))
@@ -148,3 +157,158 @@ def test_pipeline_settings_need_both_models(models: dict[str, str], detail: str)
         pipeline_settings(Settings(_env_file=None, **models))  # type: ignore[arg-type]
 
     assert (caught.value.code, caught.value.detail) == ("llm_config", detail)
+
+
+# --- D8: an email has no pages (M1 extraction-checks T1) -----------------------------------
+
+
+def _with_pages(name: str, pages: list[int | None]) -> str:
+    """The case's truth as a model answer, each line's `page` set from `pages` (cycled)."""
+    data = json.loads(oracle_answer(name))
+    for index, line in enumerate(data["lines"]):
+        line["page"] = pages[index % len(pages)]
+    return json.dumps(data)
+
+
+def _run(name: str, answers: list[FakeResponse]) -> ExtractionResult:
+    client = FakeLLMClient(answers)
+    return asyncio.run(extract_parsed(client, parsed(name), _SETTINGS))
+
+
+def _run_direct(name: str, answers: list[FakeResponse]) -> ExtractionResult:
+    """`extract_po` / `extract_spreadsheet` without the pipeline's email step."""
+    document = parsed(name)
+    client = FakeLLMClient(answers)
+    if document.table is not None:
+        return asyncio.run(
+            extract_spreadsheet(
+                client, document.table, _SETTINGS.mapping, input_warnings=document.warnings
+            )
+        )
+    return asyncio.run(
+        extract_po(
+            client,
+            document.to_document_input(),
+            _SETTINGS.extraction,
+            salt=_SETTINGS.document_salt,
+        )
+    )
+
+
+def _without_page(result: ExtractionResult) -> dict[str, Any]:
+    assert result.extraction is not None
+    data = result.extraction.model_dump(mode="json")
+    for line in data["lines"]:
+        line.pop("page")
+    return data
+
+
+def test_an_email_extraction_has_no_pages() -> None:
+    name = "eml_plain_inline_table"
+    answer = [FakeResponse(raw_output=_with_pages(name, [1, 3]))]
+
+    result = _run(name, answer)
+    direct = _run_direct(name, answer)
+
+    assert result.status == "extracted" and result.extraction is not None
+    assert direct.extraction is not None
+    assert [line.page for line in direct.extraction.lines][:2] == [1, 3]
+    assert len(result.extraction.lines) >= 2
+    assert all(line.page is None for line in result.extraction.lines)
+    # Every other field, the warnings and the audit trail are unchanged.
+    assert _without_page(result) == _without_page(direct)
+    assert result.warnings == direct.warnings
+    assert result.calls == direct.calls
+    (call,) = result.calls
+    assert call.result.parsed is not None
+    assert [line.page for line in call.result.parsed.lines][:2] == [1, 3]  # the model's answer
+    for attribute in (
+        "status",
+        "error_code",
+        "prompt_version",
+        "prompt_sha256",
+        "grounding_checked",
+        "sources",
+    ):
+        assert getattr(result, attribute) == getattr(direct, attribute), attribute
+
+
+def test_an_email_whose_pages_are_already_null_is_unchanged() -> None:
+    name = "eml_free_text"
+    answer = [FakeResponse(raw_output=_with_pages(name, [None]))]
+
+    assert _run(name, answer) == _run_direct(name, answer)
+
+
+@pytest.mark.parametrize(
+    ("name", "pages"),
+    [
+        ("pdf_grid_basic", [2]),
+        ("pdf_multipage_continued", [1, 2]),
+        ("scan_png_screenshot", [1]),
+        ("scan_jpg_phone_photo", [1]),
+    ],
+)
+def test_other_documents_keep_their_pages(
+    name: str, pages: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    answer = FakeResponse(raw_output=_with_pages(name, pages))
+    kept: list[ExtractionResult] = []
+    real = pipeline.extract_po
+
+    async def spy(*args: Any, **kwargs: Any) -> ExtractionResult:
+        kept.append(await real(*args, **kwargs))
+        return kept[-1]
+
+    monkeypatch.setattr(pipeline, "extract_po", spy)
+
+    result = _run(name, [answer])
+
+    assert result is kept[0]  # the same object: nothing is rebuilt
+    assert result.extraction is not None
+    assert [line.page for line in result.extraction.lines][: len(pages)] == pages
+
+
+def test_a_sheet_is_unchanged() -> None:
+    name = "csv_semicolon_delimiter"
+    answer = [FakeResponse(raw_output=oracle_answer(name))]
+
+    result = _run(name, answer)
+
+    assert result == _run_direct(name, answer)
+    assert result.extraction is not None
+    assert all(line.page is None for line in result.extraction.lines)
+
+
+def test_a_failed_email_is_unchanged() -> None:
+    answer = [FakeResponse(raw_output=None, stop_reason="refusal")]
+
+    result = _run("eml_free_text", answer)
+
+    assert result.status == "failed"
+    assert result == _run_direct("eml_free_text", answer)
+
+
+def test_an_email_that_is_not_a_po_is_unchanged() -> None:
+    data = json.loads(oracle_answer("eml_free_text"))
+    data["document_type"] = "not_a_po"
+    data["lines"] = []
+    answer = [FakeResponse(raw_output=json.dumps(data))]
+
+    result = _run("eml_free_text", answer)
+
+    assert result.status == "extracted"
+    assert result == _run_direct("eml_free_text", answer)
+
+
+def test_without_pages_is_idempotent_and_touches_only_page() -> None:
+    data = json.loads(_with_pages("eml_plain_inline_table", [2]))
+    extraction = PurchaseOrderExtraction.model_validate(data)
+
+    once = pipeline.without_pages(extraction)
+
+    assert pipeline.without_pages(once) == once
+    expected = extraction.model_dump(mode="json")
+    for line in expected["lines"]:
+        line["page"] = None
+    assert once.model_dump(mode="json") == expected

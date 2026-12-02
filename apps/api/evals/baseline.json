@@ -18,7 +18,7 @@
   },
   "fixture_set_sha256": "e568bc74cf4a8ab1cb548934f085fc5a3bccb4ac9c4eccd86869be636cbaff94",
   "case_count": 85,
-  "created_at": "2026-12-02T11:20:57Z",
+  "created_at": "2026-12-02T12:49:33Z",
   "mode": "replay",
   "header_accuracy": {
     "numerator": 756,
@@ -39,11 +39,11 @@
     "known_gap": 2
   },
   "invented": {
-    "numerator": 35,
+    "numerator": 6,
     "denominator": 3066
   },
   "correct_null": {
-    "numerator": 3031,
+    "numerator": 3060,
     "denominator": 3066
   },
   "failed_cases": 0,
