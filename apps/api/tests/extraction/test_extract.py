@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from app.extraction import checks as checks_module
 from app.extraction import extract as extract_module
 from app.extraction.extract import (
     DocumentInput,
@@ -440,7 +441,10 @@ async def test_image_only_input_skips_grounding_and_says_so(text: str | None) ->
     answer = output(lines=[a_line(customer_part_number="ZZ-999")])
     client = FakeLLMClient([FakeResponse(answer)])
     result = await run(client, DocumentInput(text=text, images=(PNG,)))
-    assert result.warnings == ()
+    # Not grounded, and marked so (M1 extraction-checks D4).
+    assert [(w.code, w.path) for w in result.warnings] == [
+        ("not_verified_against_source", "document")
+    ]
     assert result.grounding_checked is False
 
 
@@ -451,13 +455,15 @@ async def test_a_grounding_crash_keeps_the_extraction_and_the_billed_calls(
     def boom(*_args: object) -> None:
         raise ArithmeticError("boom")
 
-    monkeypatch.setattr(extract_module, "check_grounding", boom)
+    monkeypatch.setattr(checks_module, "check_grounding", boom)
     client = FakeLLMClient([FakeResponse(output())])
     result = await run(client)
 
     assert result.status == "extracted"
     assert result.grounding_checked is False
-    assert result.warnings == ()
+    assert [(w.code, w.path) for w in result.warnings] == [
+        ("not_verified_against_source", "document")
+    ]
     assert len(result.calls) == 1
 
 

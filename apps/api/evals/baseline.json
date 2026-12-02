@@ -16,9 +16,9 @@
     "extraction": "claude-sonnet-5-5",
     "mapping": "claude-haiku-5-5"
   },
-  "fixture_set_sha256": "e568bc74cf4a8ab1cb548934f085fc5a3bccb4ac9c4eccd86869be636cbaff94",
+  "fixture_set_sha256": "b8873da20433456eed6ac61420c13969297c7aa8191cfab788543f23848d0d3d",
   "case_count": 85,
-  "created_at": "2026-12-02T12:49:33Z",
+  "created_at": "2026-12-02T12:58:57Z",
   "mode": "replay",
   "header_accuracy": {
     "numerator": 756,

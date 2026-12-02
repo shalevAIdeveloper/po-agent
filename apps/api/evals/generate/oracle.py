@@ -1,7 +1,7 @@
 """The correct column mapping of a sheet case, as a `column_mapping.v1` object.
 
 `tests/evals/test_oracle.py` runs PR 5's own code with it (`check_mapping`,
-`build_extraction`, `table_warnings`, grounding): the result must equal `expected.json`
+`build_extraction`, `table_warnings`, the checks): the result must equal `expected.json`
 on every scored field, and the warnings must equal `meta.expected_extraction_warnings`.
 That proves each sheet case's truth is reachable by a perfect mapping model, except for
 the rows a `known_gap` names.

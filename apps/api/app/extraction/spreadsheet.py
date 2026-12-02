@@ -23,9 +23,9 @@ write a value that isn't in some cell.
   are `raw_text` only (the referenced cells, one per line; Q-PR5-3). A header value must
   be whole tokens of its cell (`check_mapping`), and `ExtractionResult.sources` keeps the
   cell (row, column) behind each header fact and address line (`sec` M5).
-- The result is validated against `po_extraction.v1` and grounded against the table's
-  text as a self-check. Failure paths are as for `extract_po`; logs carry codes and
-  counts only.
+- The result is validated against `po_extraction.v1` and checked like `extract_po`'s
+  (`checks.run_checks`), against the table's text: grounding is a self-check. Failure
+  paths are as for `extract_po`; logs carry codes and counts only.
 """
 
 import re
@@ -35,9 +35,21 @@ from typing import Any, Final
 import structlog
 from pydantic import ValidationError
 
-from app.extraction.column_mapping import ColumnMapping, TableIndex, column_letter, map_columns
-from app.extraction.extract import ExtractionResult, ExtractionSettings, ValueSource
-from app.extraction.grounding import ExtractionWarning, WarningDetails, check_grounding
+from app.extraction.checks import run_checks
+from app.extraction.column_mapping import (
+    _TABLE_DELIMITERS,
+    ColumnMapping,
+    TableIndex,
+    column_letter,
+    map_columns,
+)
+from app.extraction.extract import (
+    ExtractionResult,
+    ExtractionSettings,
+    ValueSource,
+    injection_markers,
+)
+from app.extraction.grounding import ExtractionWarning, WarningDetails
 from app.extraction.inputs.errors import InputWarningCode
 from app.extraction.inputs.table import SheetTable, TableRow
 from app.extraction.schema import SCHEMA_VERSION, PurchaseOrderExtraction
@@ -294,6 +306,8 @@ def build_extraction(
 
 
 TABLE_PATH: Final = "table"
+# The mapping sample's own delimiter pattern (`<table` too): what the checks look for.
+TABLE_MARKERS: Final = injection_markers(_TABLE_DELIMITERS)
 
 
 def table_warnings(
@@ -373,13 +387,10 @@ async def extract_spreadsheet(
         else:
             log.error("extraction.spreadsheet_build_failed", error_type=type(error).__name__)
         return failed("schema_validation_failed")
-    grounding_checked = False
-    try:
-        # A self-check: every value comes from a cell, so this should never flag.
-        warnings += check_grounding(extraction, source_text(table))
-        grounding_checked = True
-    except Exception as error:
-        log.warning("extraction.grounding_failed", error_type=type(error).__name__)
+    # Grounding and line grounding are a self-check here: every value comes from a cell,
+    # so they should never flag. Each check is crash-safe: the paid call is kept.
+    checked, grounding_checked = run_checks(extraction, source_text(table), TABLE_MARKERS)
+    warnings += checked
     log.info(
         "extraction.spreadsheet_built",
         line_count=len(extraction.lines),

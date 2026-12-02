@@ -83,6 +83,20 @@ WarningCode = Literal[
     # Rows with data that are not lines (above first_data_row, below the heading row, or
     # footer rows): row numbers and their text, so nothing disappears silently (owner, M4).
     "rows_skipped",
+    # Flag-only checks after the call (`checks.py`, docs/plans/m1-extraction-checks.md),
+    # never with details: a line's raw_text is not in the source text; a qty / price is
+    # printed in the document but not in its own line's raw_text; qty x unit_price
+    # doesn't give extended_price; the lines don't add up to order_total; the source
+    # text couldn't be checked (image-only input, or the grounding check failed); the
+    # text the model read reads like instructions to an automated system; a check
+    # crashed (path `checks.<name>`).
+    "raw_text_not_found",
+    "line_ungrounded",
+    "extended_price_mismatch",
+    "order_total_mismatch",
+    "not_verified_against_source",
+    "suspected_injection",
+    "check_failed",
 ]
 
 # Bounds on details (they are document content: shown to the reviewer, never logged).
@@ -141,7 +155,8 @@ class ExtractionWarning:
     details: WarningDetails | None = None
 
 
-def _fold(text: str) -> str:
+def fold(text: str) -> str:
+    """NFKC, every whitespace character removed, casefolded."""
     return _WHITESPACE_RE.sub("", unicodedata.normalize("NFKC", text)).casefold()
 
 
@@ -155,11 +170,14 @@ def _short_id_pattern(folded_value: str) -> re.Pattern[str]:
     return re.compile(_SHORT_ID_BEFORE + core + _SHORT_ID_AFTER)
 
 
-def _too_long(value: Decimal) -> bool:
+def too_long(value: Decimal) -> bool:
+    """More than MAX_DIGITS digits: never matched, never computed with."""
     return len(value.as_tuple().digits) > MAX_DIGITS
 
 
-def _numbers(text: str) -> set[Decimal]:
+def numbers(text: str) -> set[Decimal]:
+    """Every number printed in `text`, by absolute value (`$` and thousands separators
+    removed, sign ignored); a number of more than MAX_DIGITS digits is left out."""
     found: set[Decimal] = set()
     for token in _NUMBER_RE.findall(unicodedata.normalize("NFKC", text)):
         try:
@@ -168,7 +186,7 @@ def _numbers(text: str) -> set[Decimal]:
             number = Decimal(token.replace(",", "")).copy_abs()
         except InvalidOperation:
             continue
-        if not _too_long(number):
+        if not too_long(number):
             found.add(number)
     return found
 
@@ -176,13 +194,13 @@ def _numbers(text: str) -> set[Decimal]:
 def check_grounding(
     extraction: PurchaseOrderExtraction, source_text: str
 ) -> tuple[ExtractionWarning, ...]:
-    folded = _fold(source_text)
+    folded = fold(source_text)
     normalized = _normalize(source_text)
-    numbers = _numbers(source_text)
+    printed = numbers(source_text)
     warnings: list[ExtractionWarning] = []
 
     def grounded_id(value: str) -> bool:
-        folded_value = _fold(value)
+        folded_value = fold(value)
         if 0 < len(folded_value) <= SHORT_ID_MAX:
             if _WORD_CHAR_RE.search(folded_value) is None:
                 return False
@@ -194,7 +212,7 @@ def check_grounding(
             warnings.append(ExtractionWarning(code="ungrounded", path=path))
 
     def check_number(value: Decimal | None, path: str) -> None:
-        if value is not None and (_too_long(value) or value.copy_abs() not in numbers):
+        if value is not None and (too_long(value) or value.copy_abs() not in printed):
             warnings.append(ExtractionWarning(code="ungrounded", path=path))
 
     header = extraction.header

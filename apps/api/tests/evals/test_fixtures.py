@@ -115,8 +115,21 @@ def test_expected_values_are_grounded_in_the_text(case: Case) -> None:
     warnings = check_grounding(_expected(case), text)
 
     assert [(w.code, w.path) for w in warnings] == [
-        (w.code, w.path) for w in _meta(case).expected_extraction_warnings
+        (w.code, w.path) for w in _meta(case).expected_extraction_warnings if w.code == "ungrounded"
     ]
+
+
+@pytest.mark.parametrize("case", _cases())
+def test_only_an_image_only_case_is_marked_not_verified(case: Case) -> None:
+    # D4/D7: grounding can't run without a text layer, and the meta says so once.
+    marked = [
+        (w.path, w.details)
+        for w in _meta(case).expected_extraction_warnings
+        if w.code == "not_verified_against_source"
+    ]
+    image_only = _parsed(case.name).text is None and case.input_type not in ("xlsx", "csv")
+    assert marked == ([("document", None)] if image_only else [])
+    assert image_only == isinstance(case.document, ScanDoc)
 
 
 def _page_texts(text: str) -> dict[int, str]:
