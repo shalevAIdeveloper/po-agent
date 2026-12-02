@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from app.extraction.checks import check_line_grounding
 from app.extraction.grounding import check_grounding
 from app.extraction.inputs import ParsedDocument
 from app.extraction.schema import PurchaseOrderExtraction, PurchaseOrderHeader
@@ -117,6 +118,23 @@ def test_expected_values_are_grounded_in_the_text(case: Case) -> None:
     assert [(w.code, w.path) for w in warnings] == [
         (w.code, w.path) for w in _meta(case).expected_extraction_warnings if w.code == "ungrounded"
     ]
+
+
+@pytest.mark.parametrize("case", _cases(_texted))
+def test_the_truth_is_grounded_line_by_line(case: Case) -> None:
+    # D2/D7: each truth line's raw_text is in the text and its numbers are printed in it,
+    # so the metas expect no line-grounding warning.
+    text = _text(case.name)
+    assert text is not None
+
+    found = [(w.code, w.path) for w in check_line_grounding(_expected(case), text)]
+
+    assert found == []
+    assert [
+        w
+        for w in _meta(case).expected_extraction_warnings
+        if w.code in ("raw_text_not_found", "line_ungrounded")
+    ] == []
 
 
 @pytest.mark.parametrize("case", _cases())
