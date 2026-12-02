@@ -73,7 +73,7 @@ if TYPE_CHECKING:
 _PACKAGE: Final = Path(__file__).resolve().parent
 FIXTURES_DIR: Final = _PACKAGE / "fixtures"
 RECORDINGS_DIR: Final = _PACKAGE / "recordings"
-# ci.yml's `changes.baseline` step checks this same file (m1/engine evals exception).
+# Committed (M1 PR 9); CI gates every PR against it (`--fail-on-regression`).
 BASELINE_PATH: Final = _PACKAGE / "baseline.json"
 # Gitignored: report files can hold document values (public synthetic cases only).
 REPORTS_DIR: Final = _PACKAGE / "reports"

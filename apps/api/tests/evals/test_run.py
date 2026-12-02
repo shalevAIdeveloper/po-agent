@@ -3,9 +3,10 @@
 Owner rule (M1 PR 0b): never pass silently. Since PR 7 a run exits 0 only after a scored
 replay of every case (and, with --fail-on-regression, a usable baseline and no
 regression), or (PR 8) a scored live run that was confirmed, stayed in budget and, with
---record, replays to the same score. The committed fixtures have no recordings until
-PR 9, so CI stops at 22. Live arms use an injected client (never the provider adapter);
-`tests/evals/test_live.py` drives the real adapter over a mock transport.
+--record, replays to the same score. Since PR 9 the committed fixtures have recordings and
+a baseline, so CI's command exits 0 (and 40 on a regression). Live arms use an injected
+client (never the provider adapter); `tests/evals/test_live.py` drives the real adapter
+over a mock transport.
 """
 
 import itertools
@@ -130,9 +131,7 @@ _META: dict[str, Any] = {
 _COMMITTED_FIXTURE_TESTS = frozenset(
     {
         "test_fixtures_dir_is_the_packages_fixtures",
-        "test_the_committed_fixtures_have_cases_and_no_recordings_yet",
-        "test_running_as_a_module_exits_non_zero",
-        "test_ci_command_exits_missing_recordings",
+        "test_the_committed_fixtures_have_cases_and_recordings",
     }
 )
 
@@ -265,7 +264,7 @@ def test_module_paths_point_into_the_evals_package() -> None:
     source = (package / "run.py").read_text(encoding="utf-8")
     assert 'FIXTURES_DIR: Final = _PACKAGE / "fixtures"' in source
     assert 'RECORDINGS_DIR: Final = _PACKAGE / "recordings"' in source
-    # ci.yml's `baseline` step checks this exact file; the two must agree.
+    # The committed baseline (PR 9) is this exact file.
     assert 'BASELINE_PATH: Final = _PACKAGE / "baseline.json"' in source
     assert package == Path(__file__).resolve().parents[2] / "evals"
 
@@ -635,23 +634,20 @@ def _committed_cases() -> list[str]:
     )
 
 
-def _committed_line() -> str:
-    names = _committed_cases()
-    return f"evals: {len(names)} case(s) without a recording: {', '.join(names)}\n"
-
-
-def test_the_committed_fixtures_have_cases_and_no_recordings_yet(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    # PR 6 handover (docs/plans/m1.md): the committed fixtures are the generator's
-    # registry, every case is valid, and with no recording (PR 9) CI stops at 22.
+def test_the_committed_fixtures_have_cases_and_recordings() -> None:
+    # PR 6 handover, PR 9: the committed fixtures are the generator's registry, each has a
+    # recording folder, and run.json was recorded with the pinned (= loaded) prompts. Fast:
+    # no replay (the real command runs in test_ci_command_passes_on_the_committed_repo).
+    from evals import recordings
     from evals.generate.cases import by_name
 
     assert _committed_cases() == sorted(by_name())
-    code, err = _main(capsys, "--replay", "--fail-on-regression")
-
-    assert code == run.EXIT_MISSING_RECORDINGS
-    assert err == _committed_line()
+    real = Path(run.__file__).resolve().parent / "recordings"  # RECORDINGS_DIR is patched
+    folders = sorted(p.name for p in real.iterdir() if p.is_dir())
+    assert folders == _committed_cases()
+    settings = recordings.read_run(real)
+    assert settings is not None
+    assert settings.prompts == recordings.RECORDING_PROMPTS == recordings.current_prompts()
 
 
 def test_private_fixtures_are_skipped_by_default(
@@ -1241,26 +1237,38 @@ def test_only_a_scored_run_that_passes_returns_zero(
     assert passed > 0
 
 
-def test_running_as_a_module_exits_non_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("code", [0, run.EXIT_REGRESSION])
+def test_running_as_a_module_exits_with_mains_code(
+    monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    # The wiring only: run_cli exits with whatever main returns (the real replay is
+    # test_ci_command_passes_on_the_committed_repo).
+    seen: list[object] = []
+
+    def fake_main(argv: object = None) -> int:
+        seen.append(argv)
+        return code
+
     monkeypatch.setattr(sys, "argv", ["evals.run", "--replay", "--fail-on-regression"])
+    monkeypatch.setattr(run, "main", fake_main)
 
     with pytest.raises(SystemExit) as exc:
         run.run_cli()
 
-    assert exc.value.code == run.EXIT_MISSING_RECORDINGS
+    assert exc.value.code == code
+    assert len(seen) == 1
 
 
 # --- the real entry point, exactly as CI runs it (sec M1) ----------------------------------
 
 
-def _entry_point(*argv: str) -> subprocess.CompletedProcess[str]:
-    # CI: `uv run python -m evals.run ...` in apps/api, no -I, no LLM_API_KEY. The real
-    # recordings directory doesn't exist until PR 9, so the committed fixtures stop at
-    # "missing recordings" (22), before the baseline check (asserted here, from the source
-    # path: RECORDINGS_DIR itself is patched per test).
-    assert not (Path(run.__file__).resolve().parent / "recordings").exists(), (
-        "PR 9 must replace this test: recordings exist now"
-    )
+# A full replay of the committed cases: 163 s measured on the owner's Windows machine
+# (one parse child per case), under the 3 min of owner decision Q-PR9-6; headroom above it.
+_FULL_REPLAY_TIMEOUT_S = 420
+
+
+def _entry_point(*argv: str, timeout: float = 50) -> subprocess.CompletedProcess[str]:
+    # CI: `uv run python -m evals.run ...` in apps/api, no -I, no LLM_API_KEY.
     env = {k: v for k, v in os.environ.items() if k not in {"LLM_API_KEY", "PYTHONSAFEPATH"}}
     return subprocess.run(  # noqa: S603 - this interpreter, fixed arguments
         [sys.executable, "-m", "evals.run", *argv],
@@ -1268,17 +1276,23 @@ def _entry_point(*argv: str) -> subprocess.CompletedProcess[str]:
         env=env,
         capture_output=True,
         text=True,
-        timeout=50,
+        timeout=timeout,
         check=False,
     )
 
 
-def test_ci_command_exits_missing_recordings() -> None:
-    proc = _entry_point("--replay", "--fail-on-regression")
+@pytest.mark.timeout(_FULL_REPLAY_TIMEOUT_S + 30)
+def test_ci_command_passes_on_the_committed_repo() -> None:
+    # sec M1 of PR 0b: the entry point exactly as CI runs it. A full, gated replay of the
+    # committed recordings against the committed baseline: exit 0, nothing on stderr.
+    proc = _entry_point("--replay", "--fail-on-regression", timeout=_FULL_REPLAY_TIMEOUT_S)
 
-    assert proc.returncode == run.EXIT_MISSING_RECORDINGS, proc.stderr
-    assert proc.stdout == ""
-    assert proc.stderr == _committed_line()
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stderr == ""
+    from evals.generate.cases import by_name
+
+    assert proc.stdout.startswith(f"evals: {len(by_name())} case(s) scored (0 private)")
+    assert proc.stdout.rstrip().endswith("gate: passed")
 
 
 def test_help_through_the_entry_point_exits_usage() -> None:
@@ -1286,13 +1300,6 @@ def test_help_through_the_entry_point_exits_usage() -> None:
 
     assert proc.returncode == run.EXIT_USAGE
     assert "--replay" in proc.stdout
-
-
-def test_the_committed_repo_has_no_baseline_and_no_recordings() -> None:
-    # PR 7 defines the format only: the file's existence ends the m1/engine exception.
-    package = Path(run.__file__).resolve().parent
-    assert not (package / "baseline.json").exists()
-    assert not (package / "recordings").exists()
 
 
 # --- private recordings and the ignore rules (sec M2, L2) ----------------------------------

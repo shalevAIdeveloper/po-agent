@@ -1,0 +1,53 @@
+{
+  "baseline_version": "eval_baseline.v1",
+  "scoring_version": "eval_scoring.v1",
+  "schema_version": "po_extraction.v1",
+  "prompts": [
+    {
+      "prompt_version": "extract_po/v1",
+      "sha256": "605c788c23ff50762a16e720be3d6d80a0ecead332805a9b1942818bcb90f67c"
+    },
+    {
+      "prompt_version": "map_columns/v1",
+      "sha256": "febaeb06ff5b7633272473bf21ad4dd6edcc527581afa5fce897bcdb679afe46"
+    }
+  ],
+  "models": {
+    "extraction": "claude-sonnet-5-5",
+    "mapping": "claude-haiku-5-5"
+  },
+  "fixture_set_sha256": "e568bc74cf4a8ab1cb548934f085fc5a3bccb4ac9c4eccd86869be636cbaff94",
+  "case_count": 85,
+  "created_at": "2026-12-02T11:20:57Z",
+  "mode": "replay",
+  "header_accuracy": {
+    "numerator": 756,
+    "denominator": 770
+  },
+  "line_field_accuracy": {
+    "numerator": 6009,
+    "denominator": 6077
+  },
+  "document_type_accuracy": {
+    "numerator": 85,
+    "denominator": 85
+  },
+  "lines": {
+    "expected": 697,
+    "matched": 697,
+    "extra": 0,
+    "known_gap": 2
+  },
+  "invented": {
+    "numerator": 35,
+    "denominator": 3066
+  },
+  "correct_null": {
+    "numerator": 3031,
+    "denominator": 3066
+  },
+  "failed_cases": 0,
+  "calls": 85,
+  "latency_ms": 572822,
+  "cost_usd": "1.547862"
+}

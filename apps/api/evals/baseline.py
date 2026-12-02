@@ -1,7 +1,7 @@
 """The eval baseline (`baseline.v1`) and the regression gate (M1 PR 7, ADR 0015).
 
-The file (`evals/baseline.json`) is committed by PR 9: its existence ends the
-`m1/engine` evals exception in CI, so PR 7 defines and tests the format only.
+The file (`evals/baseline.json`) was committed by PR 9, which also ended the `m1/engine`
+evals exception in CI; PR 7 defined and tested the format only.
 
 It holds counts (integer numerators and denominators), never rates, field values or
 case names, and only public cases (`--include-private` can't be combined with a
