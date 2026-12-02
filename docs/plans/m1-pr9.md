@@ -200,7 +200,8 @@ Not touched: `app/prompts/**`, `app/extraction/**`, `evals/fixtures/**`, `evals-
 ## Run sheet (filled in by T2 / T3 / T4)
 | Run | SHA on `feature/eval-baseline` | Inputs | Plan worst case | Expected actual | Result |
 |---|---|---|---|---|---|
-| Smoke | S1 = _(T3a)_ | `record` true, `max_cost_usd` `2`, `cases` `pdf_grid_basic` | $1.036872 (2 calls; T2) | $0.02–0.10 | _(run id, cost, duration, fingerprint match)_ |
+| Smoke 1 (obsolete) | `fc128067670de3488fa7ab568157c6f8488d61b3` | `record` true, `max_cost_usd` `2`, `cases` `pdf_grid_basic` | $1.036872 (2 calls; T2) | $0.02–0.10 | [run 46663207535](https://github.com/shalevAIdeveloper/po-agent/actions/runs/46663207535): success, $0.033002, 1 call (9,176 in / 1,465 out tokens), 12.3 s; header 21/21, line fields 60/60, 0 invented; `run.json` pins match. **Fingerprint mismatch** (T3b stop, R3): Linux cassette `a5fa7f…`, Windows `5faea8…`: same text and pixels, different PNG bytes (zlib 1.2.13 vs 1.3.2). Fixed by PR 9b (#39, `04c8cc7`: decoded-pixel identity, `FINGERPRINT_VERSION` 2, salted `document_id`). Cassette discarded; S1 re-made after the merge. |
+| Smoke 2 | S1 = _(T3a, after #39)_ | same | same (T2 re-run after #39: unchanged, $1.036872 / $45.476124) | ≈ $0.03 (smoke 1) | expected fingerprint (Windows, evals salt) `638027745a8d2ab05899339cf010b0aa8ac46ab94edced10d7af4e37fb6fed53`; _(run id, cost, duration, match)_ |
 | Full | **same S1** | `record` true, `max_cost_usd` `10` (or per D5 rule), `cases` empty | $45.476124 (170 calls: 41 non-sheet $42.514272 + 44 sheet $2.961852; T2), above the cap by design | $1.5–4 (smoke × 41 + $0.2) | _(run id, cost, duration)_ |
 
 ## Owner actions (in order, with timing)
