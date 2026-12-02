@@ -3,33 +3,36 @@
 Run by `extract_po` and `extract_spreadsheet` on an extracted result, in a fixed order:
 1. grounding (Q16, `grounding.check_grounding`): text inputs only;
 2. line grounding (`check_line_grounding`): text inputs only;
-3. not verified: an extraction whose grounding didn't run (image-only input, or the check
+3. consistency (`check_consistency`): every extracted purchase order;
+4. not verified: an extraction whose grounding didn't run (image-only input, or the check
    crashed) gets one `not_verified_against_source` at `document`, so "no warnings" can
    never be read as "verified" from the warnings alone (`sec` L2 of PR 3);
-4. `check_failed` at `checks.<name>` for each of the checks after grounding that crashed.
+5. `check_failed` at `checks.<name>` for each of the checks after grounding that crashed.
 
 No check changes a value; none adds details; none logs a value or document text. Each
 runs inside its own `try`: a crash costs a warning, never the paid call (`sec` M1).
 
-Passing every check means "consistent with the printed text", never "correct".
+Passing every check means "consistent with the printed text", never "correct": a
+document (or an injection) can print numbers that ground and add up.
 """
 
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, Inexact, localcontext
 from typing import Final
 
 import structlog
 
 from app.extraction.grounding import (
+    MAX_DIGITS,
     ExtractionWarning,
     check_grounding,
     fold,
     numbers,
     too_long,
 )
-from app.extraction.schema import PurchaseOrderExtraction
+from app.extraction.schema import PurchaseOrderExtraction, PurchaseOrderLine
 
 log = structlog.get_logger("app.extraction")
 
@@ -100,6 +103,86 @@ def check_line_grounding(
     return tuple(warnings)
 
 
+# --- (2) consistency ------------------------------------------------------------------
+
+# A value is used only within these bounds (`DecimalString` itself has no digit cap).
+MAX_EXPONENT: Final = 40
+# Exact for every product, difference and sum of values within the bounds (a product
+# spans at most 2 x (MAX_DIGITS + 2 x MAX_EXPONENT) digits); Inexact is trapped anyway,
+# so a rounding could only ever be a `check_failed`, never a wrong flag.
+_PRECISION: Final = 4 * (MAX_DIGITS + 2 * MAX_EXPONENT) + 10
+CENT: Final = Decimal("0.01")
+_SUMMED: Final = frozenset({"product", "charge"})
+
+
+def _exponent(value: Decimal) -> int | None:
+    """The value's exponent, or None if the value is out of bounds (never computed with)."""
+    exponent = value.as_tuple().exponent
+    if not isinstance(exponent, int) or not -MAX_EXPONENT <= exponent <= MAX_EXPONENT:
+        return None
+    return None if too_long(value) else exponent
+
+
+def _line_mismatch(line: PurchaseOrderLine) -> bool:
+    qty, price, ext = line.qty, line.unit_price, line.extended_price
+    if qty is None or price is None or ext is None:
+        return False
+    exponent = _exponent(ext)
+    if exponent is None or _exponent(qty) is None or _exponent(price) is None:
+        return False
+    per = line.price_per if line.price_per is not None else Decimal(1)
+    # One unit in the last printed place of extended_price, at least a cent (Q-W5).
+    tolerance = max(Decimal(1).scaleb(exponent), CENT)
+    # Division-free: qty x unit_price against extended_price x price_per, signed.
+    return abs(qty * price - ext * per) > tolerance * per
+
+
+def _total_mismatch(extraction: PurchaseOrderExtraction) -> bool:
+    total = extraction.header.order_total
+    amounts = [line.extended_price for line in extraction.lines if line.line_type in _SUMMED]
+    if total is None or not amounts:
+        return False
+    present = [amount for amount in amounts if amount is not None]
+    if len(present) != len(amounts) or any(_exponent(v) is None for v in (total, *present)):
+        return False
+    return abs(sum(present, Decimal(0)) - total) > CENT
+
+
+def check_consistency(extraction: PurchaseOrderExtraction) -> tuple[ExtractionWarning, ...]:
+    """Decimal arithmetic only, never a float, never a division (D3).
+
+    - `extended_price_mismatch` at `lines.<i>.extended_price` when
+      |qty x unit_price - extended_price x p| > tol x p, p = price_per or 1, tol one unit
+      in the last printed place of extended_price, at least 0.01 (inclusive);
+    - `order_total_mismatch` at `header.order_total` when the extended prices of the
+      product and charge lines (comment lines ignored) differ from order_total by more
+      than 0.01; checked only with a total, at least one such line, and every one of
+      them priced. Tax or freight printed only in the totals block is flagged too: the
+      difference is never explained or guessed.
+
+    A missing value, a value over MAX_DIGITS digits or with an exponent beyond
+    MAX_EXPONENT, and a `not_a_po` give no warning.
+    """
+    if extraction.document_type != "purchase_order":
+        return ()
+    warnings: list[ExtractionWarning] = []
+    with localcontext() as context:
+        context.prec = _PRECISION
+        context.traps[Inexact] = True
+        for index, line in enumerate(extraction.lines):
+            if _line_mismatch(line):
+                warnings.append(
+                    ExtractionWarning(
+                        code="extended_price_mismatch", path=f"lines.{index}.extended_price"
+                    )
+                )
+        if _total_mismatch(extraction):
+            warnings.append(
+                ExtractionWarning(code="order_total_mismatch", path="header.order_total")
+            )
+    return tuple(warnings)
+
+
 # --- all of them ------------------------------------------------------------------------
 
 
@@ -133,6 +216,7 @@ def run_checks(
             # The reviewer sees "not verified"; the log has the error type only.
             log.warning("extraction.grounding_failed", error_type=type(error).__name__)
         guarded("line_grounding", lambda: check_line_grounding(extraction, text))
+    guarded("consistency", lambda: check_consistency(extraction))
     if not grounding_checked:
         warnings.append(ExtractionWarning(code="not_verified_against_source", path=DOCUMENT_PATH))
     return (*warnings, *failed), grounding_checked

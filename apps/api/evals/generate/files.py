@@ -79,7 +79,7 @@ def case_meta(
 def build_files(case: Case) -> CaseFiles:
     rendered = render(case)
     truth = expected.build(case, rendered.line_pages)
-    described = case_meta(case, rendered, check_warnings(case))
+    described = case_meta(case, rendered, check_warnings(case, rendered, truth))
     meta.check_line_paths(described, len(truth.lines))
     truths = {line.raw_text for line in truth.lines}
     if any(text in truths for text in described.known_gap_raw_texts):

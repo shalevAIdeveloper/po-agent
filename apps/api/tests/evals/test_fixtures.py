@@ -9,13 +9,13 @@ from pathlib import Path
 
 import pytest
 
-from app.extraction.checks import check_line_grounding
+from app.extraction.checks import check_consistency, check_line_grounding
 from app.extraction.grounding import check_grounding
 from app.extraction.inputs import ParsedDocument
 from app.extraction.schema import PurchaseOrderExtraction, PurchaseOrderHeader
 from evals.generate import expected, files, meta
 from evals.generate.cases import CASES
-from evals.generate.spec import Case, PdfDoc, ScanDoc
+from evals.generate.spec import Case, PdfDoc, ScanDoc, SheetDoc
 from evals.run import FIXTURES_DIR
 from tests.evals.support import document_text, parsed
 
@@ -135,6 +135,34 @@ def test_the_truth_is_grounded_line_by_line(case: Case) -> None:
         for w in _meta(case).expected_extraction_warnings
         if w.code in ("raw_text_not_found", "line_ungrounded")
     ] == []
+
+
+_CONSISTENCY = ("extended_price_mismatch", "order_total_mismatch")
+
+
+@pytest.mark.parametrize("case", _cases(lambda c: not isinstance(c.document, SheetDoc)))
+def test_the_meta_has_what_consistency_gives_on_the_truth(case: Case) -> None:
+    # D7 (sheets: on the oracle extraction, tests/evals/test_oracle.py).
+    found = [(w.code, w.path) for w in check_consistency(_expected(case))]
+
+    assert found == [
+        (w.code, w.path) for w in _meta(case).expected_extraction_warnings if w.code in _CONSISTENCY
+    ]
+
+
+def test_only_totals_below_the_lines_or_a_known_gap_break_consistency() -> None:
+    # The two sheets whose truth doesn't add up, on purpose: tax and shipping in the
+    # footer only (D3), and the subtotal row PR 5 builds as a line (M1-SHEET-TAIL).
+    flagged = {
+        (case.name, w.code, w.path)
+        for case in CASES
+        for w in _meta(case).expected_extraction_warnings
+        if w.code in _CONSISTENCY
+    }
+    assert flagged == {
+        ("xlsx_footer_labels_and_totals", "order_total_mismatch", "header.order_total"),
+        ("xlsx_mid_table_subtotal", "order_total_mismatch", "header.order_total"),
+    }
 
 
 @pytest.mark.parametrize("case", _cases())
