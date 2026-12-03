@@ -389,8 +389,17 @@ async def extract_spreadsheet(
         return failed("schema_validation_failed")
     # Grounding and line grounding are a self-check here: every value comes from a cell,
     # so they should never flag. Each check is crash-safe: the paid call is kept.
-    checked, grounding_checked = run_checks(extraction, source_text(table), TABLE_MARKERS)
-    warnings += checked
+    # Building the text is guarded like a check (`sec` L4): a crash is "not verified"
+    # plus `check_failed`, never the lost call.
+    text: str | None = None
+    unread: tuple[ExtractionWarning, ...] = ()
+    try:
+        text = source_text(table)
+    except Exception as error:
+        log.warning("extraction.check_failed", check="source_text", error_type=type(error).__name__)
+        unread = (ExtractionWarning(code="check_failed", path="checks.source_text"),)
+    checked, grounding_checked = run_checks(extraction, text, TABLE_MARKERS)
+    warnings += checked + unread
     log.info(
         "extraction.spreadsheet_built",
         line_count=len(extraction.lines),

@@ -63,3 +63,29 @@ async def test_a_grounding_crash_keeps_the_spreadsheet_extraction_and_its_calls(
     [failed] = [line for line in logs if line["event"] == "extraction.grounding_failed"]
     assert failed["error_type"] == "ArithmeticError"
     assert "00123-A" not in repr(logs)  # neither the cell nor the exception message
+
+
+async def test_a_source_text_crash_keeps_the_extraction_and_its_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # `sec` L4: building the sheet's text for the checks is guarded like a check.
+    from app.extraction import spreadsheet
+
+    def boom(*_args: object) -> None:
+        raise ValueError("boom 00123-A")
+
+    monkeypatch.setattr(spreadsheet, "source_text", boom)
+    with structlog.testing.capture_logs() as logs:
+        result = await run(STANDARD, FakeResponse(mapped()))
+
+    assert result.status == "extracted"
+    assert result.extraction is not None
+    assert result.grounding_checked is False
+    assert [(c.purpose, c.attempt) for c in result.calls] == [("map_columns", 1)]
+    assert [(w.code, w.path) for w in result.warnings if w.code != "rows_skipped"] == [
+        ("not_verified_against_source", "document"),
+        ("check_failed", "checks.source_text"),
+    ]
+    [failed] = [line for line in logs if line["event"] == "extraction.check_failed"]
+    assert (failed["check"], failed["error_type"]) == ("source_text", "ValueError")
+    assert "00123-A" not in repr(logs)

@@ -312,3 +312,43 @@ def test_without_pages_is_idempotent_and_touches_only_page() -> None:
     for line in expected["lines"]:
         line["page"] = None
     assert once.model_dump(mode="json") == expected
+
+
+def test_a_failing_page_step_returns_the_result_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # `sec` L3: the page step runs after the paid call; it must never lose it.
+    import structlog
+
+    name = "eml_plain_inline_table"
+    answer = [FakeResponse(raw_output=_with_pages(name, [1, 3]))]
+    direct = _run_direct(name, answer)
+
+    def boom(_extraction: object) -> None:
+        raise ValueError("ZQX-PAGE-MARKER")
+
+    monkeypatch.setattr(pipeline, "without_pages", boom)
+    with structlog.testing.capture_logs() as logs:
+        result = _run(name, answer)
+
+    assert result == direct  # pages as the model gave them, warnings and calls kept
+    assert len(result.calls) == 1
+    [failed] = [line for line in logs if line["event"] == "extraction.page_step_failed"]
+    assert failed["error_type"] == "ValueError"
+    assert "ZQX-PAGE-MARKER" not in repr(logs)
+
+
+def test_without_pages_does_not_revalidate(monkeypatch: pytest.MonkeyPatch) -> None:
+    # `sec` L3: a copy with page null, never a second validation that could fail.
+    extraction = PurchaseOrderExtraction.model_validate(
+        json.loads(_with_pages("eml_plain_inline_table", [2]))
+    )
+
+    def no_validation(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("re-validated")
+
+    monkeypatch.setattr(PurchaseOrderExtraction, "model_validate", no_validation)
+    copied = pipeline.without_pages(extraction)
+
+    assert all(line.page is None for line in copied.lines)
+    assert extraction.lines[0].page == 2  # the original is untouched
