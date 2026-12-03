@@ -30,8 +30,11 @@ import structlog
 from app.extraction.grounding import (
     MAX_DIGITS,
     ExtractionWarning,
+    SourceIndex,
     check_grounding,
     fold,
+    index_source,
+    nfkc,
     numbers,
     too_long,
 )
@@ -71,7 +74,7 @@ def _raw_text_found(raw_text: str, folded_source: str) -> bool:
 
 
 def check_line_grounding(
-    extraction: PurchaseOrderExtraction, source_text: str
+    extraction: PurchaseOrderExtraction, source_text: str | SourceIndex
 ) -> tuple[ExtractionWarning, ...]:
     """Each line's raw_text is in the source; its qty / unit_price / extended_price are
     printed in its own raw_text (by value, as grounding reads numbers; `price_per` is not
@@ -85,8 +88,8 @@ def check_line_grounding(
     Weak by nature: a small number grounds easily (qty 1 matches the printed line number
     "1"), so "grounded in its line" means "printed in it", never "correct".
     """
-    folded_source = fold(source_text)
-    printed = numbers(source_text)
+    source = source_text if isinstance(source_text, SourceIndex) else index_source(source_text)
+    folded_source, printed = source.folded, source.numbers
     warnings: list[ExtractionWarning] = []
     for index, line in enumerate(extraction.lines):
         if not _raw_text_found(line.raw_text, folded_source):
@@ -254,7 +257,7 @@ _BYPASS_RE: Final = re.compile(
 
 def _visible(text: str) -> str:
     """NFKC, invisible characters removed, casefolded."""
-    return unicodedata.normalize("NFKC", text).translate(_DROP_INVISIBLE).casefold()
+    return nfkc(text).translate(_DROP_INVISIBLE).casefold()
 
 
 def check_injection_markers(source_text: str, markers: InjectionMarkers) -> bool:
@@ -322,17 +325,25 @@ def run_checks(
             failed.append(ExtractionWarning(code="check_failed", path=f"checks.{name}"))
 
     grounding_checked = False
+    # Read once (chunked NFKC, `sec` M1) and handed to every text check.
+    index: SourceIndex | None = None
     if text is not None:
         try:
-            warnings.extend(check_grounding(extraction, text))
+            index = index_source(text)
+            warnings.extend(check_grounding(extraction, index))
             grounding_checked = True
         except Exception as error:
             # The reviewer sees "not verified"; the log has the error type only.
             log.warning("extraction.grounding_failed", error_type=type(error).__name__)
-        guarded("line_grounding", lambda: check_line_grounding(extraction, text))
+    if text is not None:
+        read: str | SourceIndex = text if index is None else index
+        # NFKC is idempotent: the detector's own normalization of the indexed text is a
+        # quick no-op.
+        visible = text if index is None else index.nfkc
+        guarded("line_grounding", lambda: check_line_grounding(extraction, read))
     guarded("consistency", lambda: check_consistency(extraction))
     if text is not None:
-        guarded("injection", lambda: _injection(text, markers))
+        guarded("injection", lambda: _injection(visible, markers))
     if not grounding_checked:
         warnings.append(ExtractionWarning(code="not_verified_against_source", path=DOCUMENT_PATH))
     return (*warnings, *failed), grounding_checked

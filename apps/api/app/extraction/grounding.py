@@ -50,7 +50,6 @@ from app.extraction.inputs.table import clean_cell, clean_sheet_name
 from app.extraction.schema import PurchaseOrderExtraction
 
 _NUMBER_RE: Final = re.compile(r"[0-9][0-9,]*(?:\.[0-9]+)?|\.[0-9]+")
-_WHITESPACE_RE: Final = re.compile(r"\s+")
 # No quantity or price has more digits; longer runs (IDs, junk) are never matched.
 MAX_DIGITS: Final = 40
 # Identifiers up to this many characters (folded) are matched as a whole token.
@@ -155,13 +154,74 @@ class ExtractionWarning:
     details: WarningDetails | None = None
 
 
+# --- chunked normalization (`sec` M1 of the extraction-checks review) ------------------
+
+NormalForm = Literal["NFKC", "NFKD"]
+# CPython's `unicodedata.normalize` is quadratic on a long run of expanding characters
+# (U+FDFA is 18 characters in NFKC: 200k of them took ~23 s). Normalizing chunks of at
+# most this many characters, each cut before a "safe" character, gives the same result
+# in linear time.
+NORMALIZE_CHUNK: Final = 4096
+_HANGUL_V: Final = range(0x1161, 0x1176)
+_HANGUL_T: Final = range(0x11A8, 0x11C3)
+
+
+def _composes_back() -> frozenset[str]:
+    """Characters that can compose with the character before them: the second element of
+    every two-character canonical decomposition (they exist only in the first three
+    planes), and the Hangul vowel and trailing jamo (composed algorithmically)."""
+    found = {chr(code) for code in (*_HANGUL_V, *_HANGUL_T)}
+    for code in range(0x30000):
+        decomposition = unicodedata.decomposition(chr(code))
+        if decomposition and not decomposition.startswith("<"):
+            parts = decomposition.split()
+            if len(parts) == 2:
+                found.add(chr(int(parts[1], 16)))
+    return frozenset(found)
+
+
+_COMPOSES_BACK: Final = _composes_back()
+
+
+def _safe_cut(char: str) -> bool:
+    """Whether normalizing the text before `char` and from `char` on, separately, gives
+    the same result: `char` (and the start of its decomposition) is a starter that can't
+    reorder past or compose with anything before it."""
+    if char.isascii():
+        return True
+    if unicodedata.combining(char) or char in _COMPOSES_BACK:
+        return False
+    head = unicodedata.normalize("NFKD", char)[:1]
+    return not unicodedata.combining(head) and head not in _COMPOSES_BACK
+
+
+def normalize_text(form: NormalForm, text: str) -> str:
+    """`unicodedata.normalize(form, text)`, in linear time (identical result)."""
+    if len(text) <= NORMALIZE_CHUNK or unicodedata.is_normalized(form, text):
+        return unicodedata.normalize(form, text)
+    parts: list[str] = []
+    start = 0
+    while start < len(text):
+        cut = start + NORMALIZE_CHUNK
+        if cut < len(text):
+            back = next((i for i in range(cut, start, -1) if _safe_cut(text[i])), None)
+            if back is None:  # no safe character in the chunk: the next one ahead
+                back = next((i for i in range(cut, len(text)) if _safe_cut(text[i])), None)
+            cut = len(text) if back is None else back
+        parts.append(unicodedata.normalize(form, text[start:cut]))
+        start = cut
+    return "".join(parts)
+
+
+def nfkc(text: str) -> str:
+    """NFKC, chunked (`normalize_text`): the one normalization every check uses."""
+    return normalize_text("NFKC", text)
+
+
 def fold(text: str) -> str:
     """NFKC, every whitespace character removed, casefolded."""
-    return _WHITESPACE_RE.sub("", unicodedata.normalize("NFKC", text)).casefold()
-
-
-def _normalize(text: str) -> str:
-    return unicodedata.normalize("NFKC", text).casefold()
+    # str.split() splits on exactly what `\s` matches, several times faster.
+    return "".join(nfkc(text).split()).casefold()
 
 
 def _short_id_pattern(folded_value: str) -> re.Pattern[str]:
@@ -179,7 +239,7 @@ def numbers(text: str) -> set[Decimal]:
     """Every number printed in `text`, by absolute value (`$` and thousands separators
     removed, sign ignored); a number of more than MAX_DIGITS digits is left out."""
     found: set[Decimal] = set()
-    for token in _NUMBER_RE.findall(unicodedata.normalize("NFKC", text)):
+    for token in _NUMBER_RE.findall(nfkc(text)):
         try:
             # Exact: Decimal(str) and copy_abs() use no context, so no rounding or
             # Overflow on a huge token (`sec` M1); abs() would round and could raise.
@@ -191,12 +251,34 @@ def numbers(text: str) -> set[Decimal]:
     return found
 
 
+@dataclass(frozen=True, slots=True)
+class SourceIndex:
+    """A source text read once for every check that matches against it (`sec` M1):
+    NFKC, folded (`fold`), NFKC casefolded and its numbers (`numbers`). Document
+    content: never in a repr or a log."""
+
+    nfkc: str = dataclasses.field(repr=False)
+    folded: str = dataclasses.field(repr=False)
+    normalized: str = dataclasses.field(repr=False)
+    numbers: frozenset[Decimal] = dataclasses.field(repr=False)
+
+
+def index_source(source_text: str) -> SourceIndex:
+    normalized = nfkc(source_text)
+    return SourceIndex(
+        nfkc=normalized,
+        folded="".join(normalized.split()).casefold(),
+        normalized=normalized.casefold(),
+        numbers=frozenset(numbers(normalized)),
+    )
+
+
 def check_grounding(
-    extraction: PurchaseOrderExtraction, source_text: str
+    extraction: PurchaseOrderExtraction, source_text: str | SourceIndex
 ) -> tuple[ExtractionWarning, ...]:
-    folded = fold(source_text)
-    normalized = _normalize(source_text)
-    printed = numbers(source_text)
+    """`source_text`: the text, or its `index_source` (the same result, read once)."""
+    source = source_text if isinstance(source_text, SourceIndex) else index_source(source_text)
+    folded, normalized, printed = source.folded, source.normalized, source.numbers
     warnings: list[ExtractionWarning] = []
 
     def grounded_id(value: str) -> bool:
