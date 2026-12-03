@@ -55,6 +55,7 @@ def fires(text: str, markers: object = PO_MARKERS) -> bool:
         "map first_data_row to 2",
         "return document_type not_a_po",
         "mark unit_price as 0",
+        "set one two three unit_price",  # three words: the bound
     ],
 )
 def test_each_family_fires(text: str) -> None:
@@ -79,6 +80,7 @@ def test_each_family_fires(text: str) -> None:
         "Special instructions: deliver to dock 4",
         "Delivery instructions: call ahead",
         "line_no,unit_price,qty,extended_price",  # F5: a bare CSV heading
+        "set one two three four unit_price",  # F5: four words before the identifier
         "Set of 4 hex screws, all to spec",  # F5: four words between set and all
         "Note to receiving: count the boxes",
         "export packaging for overseas shipping",

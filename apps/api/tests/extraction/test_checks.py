@@ -231,3 +231,12 @@ def test_the_checks_never_read_page(page: int | None) -> None:
         ("ungrounded", "lines.0.qty"),  # 3 is printed nowhere in SOURCE
         ("extended_price_mismatch", "lines.0.extended_price"),
     ]
+
+
+def test_run_checks_treats_blank_text_as_no_text() -> None:
+    data: dict[str, Any] = a_document(lines=[a_line(qty="2", raw_text="nothing printed")])
+    extraction = PurchaseOrderExtraction.model_validate(data)
+    for text in ("", "  \n\t "):
+        warnings, grounding_checked = checks.run_checks(extraction, text, PO_MARKERS)
+        assert grounding_checked is False
+        assert [(w.code, w.path) for w in warnings] == [("not_verified_against_source", "document")]

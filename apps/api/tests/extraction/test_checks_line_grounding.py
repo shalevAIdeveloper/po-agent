@@ -142,3 +142,17 @@ def test_linear_time_on_a_large_source_and_many_lines() -> None:
     start = time.perf_counter()
     assert check(*lines, source=source) == []
     assert time.perf_counter() - start < 2
+
+
+def test_a_negative_value_printed_on_another_line_is_flagged() -> None:
+    source = "PO 1\n1  Widget  2 EA  3.50  7.00\n2  Credit  1 EA  5.00  5.00\n"
+    credit = a_line(
+        qty="1",
+        unit_price="-5.00",
+        extended_price="-7.00",  # line 1's amount, by magnitude, on the credit line
+        raw_text="2  Credit  1 EA  5.00  5.00",
+        line_type="charge",
+    )
+    extraction = PurchaseOrderExtraction.model_validate(a_document(lines=[credit]))
+    found = [(w.code, w.path) for w in check_line_grounding(extraction, source)]
+    assert found == [("line_ungrounded", "lines.0.extended_price")]

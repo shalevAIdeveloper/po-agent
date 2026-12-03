@@ -55,7 +55,7 @@ def test_a_price_per_hundred_line_passes_and_flags_without_its_basis() -> None:
         ("3", "0.335", "1.00"),  # truncated
         ("1", "0.125", "0.12"),  # half-even
         ("7", "1.4286", "10.00"),  # 10.0002
-        ("2", "5", "10"),  # whole-unit printing: one unit of tolerance
+        ("2", "5", "10"),  # whole units, exact (the one-unit tolerance: test below)
     ],
 )
 def test_rounding_within_one_unit_of_the_last_printed_place_passes(
@@ -180,3 +180,10 @@ def test_no_float_anywhere_in_the_checks() -> None:
     for node in ast.walk(tree):
         assert not (isinstance(node, ast.Name) and node.id == "float"), node.lineno
         assert not (isinstance(node, ast.Constant) and isinstance(node.value, float)), node.lineno
+
+
+def test_whole_unit_printing_allows_one_unit_not_a_cent() -> None:
+    # extended_price printed "10" (exponent 0): tolerance is one unit, so 9.90 passes...
+    assert check(line("3", "3.30", "10")) == []
+    # ...and 1.10 off is still flagged.
+    assert check(line("3", "3.30", "11")) == [MISMATCH]
