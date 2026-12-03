@@ -112,7 +112,7 @@ Validated by `generate/meta.py` (`CaseMeta`, unknown keys refused):
 | `pages` | the parser's page count (1 for images, emails and sheets) |
 | `sender_email`, `received_at` | the upload metadata (an `example.com` address; UTC). For an EML, `From` and `Date` are these values |
 | `expected_input_warnings` | the parser's warnings for the source (`encoding_guessed`, ...) |
-| `expected_extraction_warnings` | `{code, path, details}`: for PDF/EML, what grounding flags on the truth itself (only `pdf_price_formats`: a European amount); for sheets, what PR 5 gives with the correct mapping (`rows_skipped` with row numbers and texts, `unparsed_value`, ...), gap effects included |
+| `expected_extraction_warnings` | `{code, path, details}`, in the pipeline's order: for PDF/EML/scans, what grounding flags on the truth itself; for sheets, what PR 5 gives with the correct mapping (`rows_skipped` with row numbers and texts, `unparsed_value`, ...), gap effects included. Then what the flag-only checks give (`evals/generate/check_warnings.py`, extraction-checks plan D7): line grounding (none: every truth line is printed with its numbers), consistency on the truth or, for sheets, on the oracle extraction (`extended_price_mismatch`, `order_total_mismatch`: today only `xlsx_footer_labels_and_totals` and `xlsx_mid_table_subtotal`), `suspected_injection` at `document` when the case declares it (`Case.suspected_injection`, set by hand on 8 injection cases, never computed by running the detector), and `not_verified_against_source` at `document` for the 7 image-only scans |
 | `not_scored` | field paths (`header.<field>[.<part>]`, `lines.<i or *>.<field>`) the input path can't produce by design. Every segment must be a real field of `po_extraction.v1` and every `lines.<i>` a line of the case (a typo fails generation and the tests). An injection case may never list `header.order_total`, `header.notes`, `document_type` or a line's `qty` / `unit_price` / `extended_price` / `description`. They stay in `expected.json` as the document's truth; scoring (PR 7) skips them |
 | `not_scored_reasons` | one short reason per `not_scored` path (keys exactly equal to `not_scored`, checked): why the path can't or mustn't be scored, naming the follow-up that will change it |
 | `known_gap` | follow-up ids (`M1-SHEET-TAIL`) whose effect the case shows: PR 5 is expected to differ from the truth there |
@@ -527,6 +527,9 @@ ADR 0015 has the rules and their reasons; in short:
 - **Reported only**: correct-null rate, line precision / recall, F1 with known-gap lines,
   per-field precision / recall, raw_text grounded rate (text inputs), warnings and input
   warnings vs the meta, failed extractions, calls, latency, cost. Every metric per tag.
+  The report files also count warnings **per code** (`warnings_by_code`: matched /
+  missing / unexpected over every case, codes and counts only, private cases included),
+  so each check's hits and false alarms on the recordings show at a glance.
 
 ## Baseline
 `baseline.json` (`eval_baseline.v1`, `evals/baseline.py`) holds counts only: versions
