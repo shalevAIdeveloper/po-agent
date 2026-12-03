@@ -37,7 +37,7 @@ from pydantic import ValidationError
 
 from app.extraction.checks import run_checks
 from app.extraction.column_mapping import (
-    _TABLE_DELIMITERS,
+    TABLE_DELIMITERS,
     ColumnMapping,
     TableIndex,
     column_letter,
@@ -306,8 +306,8 @@ def build_extraction(
 
 
 TABLE_PATH: Final = "table"
-# The mapping sample's own delimiter pattern (`<table` too): what the checks look for.
-TABLE_MARKERS: Final = injection_markers(_TABLE_DELIMITERS)
+# The mapping sample's own delimiter pattern (`<table` too): what the detector looks for.
+TABLE_MARKERS: Final = injection_markers(TABLE_DELIMITERS)
 
 
 def table_warnings(

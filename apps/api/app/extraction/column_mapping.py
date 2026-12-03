@@ -63,7 +63,9 @@ MAX_HEADER_VALUES: Final = 16
 MAX_ADDRESS_CELLS: Final = 8
 MAX_FOOTER_ROWS: Final = 20
 
-_TABLE_DELIMITERS: Final = delimiter_pattern("document", "metadata", "validation_errors", "table")
+# Neutralized in the sample, and what the checks' detector looks for in a sheet
+# (`spreadsheet.TABLE_MARKERS`).
+TABLE_DELIMITERS: Final = delimiter_pattern("document", "metadata", "validation_errors", "table")
 
 LineField = Literal[
     "line_no",
@@ -179,7 +181,7 @@ def build_sample(table: SheetTable) -> Sample:
         head.append((index, line, letters))
         used += len(line) + 1
     chosen = head + tail
-    text = neutralize("\n".join(line for _, line, _ in chosen), _TABLE_DELIMITERS)
+    text = neutralize("\n".join(line for _, line, _ in chosen), TABLE_DELIMITERS)
     return Sample(
         text=text,
         rows=frozenset(table.rows[index].number for index, _, _ in chosen),

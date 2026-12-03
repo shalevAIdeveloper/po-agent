@@ -248,3 +248,10 @@ def test_every_mark_and_space_is_in_the_table() -> None:
     spaces = {c for c in range(0x110000) if chr(c).isspace() and c != 0x0A}
     assert all(checks._VISIBLE_TABLE[c] == " " for c in spaces)
     assert all(checks._VISIBLE_TABLE[c] == " " for c in checks._SPACE_CODES)
+
+
+def test_the_sheet_detector_uses_the_samples_own_delimiters() -> None:
+    from app.extraction import column_mapping
+
+    assert TABLE_MARKERS.delimiters is column_mapping.TABLE_DELIMITERS
+    assert PO_MARKERS.delimiters.pattern != column_mapping.TABLE_DELIMITERS.pattern
