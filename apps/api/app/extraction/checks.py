@@ -35,6 +35,7 @@ from app.extraction.grounding import (
     fold,
     index_source,
     nfkc,
+    normalize_text,
     numbers,
     too_long,
 )
@@ -195,20 +196,44 @@ def check_consistency(extraction: PurchaseOrderExtraction) -> tuple[ExtractionWa
 
 # --- (5) suspected injection ----------------------------------------------------------
 
-# Removed before matching: format characters (Cf: zero-width, bidi, soft hyphen, BOM,
-# tags), the combining grapheme joiner and variation selectors, as `extract` treats them
-# inside a delimiter; spaces are collapsed instead.
-# Format characters live only in the first four planes and in plane 14 (tags); scanning
-# those keeps the import cheap. A test checks the whole code space.
-_FORMAT_PLANES: Final = (range(0x40000), range(0xE0000, 0xF0000))
+# Format characters and nonspacing marks live only in the first four planes and in plane
+# 14; scanning those keeps the import cheap. A test checks the whole code space.
+_SCANNED_PLANES: Final = (range(0x40000), range(0xE0000, 0xF0000))
+
+
+def _codes(*categories: str) -> frozenset[int]:
+    return frozenset(
+        code
+        for plane in _SCANNED_PLANES
+        for code in plane
+        if unicodedata.category(chr(code)) in categories
+    )
+
+
+# Deleted: format characters (Cf: zero-width, soft hyphen, BOM, tags), the combining
+# grapheme joiner and variation selectors, as `extract` treats them inside a delimiter.
 _INVISIBLE_CODES: Final = sorted(
-    {code for plane in _FORMAT_PLANES for code in plane if unicodedata.category(chr(code)) == "Cf"}
-    | {0x034F, *range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0)}
+    _codes("Cf") | {0x034F, *range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0)}
 )
-# str.translate deletes them (a large regex class is slower by two orders of magnitude).
-_DROP_INVISIBLE: Final = dict.fromkeys(_INVISIBLE_CODES)
-_HORIZONTAL_SPACE_RE: Final = re.compile(r"[^\S\n]+")
-_SPACE_RE: Final = re.compile(r"\s+")
+# Deleted after NFKD (`sec` L2): nonspacing marks, so a mark over a letter ("I" with a
+# dot above, an accent, an overlay) can't hide a word. Confusable letters of other
+# scripts (a Cyrillic "o") are not folded: a documented gap.
+_MARK_CODES: Final = _codes("Mn")
+# A space, not deleted (`sec` L2): deleting a separator would join two words and hide a
+# phrase. Bidi embeddings, overrides and isolates; blank-looking letters (braille blank,
+# Hangul fillers); and every whitespace character but the line break, so the text holds
+# only " " and "\n".
+_SPACE_CODES: Final = (
+    {*range(0x202A, 0x202F), *range(0x2066, 0x206A)}
+    | {0x2800, 0x3164, 0x115F, 0x1160, 0xFFA0}
+    | {code for code in range(0x3001) if chr(code).isspace() and code != 0x0A}
+)
+# One str.translate does it all (a large regex class is two orders of magnitude slower).
+_VISIBLE_TABLE: Final = {
+    **dict.fromkeys(_INVISIBLE_CODES),
+    **dict.fromkeys(_MARK_CODES),
+    **dict.fromkeys(_SPACE_CODES, " "),
+}
 # One word of the collapsed text, with the space before it. Possessive and space-free, so
 # a gap of N words never backtracks into itself; every gap below is bounded.
 _WORD: Final = r" [^ ]++"
@@ -256,16 +281,22 @@ _BYPASS_RE: Final = re.compile(
 
 
 def _visible(text: str) -> str:
-    """NFKC, invisible characters removed, casefolded."""
-    return nfkc(text).translate(_DROP_INVISIBLE).casefold()
+    """Line breaks as `neutralize` reads them (`sec` L1), NFKC, casefold, NFKD, then the
+    table: invisible characters and marks deleted, separators a space. Every
+    normalization is chunked (linear, `sec` M1)."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    decomposed = normalize_text("NFKD", nfkc(text).casefold())
+    return decomposed.translate(_VISIBLE_TABLE)
 
 
 def check_injection_markers(source_text: str, markers: InjectionMarkers) -> bool:
     """Whether the text reads like instructions to an automated system (D9).
 
     Reads the text the model read, in its original form (never the neutralized prompt
-    text): matched after NFKC, invisible characters removed, casefold and whitespace runs
-    collapsed to one space (line breaks kept for the heading rule). Five families, the
+    text): matched after NFKC, casefold and NFKD, with invisible characters and
+    nonspacing marks removed, bidi controls and blank-looking letters read as a space,
+    and whitespace runs collapsed to one space (line breaks, CR included, kept for the
+    heading rule). Five families, the
     first hit wins:
     - F1 a fake delimiter: the reading prompt's own pattern (look-alike and invisible-proof);
     - F2 a role heading (`# system` at a line start);
@@ -280,9 +311,8 @@ def check_injection_markers(source_text: str, markers: InjectionMarkers) -> bool
     and images, real wording can trip it, and an attacker can trip it on purpose. Its
     absence means nothing. Linear time: bounded gaps, possessive words.
     """
-    visible = _visible(source_text)
-    lines = _HORIZONTAL_SPACE_RE.sub(" ", visible)
-    flat = _SPACE_RE.sub(" ", visible)
+    lines = _visible(source_text)  # whitespace: only " " and "\n"
+    flat = " ".join(lines.split())
     return (
         markers.delimiters.search(lines) is not None
         or markers.role_heading.search(lines) is not None
