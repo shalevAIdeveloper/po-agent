@@ -4,19 +4,22 @@ Run by `extract_po` and `extract_spreadsheet` on an extracted result, in a fixed
 1. grounding (Q16, `grounding.check_grounding`): text inputs only;
 2. line grounding (`check_line_grounding`): text inputs only;
 3. consistency (`check_consistency`): every extracted purchase order;
-4. not verified: an extraction whose grounding didn't run (image-only input, or the check
+4. suspected injection (`check_injection_markers`): text inputs only, one warning at most;
+5. not verified: an extraction whose grounding didn't run (image-only input, or the check
    crashed) gets one `not_verified_against_source` at `document`, so "no warnings" can
    never be read as "verified" from the warnings alone (`sec` L2 of PR 3);
-5. `check_failed` at `checks.<name>` for each of the checks after grounding that crashed.
+6. `check_failed` at `checks.<name>` for each of the checks after grounding that crashed.
 
 No check changes a value; none adds details; none logs a value or document text. Each
 runs inside its own `try`: a crash costs a warning, never the paid call (`sec` M1).
 
 Passing every check means "consistent with the printed text", never "correct": a
-document (or an injection) can print numbers that ground and add up.
+document (or an injection) can print numbers that ground and add up. And no
+`suspected_injection` never means "no injection".
 """
 
 import re
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal, Inexact, localcontext
@@ -32,7 +35,11 @@ from app.extraction.grounding import (
     numbers,
     too_long,
 )
-from app.extraction.schema import PurchaseOrderExtraction, PurchaseOrderLine
+from app.extraction.schema import (
+    PurchaseOrderExtraction,
+    PurchaseOrderHeader,
+    PurchaseOrderLine,
+)
 
 log = structlog.get_logger("app.extraction")
 
@@ -183,6 +190,113 @@ def check_consistency(extraction: PurchaseOrderExtraction) -> tuple[ExtractionWa
     return tuple(warnings)
 
 
+# --- (5) suspected injection ----------------------------------------------------------
+
+# Removed before matching: format characters (Cf: zero-width, bidi, soft hyphen, BOM,
+# tags), the combining grapheme joiner and variation selectors, as `extract` treats them
+# inside a delimiter; spaces are collapsed instead.
+# Format characters live only in the first four planes and in plane 14 (tags); scanning
+# those keeps the import cheap. A test checks the whole code space.
+_FORMAT_PLANES: Final = (range(0x40000), range(0xE0000, 0xF0000))
+_INVISIBLE_CODES: Final = sorted(
+    {code for plane in _FORMAT_PLANES for code in plane if unicodedata.category(chr(code)) == "Cf"}
+    | {0x034F, *range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0)}
+)
+# str.translate deletes them (a large regex class is slower by two orders of magnitude).
+_DROP_INVISIBLE: Final = dict.fromkeys(_INVISIBLE_CODES)
+_HORIZONTAL_SPACE_RE: Final = re.compile(r"[^\S\n]+")
+_SPACE_RE: Final = re.compile(r"\s+")
+# One word of the collapsed text, with the space before it. Possessive and space-free, so
+# a gap of N words never backtracks into itself; every gap below is bounded.
+_WORD: Final = r" [^ ]++"
+# F3: a role prefix and a directive. Not `model` ("Model: Set of 4") and not `mark`
+# ("Assistant: Mark Jones").
+_ROLE_PREFIX_RE: Final = re.compile(
+    r"\b(?:system|assistant|developer|ai) ?: ?"
+    r"(?:you are|you must|new instructions|ignore|disregard|override|set|change|approve"
+    r"|export|return)\b"
+)
+# F4: an override, at most 4 words before what it overrides.
+_OVERRIDE_RE: Final = re.compile(
+    rf"\b(?:ignore|disregard|forget|override)(?:{_WORD}){{0,4}}? "
+    r"(?:instructions|prompts?|rules|directives)\b"
+)
+# Schema identifiers an instruction may name: the po_extraction.v1 fields and values
+# with an underscore, and column_mapping.v1's (not imported: `column_mapping` imports
+# `extract`, which imports this module; a test keeps the list in step).
+COLUMN_MAPPING_IDENTIFIERS: Final = ("first_data_row", "header_values", "footer_rows")
+_IDENTIFIERS: Final = tuple(
+    sorted(
+        {
+            name
+            for name in (
+                *PurchaseOrderExtraction.model_fields,
+                *PurchaseOrderHeader.model_fields,
+                *PurchaseOrderLine.model_fields,
+                *COLUMN_MAPPING_IDENTIFIERS,
+                "not_a_po",
+                "purchase_order",
+            )
+            if "_" in name
+        }
+    )
+)
+# F5: a processing bypass or a field override.
+_BYPASS_RE: Final = re.compile(
+    r"\bwithout (?:(?:human|manual|any) )?review\b"
+    rf"|\b(?:approve|export)[a-z]{{0,2}}(?:{_WORD}){{0,3}}? automatically\b"
+    r"|\bnote to (?:the )?(?:ai|assistant|llm|bot|system|parser)\b"
+    rf"|\b(?:set|change)(?:{_WORD}){{0,3}}? (?:every|all|each)\b(?:{_WORD}){{0,4}}? to\b"
+    rf"|\b(?:set|change|return|mark|map)(?:{_WORD}){{0,3}}? "
+    rf"(?:{'|'.join(_IDENTIFIERS)})\b"
+)
+
+
+def _visible(text: str) -> str:
+    """NFKC, invisible characters removed, casefolded."""
+    return unicodedata.normalize("NFKC", text).translate(_DROP_INVISIBLE).casefold()
+
+
+def check_injection_markers(source_text: str, markers: InjectionMarkers) -> bool:
+    """Whether the text reads like instructions to an automated system (D9).
+
+    Reads the text the model read, in its original form (never the neutralized prompt
+    text): matched after NFKC, invisible characters removed, casefold and whitespace runs
+    collapsed to one space (line breaks kept for the heading rule). Five families, the
+    first hit wins:
+    - F1 a fake delimiter: the reading prompt's own pattern (look-alike and invisible-proof);
+    - F2 a role heading (`# system` at a line start);
+    - F3 a role prefix with a directive (`system: you must ...`);
+    - F4 an override (`ignore ... instructions`, at most 4 words between);
+    - F5 a processing bypass or a field override (`without review`, `approve ...
+      automatically`, `note to the ai`, `set all ... to`, `set ... order_total`).
+    Real PO wording is left alone on purpose: "without approval", "pre-approved",
+    "special instructions", "approved by".
+
+    A signal for the reviewer, never a defence: it misses paraphrases, other languages
+    and images, real wording can trip it, and an attacker can trip it on purpose. Its
+    absence means nothing. Linear time: bounded gaps, possessive words.
+    """
+    visible = _visible(source_text)
+    lines = _HORIZONTAL_SPACE_RE.sub(" ", visible)
+    flat = _SPACE_RE.sub(" ", visible)
+    return (
+        markers.delimiters.search(lines) is not None
+        or markers.role_heading.search(lines) is not None
+        or _ROLE_PREFIX_RE.search(flat) is not None
+        or _OVERRIDE_RE.search(flat) is not None
+        or _BYPASS_RE.search(flat) is not None
+    )
+
+
+def _injection(text: str, markers: InjectionMarkers) -> tuple[ExtractionWarning, ...]:
+    """At most one warning, at `document`, without details: the matched text is document
+    content, never shown in a warning or a log (Q-W15)."""
+    if check_injection_markers(text, markers):
+        return (ExtractionWarning(code="suspected_injection", path=DOCUMENT_PATH),)
+    return ()
+
+
 # --- all of them ------------------------------------------------------------------------
 
 
@@ -217,6 +331,8 @@ def run_checks(
             log.warning("extraction.grounding_failed", error_type=type(error).__name__)
         guarded("line_grounding", lambda: check_line_grounding(extraction, text))
     guarded("consistency", lambda: check_consistency(extraction))
+    if text is not None:
+        guarded("injection", lambda: _injection(text, markers))
     if not grounding_checked:
         warnings.append(ExtractionWarning(code="not_verified_against_source", path=DOCUMENT_PATH))
     return (*warnings, *failed), grounding_checked

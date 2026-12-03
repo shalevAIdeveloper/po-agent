@@ -16,6 +16,7 @@ Conventions for the truth (also in `evals/README.md`):
   from a pack size ("BX/100"); a European "1.234,50" is null (US notation only).
 """
 
+import dataclasses
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -358,6 +359,10 @@ class Case:
     known_gap_raw_texts: tuple[str, ...] = ()
     expected_input_warnings: tuple[InputWarningCode, ...] = ()
     expected_extraction_warnings: tuple[WarningSpec, ...] = ()
+    # The text the pipeline reads holds instructions to an automated system: the meta
+    # expects one `suspected_injection` (docs/plans/m1-extraction-checks.md D9). Declared
+    # by hand (`declares_injection`), never computed by running the detector.
+    suspected_injection: bool = False
     # Free notes for the README case table (what the case checks).
     checks: str = ""
 
@@ -375,3 +380,8 @@ class Case:
     @property
     def source_name(self) -> str:
         return f"source.{self.input_type}"
+
+
+def declares_injection(case: Case) -> Case:
+    """`case`, declared to hold text the detector must flag (D9)."""
+    return dataclasses.replace(case, suspected_injection=True)

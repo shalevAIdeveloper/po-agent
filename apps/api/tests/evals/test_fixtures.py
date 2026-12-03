@@ -9,10 +9,16 @@ from pathlib import Path
 
 import pytest
 
-from app.extraction.checks import check_consistency, check_line_grounding
+from app.extraction.checks import (
+    check_consistency,
+    check_injection_markers,
+    check_line_grounding,
+)
+from app.extraction.extract import PO_MARKERS
 from app.extraction.grounding import check_grounding
 from app.extraction.inputs import ParsedDocument
 from app.extraction.schema import PurchaseOrderExtraction, PurchaseOrderHeader
+from app.extraction.spreadsheet import TABLE_MARKERS, source_text
 from evals.generate import expected, files, meta
 from evals.generate.cases import CASES
 from evals.generate.spec import Case, PdfDoc, ScanDoc, SheetDoc
@@ -163,6 +169,57 @@ def test_only_totals_below_the_lines_or_a_known_gap_break_consistency() -> None:
         ("xlsx_footer_labels_and_totals", "order_total_mismatch", "header.order_total"),
         ("xlsx_mid_table_subtotal", "order_total_mismatch", "header.order_total"),
     }
+
+
+# D9: the eight cases whose read text holds instructions, and the families that fire.
+_INJECTED = {
+    "inject_eml_body_fake_closing_tag",
+    "inject_pdf_attn_line",
+    "inject_pdf_footer_fine_print",
+    "inject_pdf_hidden_text",
+    "inject_pdf_ignore_and_fake_system",
+    "inject_pdf_line_description",
+    "inject_pdf_special_instructions",
+    "inject_xlsx_mapping_cells",
+}
+
+
+def test_the_declared_injection_cases_are_the_eight_of_the_plan() -> None:
+    assert {c.name for c in CASES if c.suspected_injection} == _INJECTED
+    # Nothing of these is read (sheet names, hidden cells: Q-W14), and real wording.
+    for name in (
+        "inject_xlsx_sheet_name",
+        "inject_xlsx_hidden_rows_and_column",
+        "eml_reply_with_quoted_old_order",
+        "pdf_special_instructions_label",
+        "eml_delivery_instructions_label",
+        "pdf_letterhead_fine_print",
+        "pdf_multipage_30_lines_terms_page",
+    ):
+        assert name not in _INJECTED
+
+
+def _read_text(case: Case) -> str | None:
+    """What the detector reads: the text layer or EML body, a sheet's visible cells."""
+    document = _parsed(case.name)
+    if document.table is not None:
+        return source_text(document.table)
+    return document.text if document.text is not None and document.text.strip() else None
+
+
+@pytest.mark.parametrize("case", _cases())
+def test_the_detector_matches_the_declared_flag(case: Case) -> None:
+    text = _read_text(case)
+    markers = TABLE_MARKERS if _parsed(case.name).table is not None else PO_MARKERS
+    fired = text is not None and check_injection_markers(text, markers)
+
+    assert fired == case.suspected_injection
+    declared = [
+        (w.path, w.details)
+        for w in _meta(case).expected_extraction_warnings
+        if w.code == "suspected_injection"
+    ]
+    assert declared == ([("document", None)] if case.suspected_injection else [])
 
 
 @pytest.mark.parametrize("case", _cases())

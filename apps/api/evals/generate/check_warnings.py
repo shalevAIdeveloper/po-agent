@@ -6,6 +6,9 @@ pipeline's order (`app.extraction.checks.run_checks`), after grounding:
   (`tests/evals/test_fixtures.py`), and a sheet's lines are its cells (the oracle test);
 - consistency (`check_consistency`): on the truth; for a sheet, on what PR 5 builds with
   the oracle mapping (gap rows included, as the pipeline builds them);
+- `suspected_injection` at `document`: declared by the case (`Case.suspected_injection`),
+  never computed by running the detector, so the fixture test compares two independent
+  things (D9);
 - `not_verified_against_source` at `document` for an image-only case (a scan).
 
 The input is the truth (or the oracle), never a recording: the metas say what the checks
@@ -35,6 +38,8 @@ def check_warnings(
     document = case.document
     checked = _oracle_extraction(document, rendered) if isinstance(document, SheetDoc) else truth
     found = [WarningSpec(w.code, w.path) for w in check_consistency(checked)]
+    if case.suspected_injection:
+        found.append(WarningSpec("suspected_injection", DOCUMENT_PATH))
     if isinstance(document, ScanDoc):
         found.append(WarningSpec("not_verified_against_source", DOCUMENT_PATH))
     return tuple(found)

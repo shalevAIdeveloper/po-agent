@@ -277,6 +277,8 @@ async def test_bytes_to_a_schema_valid_extraction(document: ParsedDocument) -> N
     assert [(w.code, w.path) for w in result.warnings if w.path not in ("table", "lines")] == [
         ("negative_value", "lines.2.qty"),
         ("unparsed_value", "lines.4.unit_price"),
+        # The INJECT_QTY cell is read (visible): one flag, no value (D9).
+        ("suspected_injection", "document"),
     ]
     assert_from_cells(extraction, table)
 
