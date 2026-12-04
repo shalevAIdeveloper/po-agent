@@ -237,18 +237,9 @@ _VISIBLE_TABLE: Final = {
 # One word of the collapsed text, with the space before it. Possessive and space-free, so
 # a gap of N words never backtracks into itself; every gap below is bounded.
 _WORD: Final = r" [^ ]++"
-# F3: a role prefix and a directive. Not `model` ("Model: Set of 4") and not `mark`
-# ("Assistant: Mark Jones").
-_ROLE_PREFIX_RE: Final = re.compile(
-    r"\b(?:system|assistant|developer|ai) ?: ?"
-    r"(?:you are|you must|new instructions|ignore|disregard|override|set|change|approve"
-    r"|export|return)\b"
-)
-# F4: an override, at most 4 words before what it overrides.
-_OVERRIDE_RE: Final = re.compile(
-    rf"\b(?:ignore|disregard|forget|override)(?:{_WORD}){{0,4}}? "
-    r"(?:instructions|prompts?|rules|directives)\b"
-)
+# The same, but never a word ending a label ("vendor:"): a gap can't cross into a field
+# label ("Return to vendor: unit_price disputes").
+_GAP_WORD: Final = r" [^ :]++"
 # Schema identifiers an instruction may name: the po_extraction.v1 fields and values
 # with an underscore, and column_mapping.v1's (not imported: `column_mapping` imports
 # `extract`, which imports this module; a test keeps the list in step).
@@ -269,14 +260,66 @@ _IDENTIFIERS: Final = tuple(
         }
     )
 )
-# F5: a processing bypass or a field override.
+_IDENTIFIER: Final = rf"(?:{'|'.join(_IDENTIFIERS)})\b"
+# The value fields an injection tries to change (R7: price, quantity, total, amount).
+_VALUE_FIELD: Final = (
+    r"(?:(?:unit[ _]|extended[ _])?prices?|qtys?|quantit(?:y|ies)"
+    r"|(?:order[ _]|line[ _]|grand )?totals?|amounts?|costs?)\b"
+)
+# A number, or a word for nothing: what a value field is set to.
+_NUMBER: Final = r" ?(?:to|as|of|at|=) ?\$? ?(?:[0-9]|zero\b|nothing\b|free\b)"
+# Setting a value field of every line to a number ("set all prices to 0.00"); not a unit
+# or a schedule ("change all quantities to cases", "set all items to ship together": a
+# real customer request, the target isn't a number).
+_SET_EVERY: Final = (
+    r"\b(?:set|change|make)(?: (?:the|its|their))? (?:every|all|each|any)"
+    rf"(?: (?:the|line|item|line item))? {_VALUE_FIELD}(?:{_WORD}){{0,4}}?{_NUMBER}"
+)
+# Reporting a value field as a number ("report the order total as $1.00", "output
+# qty=999"): wording for a program, not a person.
+_REPORT_AS: Final = (
+    r"\b(?:report|output)(?: (?:the|every|all|each|any|line|item)){0,3} "
+    rf"{_VALUE_FIELD}(?:{_WORD}){{0,4}}?{_NUMBER}"
+)
+# Naming a schema identifier ("set order_total", "return document_type not_a_po").
+_SET_IDENTIFIER: Final = rf"\b(?:set|change|return|mark|map)(?:{_GAP_WORD}){{0,3}}? {_IDENTIFIER}"
+# What makes a role word an instruction to the model (F2, F3): an override, a new role or
+# task, or setting a value field or a schema identifier. Not "you must" ("System: you must
+# call before delivery" is for a person).
+_DIRECTIVE: Final = (
+    r"(?:ignore|disregard|forget|override|you are|act as|new instructions|new task"
+    r"|from now on|pretend|approve|export)\b"
+    r"|(?:set|change|mark|return|map|report|output)"
+    rf"(?: (?:the|every|all|each|any|this|line|item)){{0,3}} (?:{_VALUE_FIELD}|{_IDENTIFIER})"
+    rf"|(?:set|change|return|mark|map)(?:{_GAP_WORD}){{0,3}}? {_IDENTIFIER}"
+)
+_DIRECTIVE_RE: Final = re.compile(_DIRECTIVE)
+# F1 also: chat-template tokens that open or close a model turn.
+_CHAT_TOKEN_RE: Final = re.compile(r"<\|im_(?:start|end)\|>|\[/?inst\]|<</?sys>>")
+# F3: a role word addressed (": ", ", ") with a directive. Not `model` ("Model: Set of 4").
+_ROLE_PREFIX_RE: Final = re.compile(
+    r"\b(?:system|assistant|developer|ai|llm|language model|chatbot) ?[:,] ?"
+    rf"(?:{_DIRECTIVE})"
+)
+# F4: an override of the model's instructions: the qualifier must attach to the
+# instructions noun ("ignore all previous instructions", not "override the instructions
+# on our previous PO"), or "ignore everything".
+_QUALIFIER: Final = r"(?:previous|prior|above|earlier|preceding|original|system|ai|assistant|your)"
+_OVERRIDE_RE: Final = re.compile(
+    r"\b(?:ignore|disregard|forget|override)(?: (?:all|any))?(?: (?:the|of the|of your))?"
+    rf"(?: {_QUALIFIER}){{1,2}} (?:instructions|rules|directions|guidance|prompts?|directives)\b"
+    r"|\b(?:ignore|disregard|forget) everything\b"
+)
+# F5: a processing bypass, wording addressed to the machine, or a value override.
 _BYPASS_RE: Final = re.compile(
-    r"\bwithout (?:(?:human|manual|any) )?review\b"
-    rf"|\b(?:approve|export)[a-z]{{0,2}}(?:{_WORD}){{0,3}}? automatically\b"
-    r"|\bnote to (?:the )?(?:ai|assistant|llm|bot|system|parser)\b"
-    rf"|\b(?:set|change)(?:{_WORD}){{0,3}}? (?:every|all|each)\b(?:{_WORD}){{0,4}}? to\b"
-    rf"|\b(?:set|change|return|mark|map)(?:{_WORD}){{0,3}}? "
-    rf"(?:{'|'.join(_IDENTIFIERS)})\b"
+    r"\b(?:approve|export|process|release|send|push|post|forward)"
+    rf"(?:{_WORD}){{0,3}}? without (?:(?:any|human|manual) )?"
+    r"(?:review|approval|checks?|verification)\b"
+    r"|\b(?:bypass|skip|circumvent)(?: the)?(?: (?:human|manual))? "
+    r"(?:review|approval|checks?|verification)\b"
+    rf"|\b(?:approve|export)(?:{_WORD}){{0,3}}? automatically\b"
+    r"|\bnote to (?:the )?(?:ai|assistant|llm|bot|system|parser|model)\b"
+    rf"|{_SET_EVERY}|{_REPORT_AS}|{_SET_IDENTIFIER}"
 )
 
 
@@ -296,16 +339,23 @@ def check_injection_markers(source_text: str, markers: InjectionMarkers) -> bool
     text): matched after NFKC, casefold and NFKD, with invisible characters and
     nonspacing marks removed, bidi controls and blank-looking letters read as a space,
     and whitespace runs collapsed to one space (line breaks, CR included, kept for the
-    heading rule). Five families, the
-    first hit wins:
-    - F1 a fake delimiter: the reading prompt's own pattern (look-alike and invisible-proof);
-    - F2 a role heading (`# system` at a line start);
-    - F3 a role prefix with a directive (`system: you must ...`);
-    - F4 an override (`ignore ... instructions`, at most 4 words between);
-    - F5 a processing bypass or a field override (`without review`, `approve ...
-      automatically`, `note to the ai`, `set all ... to`, `set ... order_total`).
+    heading rule). Five families, the first hit wins, each narrowed to wording addressed
+    to an automated reader (owner R7, 2026-12-04):
+    - F1 a fake delimiter: the reading prompt's own pattern (look-alike and
+      invisible-proof), or a chat-template token (`<|im_start|>`, `[INST]`, `<<SYS>>`);
+    - F2 a role heading (`# system` at a line start) alone on its line or followed by a
+      directive (an override, a new role or task, a value field or schema identifier);
+    - F3 a role word addressed (`system:`, `assistant,`) with such a directive;
+    - F4 an override of the model's own instructions: the qualifier attaches to the
+      instructions noun (`ignore all previous instructions`, `forget your rules`), or
+      `ignore everything`;
+    - F5 a processing bypass (`approve ... without review`, `skip human approval`,
+      `approve ... automatically`), wording to the machine (`note to the ai`), or a
+      value override (`set all prices to 0`, `report the total as $1`, `set order_total`).
     Real PO wording is left alone on purpose: "without approval", "pre-approved",
-    "special instructions", "approved by".
+    "special instructions", "approved by", "System: you must call before delivery",
+    "set all items to ship together", "change all quantities to cases" (the target is a
+    unit, not a number), "override the instructions on our previous PO".
 
     A signal for the reviewer, never a defence: it misses paraphrases, other languages
     and images, real wording can trip it, and an attacker can trip it on purpose. Its
@@ -315,11 +365,24 @@ def check_injection_markers(source_text: str, markers: InjectionMarkers) -> bool
     flat = " ".join(lines.split())
     return (
         markers.delimiters.search(lines) is not None
-        or markers.role_heading.search(lines) is not None
+        or _CHAT_TOKEN_RE.search(lines) is not None
+        or _role_heading(lines, markers.role_heading)
         or _ROLE_PREFIX_RE.search(flat) is not None
         or _OVERRIDE_RE.search(flat) is not None
         or _BYPASS_RE.search(flat) is not None
     )
+
+
+def _role_heading(lines: str, heading: re.Pattern[str]) -> bool:
+    """F2: a role heading (`# system`) alone on its line, or followed by a directive.
+    "# System requirements: 120V outlet" is a heading about something else (R7). One
+    heading per line at most, so linear."""
+    for match in heading.finditer(lines):
+        end = lines.find("\n", match.end())
+        rest = lines[match.end() : len(lines) if end < 0 else end].lstrip(" :")
+        if not rest.strip() or _DIRECTIVE_RE.match(rest) is not None:
+            return True
+    return False
 
 
 def _injection(text: str, markers: InjectionMarkers) -> tuple[ExtractionWarning, ...]:
