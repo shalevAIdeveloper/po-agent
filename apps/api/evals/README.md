@@ -529,7 +529,12 @@ ADR 0015 has the rules and their reasons; in short:
   warnings vs the meta, failed extractions, calls, latency, cost. Every metric per tag.
   The report files also count warnings **per code** (`warnings_by_code`: matched /
   missing / unexpected over every case, codes and counts only, private cases included),
-  so each check's hits and false alarms on the recordings show at a glance.
+  so each check's hits and false alarms on the recordings show at a glance. The `.md`
+  report prints it as a table. The flag-only check codes (ADR 0016) are
+  `raw_text_not_found`, `line_ungrounded`, `extended_price_mismatch`,
+  `order_total_mismatch`, `not_verified_against_source`, `suspected_injection` and
+  `check_failed`; on the 85 committed recordings the first three never fire (unit tests
+  only), so a non-zero count there is new behaviour worth a look.
 
 ## Baseline
 `baseline.json` (`eval_baseline.v1`, `evals/baseline.py`) holds counts only: versions
