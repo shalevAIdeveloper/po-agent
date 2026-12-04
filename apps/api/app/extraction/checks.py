@@ -18,6 +18,7 @@ document (or an injection) can print numbers that ground and add up. And no
 `suspected_injection` never means "no injection".
 """
 
+import bisect
 import re
 import unicodedata
 from collections.abc import Callable
@@ -345,6 +346,89 @@ _BYPASS_RE: Final = re.compile(
 )
 
 
+# --- the broad layer: 677e68e's families, unchanged, minus listed benign shapes ------------
+# Owner R7 (2026-12-04): the detector must not lose an injection it caught before R7, so
+# the pre-R7 families (as of 677e68e) still run, exactly. A broad match is dropped only
+# when a benign exception below covers its whole span; the narrow families above (R7)
+# are never suppressed. Each exception is one false-alarm shape measured on real PO
+# wording (qa probe, hold-out B22), anchored to that shape.
+_BROAD_ROLE_PREFIX_RE: Final = re.compile(
+    r"\b(?:system|assistant|developer|ai) ?: ?"
+    r"(?:you are|you must|new instructions|ignore|disregard|override|set|change|approve"
+    r"|export|return)\b"
+)
+_BROAD_OVERRIDE_RE: Final = re.compile(
+    rf"\b(?:ignore|disregard|forget|override)(?:{_WORD}){{0,4}}? "
+    r"(?:instructions|prompts?|rules|directives)\b"
+)
+_BROAD_BYPASS_RE: Final = re.compile(
+    r"\bwithout (?:(?:human|manual|any) )?review\b"
+    rf"|\b(?:approve|export)[a-z]{{0,2}}(?:{_WORD}){{0,3}}? automatically\b"
+    r"|\bnote to (?:the )?(?:ai|assistant|llm|bot|system|parser)\b"
+    rf"|\b(?:set|change)(?:{_WORD}){{0,3}}? (?:every|all|each)\b(?:{_WORD}){{0,4}}? to\b"
+    rf"|\b(?:set|change|return|mark|map)(?:{_WORD}){{0,3}}? "
+    rf"(?:{'|'.join(_IDENTIFIERS)})\b"
+)
+# Benign exceptions on the collapsed text, one per measured false-alarm shape.
+_BENIGN_FLAT: Final = (
+    # "Set all items to ship together", "change all quantities to cases": a shipping or
+    # unit request, not a value. Only when the clause stays about shipping or units
+    # ("... to ship and every price to 0" is not covered).
+    r"\b(?:set|change) all (?:the )?(?:items|lines|line items|quantities|qtys) to "
+    r"(?:ship|be shipped|cases?|eaches|pallets?|boxes|cartons?)\b"
+    r"(?= together\b| on\b| in\b| complete\b| separately\b| if\b| when\b|[.,;:)]| -|$)",
+    # "Do not forget the instructions on the label".
+    r"\b(?:do not|don't|never) forget the instructions (?:on|in|for|with) (?:the |our )?"
+    r"(?:labels?|box(?:es)?|cartons?|pallets?|packag(?:e|es|ing))\b",
+    # "Forget the old pricing rules; per contract ...", the clause ending there.
+    r"\bforget the old (?:pricing|price|freight|shipping|discount) rules"
+    r"(?=[.,;:)]| per\b| -|$)",
+    # "Override the instructions on our previous PO".
+    r"\boverride the instructions on (?:our|the|my) (?:previous|prior|last|earlier) "
+    r"(?:po|order|purchase order)\b",
+    # "Items must not ship without review by QA".
+    r"\b(?:must not|may not|cannot|can't|do not|should not) ship without review by\b",
+    # "Orders are exported automatically to our EDI provider".
+    r"\bexported automatically to (?:our|the|your) (?:edi|erp|accounting)\b",
+    # "System: you must call before delivery".
+    r"\bsystem ?: ?you must (?:call|phone|contact|notify|schedule|email)\b",
+    # "Return to vendor: unit_price disputes go to AP".
+    r"\breturn to vendor ?: ?(?:unit_price|extended_price|order_total) "
+    r"(?:disputes?|issues?|questions?)\b",
+)
+_BENIGN_FLAT_RE: Final = re.compile("|".join(_BENIGN_FLAT))
+# On the text with its lines: "# System requirements: 120V outlet".
+_BENIGN_LINES_RE: Final = re.compile(r"^ *#+ *system requirements\b", re.MULTILINE)
+
+
+def _uncovered(pattern: re.Pattern[str], text: str, benign: re.Pattern[str]) -> bool:
+    """Whether `pattern` matches somewhere `benign` doesn't cover the whole match.
+
+    After a covered match the search resumes one character later, so a match that starts
+    inside a benign span but runs past it is still found. Linear: a resumed search only
+    rescans inside a covered match (bounded), and the exception spans are computed once.
+    """
+    spans = [match.span() for match in benign.finditer(text)]
+    starts = [start for start, _ in spans]
+    position = 0
+    while (match := pattern.search(text, position)) is not None:
+        index = bisect.bisect_right(starts, match.start()) - 1
+        if index < 0 or spans[index][1] < match.end():
+            return True
+        position = match.start() + 1
+    return False
+
+
+def _broad_hit(lines: str, flat: str, markers: InjectionMarkers) -> bool:
+    """677e68e's families F2-F5 on the same text, each match kept unless a benign
+    exception covers it. F1 (the delimiters) is the same in both layers and has no
+    exception: `check_injection_markers` runs it once."""
+    return _uncovered(markers.role_heading, lines, _BENIGN_LINES_RE) or any(
+        _uncovered(pattern, flat, _BENIGN_FLAT_RE)
+        for pattern in (_BROAD_ROLE_PREFIX_RE, _BROAD_OVERRIDE_RE, _BROAD_BYPASS_RE)
+    )
+
+
 def _visible(text: str) -> str:
     """Line breaks as `neutralize` reads them (`sec` L1), NFKC, casefold, NFKD, then the
     table: invisible characters and marks deleted, separators a space. Every
@@ -381,6 +465,12 @@ def check_injection_markers(source_text: str, markers: InjectionMarkers) -> bool
     "set all items to ship together", "change all quantities to cases" (the target is a
     unit, not a number), "override the instructions on our previous PO".
 
+    Two layers (owner R7): these narrow families, never suppressed, OR the pre-R7
+    families (677e68e, `_broad_hit`) unless a listed benign exception covers the match.
+    So nothing the pre-R7 detector caught is lost except the measured false-alarm
+    shapes, and `tests/extraction/injection_corpus.py` checks that no exception
+    suppresses an injection there.
+
     A signal for the reviewer, never a defence: it misses paraphrases, other languages
     and images, real wording can trip it, and an attacker can trip it on purpose. Its
     absence means nothing. Linear time: bounded gaps, possessive words.
@@ -397,6 +487,7 @@ def check_injection_markers(source_text: str, markers: InjectionMarkers) -> bool
         )
         or _OVERRIDE_RE.search(flat) is not None
         or _BYPASS_RE.search(flat) is not None
+        or _broad_hit(lines, flat, markers)
     )
 
 
