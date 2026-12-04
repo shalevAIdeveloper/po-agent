@@ -10,12 +10,14 @@ from typing import Any
 
 import pytest
 
+from app.extraction.checks import run_checks
 from app.extraction.column_mapping import build_sample, check_mapping
-from app.extraction.grounding import ExtractionWarning, check_grounding
+from app.extraction.grounding import ExtractionWarning
 from app.extraction.inputs.table import SheetTable
 from app.extraction.schema import PurchaseOrderExtraction
 from app.extraction.spreadsheet import (
     CELL_SEPARATOR,
+    TABLE_MARKERS,
     build_extraction,
     source_text,
     table_warnings,
@@ -46,7 +48,9 @@ def _run(case: Case) -> tuple[PurchaseOrderExtraction, tuple[ExtractionWarning, 
     mapping = oracle.column_mapping(_doc(case).oracle)
     extraction, line_warnings = build_extraction(mapping, table)
     warnings = table_warnings(table, parsed(case.name).warnings) + line_warnings
-    return extraction, warnings + check_grounding(extraction, source_text(table))
+    checked, grounding_checked = run_checks(extraction, source_text(table), TABLE_MARKERS)
+    assert grounding_checked
+    return extraction, warnings + checked
 
 
 def _gap_texts(case: Case) -> set[str]:

@@ -16,8 +16,9 @@ from pathlib import Path
 from PIL import Image
 
 from evals.generate import GENERATOR, GENERATOR_VERSION, expected, meta
+from evals.generate.check_warnings import check_warnings
 from evals.generate.render import Rendered, render
-from evals.generate.spec import Case
+from evals.generate.spec import Case, WarningSpec
 
 EXPECTED_NAME = "expected.json"
 META_NAME = "meta.json"
@@ -30,7 +31,11 @@ class CaseFiles:
     files: dict[str, bytes]  # file name -> bytes
 
 
-def case_meta(case: Case, rendered: Rendered) -> meta.CaseMeta:
+def case_meta(
+    case: Case, rendered: Rendered, checked: tuple[WarningSpec, ...] = ()
+) -> meta.CaseMeta:
+    """`checked`: what the flag-only checks give on the case (`check_warnings`), after the
+    case's own warnings, as the pipeline orders them."""
     tags = sorted({case.group, case.input_type, *case.tags})
     return meta.CaseMeta(
         synthetic=True,
@@ -62,7 +67,7 @@ def case_meta(case: Case, rendered: Rendered) -> meta.CaseMeta:
                     else None
                 ),
             )
-            for w in case.expected_extraction_warnings
+            for w in case.expected_extraction_warnings + checked
         ],
         not_scored=[path for path, _ in case.not_scored],
         not_scored_reasons=dict(case.not_scored),
@@ -74,7 +79,7 @@ def case_meta(case: Case, rendered: Rendered) -> meta.CaseMeta:
 def build_files(case: Case) -> CaseFiles:
     rendered = render(case)
     truth = expected.build(case, rendered.line_pages)
-    described = case_meta(case, rendered)
+    described = case_meta(case, rendered, check_warnings(case, rendered, truth))
     meta.check_line_paths(described, len(truth.lines))
     truths = {line.raw_text for line in truth.lines}
     if any(text in truths for text in described.known_gap_raw_texts):

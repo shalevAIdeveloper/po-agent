@@ -77,6 +77,7 @@ Each rule produces a typed flag on the order or line (`severity: info|warning|er
 - Duplicate customer PO number for the same customer.
 - Unknown customer / unknown ship-to.
 - Line total ≠ qty × unit price; header total ≠ sum of lines.
+  - Line total / header total checks computed at extraction since M1 (ADR 0016), `price_per` respected; M4 adds `severity` on the same functions.
 - Product inactive.
 
 ### F5 — Review UI

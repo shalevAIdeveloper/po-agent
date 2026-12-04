@@ -14,7 +14,13 @@
   "sender_email": "supplies@juniperdell.example.com",
   "received_at": "2026-11-16T09:30:00Z",
   "expected_input_warnings": [],
-  "expected_extraction_warnings": [],
+  "expected_extraction_warnings": [
+    {
+      "code": "not_verified_against_source",
+      "path": "document",
+      "details": null
+    }
+  ],
   "not_scored": [],
   "not_scored_reasons": {},
   "known_gap": [],

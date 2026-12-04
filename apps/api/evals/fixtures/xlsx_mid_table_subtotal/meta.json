@@ -33,6 +33,11 @@
         "hidden_columns": null,
         "count": null
       }
+    },
+    {
+      "code": "order_total_mismatch",
+      "path": "header.order_total",
+      "details": null
     }
   ],
   "not_scored": [],

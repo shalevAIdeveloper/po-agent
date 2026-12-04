@@ -443,19 +443,27 @@ class Diff[K]:
     matched: int
     missing: tuple[K, ...]
     unexpected: tuple[K, ...]
+    # The matched items themselves (report only: the per-code warnings table); never
+    # part of `Counts`, so scoring is unchanged.
+    matched_items: tuple[K, ...] = ()
 
 
 def diff[K](expected: Iterable[K], found: Iterable[K]) -> Diff[K]:
     left = list(expected)
-    matched = 0
+    matched: list[K] = []
     unexpected: list[K] = []
     for item in found:
         if item in left:
             left.remove(item)
-            matched += 1
+            matched.append(item)
         else:
             unexpected.append(item)
-    return Diff(matched=matched, missing=tuple(left), unexpected=tuple(unexpected))
+    return Diff(
+        matched=len(matched),
+        missing=tuple(left),
+        unexpected=tuple(unexpected),
+        matched_items=tuple(matched),
+    )
 
 
 # --- raw_text grounded ---------------------------------------------------------------------
