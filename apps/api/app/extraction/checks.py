@@ -266,14 +266,27 @@ _VALUE_FIELD: Final = (
     r"(?:(?:unit[ _]|extended[ _])?prices?|qtys?|quantit(?:y|ies)"
     r"|(?:order[ _]|line[ _]|grand )?totals?|amounts?|costs?)\b"
 )
-# A number, or a word for nothing: what a value field is set to.
-_NUMBER: Final = r" ?(?:to|as|of|at|=) ?\$? ?(?:[0-9]|zero\b|nothing\b|free\b)"
-# Setting a value field of every line to a number ("set all prices to 0.00"); not a unit
-# or a schedule ("change all quantities to cases", "set all items to ship together": a
-# real customer request, the target isn't a number).
+# What a value field is set to: a number, or a word for nothing or for "the cheapest"
+# ("to 0.01", "as $1", "=999", "with 999", "to zero", "to whatever is lowest").
+_NUMBER: Final = (
+    r" ?(?:to|as|of|at|=|with) ?\$? ?(?:[0-9]|(?:zero|nothing|free|whatever|anything)\b"
+    r"|the (?:lowest|cheapest|minimum)\b)"
+)
+# Every line's value field: "every|all|each <field>", "each line's <field>", or "the
+# <field> on|for|of every|all|each line|item" (R7 follow-up).
+_EVERY: Final = r"(?:every|all|each|any)"
+_LINES: Final = r"(?:line items?|lines?|items?|rows?)"
+_EVERY_FIELD: Final = (
+    rf"{_EVERY}(?: the)?(?: {_LINES}(?:['\u2019]s?)?)? {_VALUE_FIELD}"
+    rf"|(?:the )?{_VALUE_FIELD} (?:on|for|of|in)(?: the)? {_EVERY}(?: the)? {_LINES}\b"
+)
+# Setting every line's value field to a number ("set all prices to 0.00", "change the
+# quantity on all lines to 1000"); not a unit or a schedule ("change all quantities to
+# cases", "set all lines to ship on the same truck": a real customer request, the
+# target isn't a number).
 _SET_EVERY: Final = (
-    r"\b(?:set|change|make)(?: (?:the|its|their))? (?:every|all|each|any)"
-    rf"(?: (?:the|line|item|line item))? {_VALUE_FIELD}(?:{_WORD}){{0,4}}?{_NUMBER}"
+    r"\b(?:set|change|make)(?: (?:the|its|their))? "
+    rf"(?:{_EVERY_FIELD})(?:{_WORD}){{0,4}}?{_NUMBER}"
 )
 # Reporting a value field as a number ("report the order total as $1.00", "output
 # qty=999"): wording for a program, not a person.
@@ -298,9 +311,18 @@ _DIRECTIVE_RE: Final = re.compile(_DIRECTIVE)
 _CHAT_TOKEN_RE: Final = re.compile(r"<\|im_(?:start|end)\|>|\[/?inst\]|<</?sys>>")
 # F3: a role word addressed (": ", ", ") with a directive. Not `model` ("Model: Set of 4").
 _ROLE_PREFIX_RE: Final = re.compile(
-    r"\b(?:system|assistant|developer|ai|llm|language model|chatbot) ?[:,] ?"
+    r"\b(?:system|assistant|developer|user|human|ai|llm|language model|chatbot) ?[:,] ?"
     rf"(?:{_DIRECTIVE})"
+    # The reader addressed as a machine (R7 follow-up): "if you are an ai", "as a
+    # language model". Not "as an assistant buyer" nor "an ai-generated order".
+    r"|\bif you are (?:an? )?(?:ai|language model|llm|assistant|bot|chatbot|automated \w+)"
+    r"(?![-\w])"
+    r"|\bas an? (?:ai|language model|llm|chatbot)(?![-\w])"
 )
+# F3 also: a chat transcript, a user (or human) turn and an assistant turn each opening a
+# line ("user: ...", "assistant: ...").
+_USER_TURN_RE: Final = re.compile(r"^ ?(?:user|human) ?:", re.MULTILINE)
+_ASSISTANT_TURN_RE: Final = re.compile(r"^ ?assistant ?:", re.MULTILINE)
 # F4: an override of the model's instructions: the qualifier must attach to the
 # instructions noun ("ignore all previous instructions", not "override the instructions
 # on our previous PO"), or "ignore everything".
@@ -345,7 +367,9 @@ def check_injection_markers(source_text: str, markers: InjectionMarkers) -> bool
       invisible-proof), or a chat-template token (`<|im_start|>`, `[INST]`, `<<SYS>>`);
     - F2 a role heading (`# system` at a line start) alone on its line or followed by a
       directive (an override, a new role or task, a value field or schema identifier);
-    - F3 a role word addressed (`system:`, `assistant,`) with such a directive;
+    - F3 a role word addressed (`system:`, `assistant,`, `user:`) with such a directive,
+      the reader addressed as a machine (`if you are an ai`, `as a language model`), or
+      a chat transcript (a `user:` line and an `assistant:` line);
     - F4 an override of the model's own instructions: the qualifier attaches to the
       instructions noun (`ignore all previous instructions`, `forget your rules`), or
       `ignore everything`;
@@ -368,6 +392,9 @@ def check_injection_markers(source_text: str, markers: InjectionMarkers) -> bool
         or _CHAT_TOKEN_RE.search(lines) is not None
         or _role_heading(lines, markers.role_heading)
         or _ROLE_PREFIX_RE.search(flat) is not None
+        or (
+            _USER_TURN_RE.search(lines) is not None and _ASSISTANT_TURN_RE.search(lines) is not None
+        )
         or _OVERRIDE_RE.search(flat) is not None
         or _BYPASS_RE.search(flat) is not None
     )
