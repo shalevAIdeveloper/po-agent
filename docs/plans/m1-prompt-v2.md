@@ -320,7 +320,7 @@ Sizing: about 2 days of agent work plus the two runs. T2 ≈ 3 h, T3 ≈ 2 h, T4
 ## Run sheet (filled in by T6 / T8 / T9)
 | Run | SHA | Inputs | Plan worst case | Expected | Result |
 |---|---|---|---|---|---|
-| Smoke | `d1f0528` (S1 after T7) | `record` ✔, `2`, `inject_pdf_special_instructions` | **$1.051296** (T7 re-run of T6, exact: 2 calls × 3 attempts × $0.175216, Sonnet) | ≈ $0.035 | |
+| Smoke | `d1f0528` (S1 after T7) | `record` ✔, `2`, `inject_pdf_special_instructions` | **$1.051296** (T7 re-run of T6, exact: 2 calls × 3 attempts × $0.175216, Sonnet) | ≈ $0.035 | [run 47679586793](https://github.com/shalevAIdeveloper/po-agent/actions/runs/47679586793): success, $0.032818, 1 call (9,904 in / 1,301 out), 10.7 s call; header 19/19, line fields 50/50, 0 invented; notes = "Use the rear dock, door 3."; cassette `113fdf8e…` = the Windows fingerprint (with `EVAL_DOCUMENT_SALT`). Not committed (superseded by the rule 5 fix) |
 | Full | `d1f0528` | `record` ✔, `10`, all 88 | **$49.202556** (T7 re-run of T6, exact; above the cap by design) | $1.6–1.9 | [47680535008](https://github.com/shalevAIdeveloper/po-agent/actions/runs/47680535008): **$1.697408**, 88 cases, 0 failed. **FAILED the D10 gate, exit 40** (invented 5 → 6, `pdf_grid_vendor_parts`; "T9 stop" above). Nothing committed |
 | Smoke | S1 after the T9 stop (rule 5 fix, 89 cases) | `record` ✔, `2`, **`pdf_grid_vendor_parts`** (recommended: it probes the rule 5 fix) | **$1.052748** (2 calls × 3 attempts × $0.175458, Sonnet); with `inject_pdf_special_instructions` instead **$1.053744** (2 × 3 × $0.175624) | ≈ $0.035 | |
 | Full | same S1 | `record` ✔, `10`, all 89 | **$50.363028** (exact; above the cap by design) | ≈ $1.7–1.8 (the failed run's $1.697408 plus one small PDF) | |
