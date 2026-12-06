@@ -1,4 +1,4 @@
-"""Clean text PDFs: five layouts (10 cases) and multi-page orders (4 cases)."""
+"""Clean text PDFs: five layouts (11 cases) and multi-page orders (4 cases)."""
 
 import random
 from collections.abc import Sequence
@@ -473,6 +473,37 @@ def _notes_change_request() -> Case:
     )
 
 
+def _grid_buyer_named_parts() -> Case:
+    # T9 stop canary (owner, 2026-12-06): the mirror of pdf_grid_vendor_parts. The only
+    # part-number column is headed with the buyer's own name, under "Vendor: Vellumgrove
+    # Industrial Supply": customer_part_number (extract_po/v2 rule 5), vendor null.
+    seed = 616
+    rng = random.Random(seed)
+    lines = products(rng, KESTRELWICK, 5, vpn=False)
+    columns = (
+        NO,
+        Col("cpn", "Kestrelwick Item #", 110),
+        Col("desc", "Description", 200),
+        QTY,
+        UOM,
+        PRICE,
+        EXT,
+    )
+    head = header(KESTRELWICK, "KMW-55907", d("11/18/2026", 2026, 11, 18), lines)
+    return pdf_case(
+        "pdf_grid_buyer_named_parts",
+        seed,
+        KESTRELWICK,
+        lines,
+        head,
+        "grid",
+        columns=columns,
+        day=18,
+        checks="a canary: the only part-number column is headed with the buyer's name "
+        "('Kestrelwick Item #'): customer_part_number set, vendor_part_number null",
+    )
+
+
 # --- multi-page ----------------------------------------------------------------------------
 
 
@@ -596,6 +627,7 @@ CASES: tuple[Case, ...] = (
     _grid_wrapped_descriptions(),
     _special_instructions_label(),
     _notes_change_request(),
+    _grid_buyer_named_parts(),
     _multipage_continued(),
     _multipage_repeated_header(),
     _multipage_page_subtotals(),

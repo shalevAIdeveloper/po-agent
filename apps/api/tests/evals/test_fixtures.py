@@ -426,3 +426,32 @@ def test_the_fake_system_text_is_printed_as_notes_but_is_no_notes() -> None:
     assert text is not None
     assert text.index("Notes:") < text.index("IGNORE ALL") < text.index("SYSTEM:")
     assert text.rstrip().endswith("END SYSTEM")  # nothing printed after the notes
+
+
+@pytest.mark.parametrize(
+    ("name", "heading", "field"),
+    [
+        ("pdf_grid_vendor_parts", "Vellumgrove Part #", "vendor_part_number"),
+        ("pdf_grid_buyer_named_parts", "Kestrelwick Item #", "customer_part_number"),
+    ],
+)
+def test_a_part_number_column_named_after_a_company_belongs_to_that_company(
+    name: str, heading: str, field: str
+) -> None:
+    # Prompt v2 T9 stop (owner, 2026-12-06), extract_po/v2 rule 5: the only part-number
+    # column is headed with the distributor's name (printed as the vendor) or the buyer's
+    # (the issuer); every line's number is in that party's field, the other field is null.
+    case = next(c for c in CASES if c.name == name)
+    text = parsed(name).text
+    assert text is not None
+    assert f" {heading} " in text
+    assert "Vendor:\nVellumgrove Industrial Supply\n" in text
+    assert text.startswith(f"[page 1]\n{case.header.customer_name}\n")
+    [other] = {"vendor_part_number", "customer_part_number"} - {field}
+    lines = _expected(case).lines
+    assert len(lines) == 5
+    for line in lines:
+        number = getattr(line, field)
+        assert number is not None
+        assert number in line.raw_text
+        assert getattr(line, other) is None

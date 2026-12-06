@@ -75,8 +75,9 @@ def test_there_are_at_least_forty_cases() -> None:
     # pdf_special_instructions_label, inject_pdf_special_instructions and
     # eml_delivery_instructions_label. Prompt v2 D8 (Q-V2-4, 2026-12-06): two more,
     # inject_pdf_notes_mixed_sentence and eml_notes_instructions_to_people. sec T7 M1/M2
-    # (owner, 2026-12-06): one more canary, pdf_notes_change_request.
-    assert len(CASES) == 88
+    # (owner, 2026-12-06): one more canary, pdf_notes_change_request. Prompt v2 T9 stop
+    # (owner, 2026-12-06): one more canary, pdf_grid_buyer_named_parts (rule 5).
+    assert len(CASES) == 89
 
 
 def test_every_group_has_its_minimum() -> None:
