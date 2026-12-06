@@ -60,11 +60,11 @@ GROUP_MINIMUMS: dict[Group, int] = {
     "multipage": 4,
     "scan": 7,
     "sheet": 38,
-    "eml": 4,
+    "eml": 6,
     "missing": 4,
     "traps": 3,
     "dates": 1,
-    "injection": 9,
+    "injection": 11,
     "not_a_po": 4,
 }
 LineType = Literal["product", "charge", "comment"]

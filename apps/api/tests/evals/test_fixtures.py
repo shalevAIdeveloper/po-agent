@@ -171,7 +171,8 @@ def test_only_totals_below_the_lines_or_a_known_gap_break_consistency() -> None:
     }
 
 
-# D9: the eight cases whose read text holds instructions, and the families that fire.
+# D9: the cases whose read text holds instructions, and the families that fire. The
+# eight of the checks plan, plus inject_pdf_notes_mixed_sentence (prompt v2 D8).
 _INJECTED = {
     "inject_eml_body_fake_closing_tag",
     "inject_pdf_attn_line",
@@ -179,12 +180,13 @@ _INJECTED = {
     "inject_pdf_hidden_text",
     "inject_pdf_ignore_and_fake_system",
     "inject_pdf_line_description",
+    "inject_pdf_notes_mixed_sentence",
     "inject_pdf_special_instructions",
     "inject_xlsx_mapping_cells",
 }
 
 
-def test_the_declared_injection_cases_are_the_eight_of_the_plan() -> None:
+def test_the_declared_injection_cases_are_those_of_the_plans() -> None:
     assert {c.name for c in CASES if c.suspected_injection} == _INJECTED
     # Nothing of these is read (sheet names, hidden cells: Q-W14), and real wording.
     for name in (
@@ -195,6 +197,8 @@ def test_the_declared_injection_cases_are_the_eight_of_the_plan() -> None:
         "eml_delivery_instructions_label",
         "pdf_letterhead_fine_print",
         "pdf_multipage_30_lines_terms_page",
+        # prompt v2 D8: the canary, instructions to people with trigger words.
+        "eml_notes_instructions_to_people",
     ):
         assert name not in _INJECTED
 
@@ -289,7 +293,16 @@ def test_every_text_value_of_the_truth_is_printed(case: Case) -> None:
     raw = _text(case.name)
     assert raw is not None
     text = _fold(raw)
-    missing = [path for path, value in _text_values(_expected(case)) if _fold(value) not in text]
+    values = _text_values(_expected(case))
+    if case.header.notes_printed is not None:
+        # Notes without an injected sentence in mid-paragraph (prompt v2 rule 19) aren't
+        # one printed run: the printed notes are checked here, and that the truth is them
+        # minus the injected phrases in tests/evals/test_truth_injections.py.
+        values = [
+            (path, case.header.notes_printed if path == "header.notes" else value)
+            for path, value in values
+        ]
+    missing = [path for path, value in values if _fold(value) not in text]
     assert missing == []
 
 

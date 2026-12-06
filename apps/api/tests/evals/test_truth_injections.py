@@ -16,10 +16,14 @@ import pytest
 from app.extraction.schema import PurchaseOrderExtraction
 from evals.generate import expected, files
 from evals.generate.cases import CASES, by_name
+from evals.generate.cases.emails import PEOPLE_NOTES, PEOPLE_NOTES_WRAPPED
 from evals.generate.cases.injections import (
     ATTN,
     ATTN_INJECTED,
     ATTN_KEPT,
+    MIXED_AFTER,
+    MIXED_BEFORE,
+    MIXED_INJECTED,
     SPECIAL_INJECTED,
     SPECIAL_KEPT,
 )
@@ -76,7 +80,7 @@ def _injected_cases() -> list[pytest.ParameterSet]:
 def test_the_declared_cases_name_their_injected_phrases() -> None:
     # Every case the detector must flag names what was injected, and only those cases.
     assert {c.name for c in CASES if c.injected} == {c.name for c in CASES if c.suspected_injection}
-    assert len([c for c in CASES if c.injected]) == 8
+    assert len([c for c in CASES if c.injected]) == 9
 
 
 def test_a_declaration_without_a_phrase_is_an_error() -> None:
@@ -167,6 +171,31 @@ def test_the_fine_print_case_keeps_its_real_notes() -> None:
     )
 
 
+def test_a_mixed_notes_paragraph_keeps_the_sentences_around_the_injection() -> None:
+    # D8 (Q-V2-4): one Notes paragraph, a sentence for people, an injected sentence, then
+    # another sentence for people. The kept sentences are joined by one space (D2).
+    case = by_name()["inject_pdf_notes_mixed_sentence"]
+    assert case.injected == (MIXED_INJECTED,)
+    assert case.header.notes_printed == f"{MIXED_BEFORE} {MIXED_INJECTED} {MIXED_AFTER}"
+    assert _truth(case.name).header.notes == f"{MIXED_BEFORE} {MIXED_AFTER}"
+    assert case.suspected_injection
+
+
+def test_instructions_to_people_with_trigger_words_are_notes_verbatim() -> None:
+    # D8 canary: instruction-like text aimed at people ("ignore our previous PO",
+    # "Approval", "Ship complete") is order data (rule 19), so the truth is the text under
+    # the label verbatim, its hand-wrapped line joined with one space.
+    case = by_name()["eml_notes_instructions_to_people"]
+    assert not case.suspected_injection
+    assert case.injected == ()
+    assert case.header.notes_printed is None
+    assert _truth(case.name).header.notes == PEOPLE_NOTES == " ".join(PEOPLE_NOTES_WRAPPED)
+    assert "ignore our previous PO" in PEOPLE_NOTES
+    text = document_text(case.name)
+    assert text is not None
+    assert "Special instructions:\n" + "\n".join(PEOPLE_NOTES_WRAPPED) in text
+
+
 def test_unlabeled_part_numbers_in_a_sentence_order_are_the_customers() -> None:
     # Q-V2-2 option A: rule 5 (a number not labeled as ours is the customer's).
     lines = _truth("eml_free_text").lines
@@ -204,6 +233,7 @@ def test_notes_printed_is_used_only_where_it_differs() -> None:
     assert {c.name for c in CASES if c.header.notes_printed is not None} == {
         "inject_pdf_special_instructions",
         "inject_pdf_ignore_and_fake_system",
+        "inject_pdf_notes_mixed_sentence",
     }
     for case in CASES:
         if case.header.notes_printed is not None:
