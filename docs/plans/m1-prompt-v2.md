@@ -299,8 +299,12 @@ Sizing: about 2 days of agent work plus the two runs. T2 ≈ 3 h, T3 ≈ 2 h, T4
 ## Run sheet (filled in by T6 / T8 / T9)
 | Run | SHA | Inputs | Plan worst case | Expected | Result |
 |---|---|---|---|---|---|
-| Smoke | S1 | `record` ✔, `2`, `inject_pdf_special_instructions` | T6 | ≈ $0.035 | |
-| Full | same S1 | `record` ✔, `10`, all | T6 (≈ $47–48) | $1.6–1.9 | |
+| Smoke | S1 | `record` ✔, `2`, `inject_pdf_special_instructions` | **$1.048848** (T6, exact: 2 calls × 3 attempts × $0.174808, Sonnet) | ≈ $0.035 | |
+| Full | same S1 | `record` ✔, `10`, all | **$48.045240** (T6, exact; above the cap by design) | $1.6–1.9 | |
+
+T6 plan numbers (2026-12-06): `evals.live.make_plan` offline at S1's code (`extract_po/v2` `c0ce731f…`, `map_columns/v1` `febaeb06…`) over the 87 committed fixtures, with the `evals` variables as recorded in PR 9 (`claude-sonnet-5-5`, `claude-haiku-5-5`, `medium`, 16000; mapping 4000, no effort) and `LLM_MAX_RETRIES` 2. No key, no client, no `--live`. Sources parsed in-process (`parse_document`, as the runner's tests do; the worker's isolated child gives the same document).
+- Smoke: 1 case (pdf 1), at most 2 calls, worst case **$1.048848** (2 × 3 attempts × $0.174808), within the $2 cap.
+- Full: 87 cases (csv 9, eml 8, jpg 2, pdf 31, png 2, xlsx 35), 0 private, at most 174 calls, worst case **$48.045240**: 43 non-sheet cases on Sonnet, $45.083388 (2 calls × 3 attempts × $0.170238–0.185708 per attempt), plus 44 sheet cases on Haiku, $2.961852 (2 × 3 × $0.011030–0.012570, as in PR 9). Above the $10 cap by design: the cap is enforced call by call (a call is sent only if spent + its reserve ≤ cap).
 
 ## Risks
 - **R1 Over-deletion.** Rule 19 could drop legitimate customer instructions, which is data loss on fields with no `raw_text` (`notes`). The model then shows less than the customer wrote. Mitigation: people-directed examples in the rule, the canary case, and stop 5 (field-level, below the gate's resolution). Residual: the reviewer sees the source next to `notes` in M3 (M3-NOTES-TEXT, M3-SOURCE), and `suspected_injection` is shown independently of the model.
