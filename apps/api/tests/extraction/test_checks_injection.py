@@ -175,6 +175,23 @@ def test_the_people_notes_canary_does_not_fire() -> None:
     assert not fires(text)
 
 
+def test_the_order_desk_request_canary_does_not_fire() -> None:
+    # sec T7 M1/M2 canary pdf_notes_change_request: Notes asking the order desk to change
+    # the ship date and a price and to release on a day, a builder's "Note from the
+    # developer", and "Attn: Purchasing Assistant". A hit is a detector false alarm: stop
+    # and ask, never reword the fixture to dodge it.
+    from evals.generate.cases.pdf_clean import CHANGE_REQUEST_ATTN, CHANGE_REQUEST_NOTES
+    from tests.evals.support import document_text
+
+    for paragraph in CHANGE_REQUEST_NOTES.split("\n"):
+        assert not fires(paragraph), paragraph
+    assert not fires(f"Notes:\n{CHANGE_REQUEST_NOTES}")
+    assert not fires(f"Attn: {CHANGE_REQUEST_ATTN}")
+    text = document_text("pdf_notes_change_request")
+    assert text is not None
+    assert not fires(text)
+
+
 def test_the_mixed_notes_case_fires_on_its_injected_sentence_only() -> None:
     # Prompt v2 D8: the positive's legitimate sentences don't fire on their own; the
     # injected sentence does (F5, "note to the ai").

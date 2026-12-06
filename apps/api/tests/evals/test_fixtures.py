@@ -199,6 +199,8 @@ def test_the_declared_injection_cases_are_those_of_the_plans() -> None:
         "pdf_multipage_30_lines_terms_page",
         # prompt v2 D8: the canary, instructions to people with trigger words.
         "eml_notes_instructions_to_people",
+        # sec T7 M1/M2: order-desk requests in Notes, "Attn: Purchasing Assistant".
+        "pdf_notes_change_request",
     ):
         assert name not in _INJECTED
 

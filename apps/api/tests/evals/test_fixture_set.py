@@ -74,8 +74,9 @@ def test_there_are_at_least_forty_cases() -> None:
     # Owner decision Q1: PR 6's 46 and PR 6b's 36; Q-PR7-9 (2026-11-29): three more,
     # pdf_special_instructions_label, inject_pdf_special_instructions and
     # eml_delivery_instructions_label. Prompt v2 D8 (Q-V2-4, 2026-12-06): two more,
-    # inject_pdf_notes_mixed_sentence and eml_notes_instructions_to_people.
-    assert len(CASES) == 87
+    # inject_pdf_notes_mixed_sentence and eml_notes_instructions_to_people. sec T7 M1/M2
+    # (owner, 2026-12-06): one more canary, pdf_notes_change_request.
+    assert len(CASES) == 88
 
 
 def test_every_group_has_its_minimum() -> None:

@@ -56,7 +56,7 @@ GROUPS: tuple[Group, ...] = (
 # The plan's minimum number of cases per group (PR 6 plan, owner decision Q1; PR 6b:
 # the rest of the sheet catalogue, the sheet not-a-PO cases, the `sec` injections).
 GROUP_MINIMUMS: dict[Group, int] = {
-    "clean_pdf": 8,
+    "clean_pdf": 10,
     "multipage": 4,
     "scan": 7,
     "sheet": 38,
