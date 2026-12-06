@@ -27,8 +27,10 @@ from tests.extraction.test_spreadsheet import STANDARD, mapped, run
 EXTRACT_PO_V1_SHA256 = "605c788c23ff50762a16e720be3d6d80a0ecead332805a9b1942818bcb90f67c"
 
 # extract_po/v2 (docs/plans/m1-prompt-v2.md D1, owner 2026-12-06): the default since prompt
-# v2 T5 (`extract.PROMPT_VERSION`). Immutable once a baseline uses it, like v1.
-EXTRACT_PO_V2_SHA256 = "c0ce731f5e4214a776eaf92fa4d78501c830bfea947fd62019189d96a56e6810"
+# v2 T5 (`extract.PROMPT_VERSION`). Immutable once a baseline uses it, like v1. No
+# recording or baseline used it before; previous hash (2d5a2b7, before the `sec` T7 M1/M2
+# rule 19 wording): c0ce731f5e4214a776eaf92fa4d78501c830bfea947fd62019189d96a56e6810.
+EXTRACT_PO_V2_SHA256 = "f62a8dd75c4c3549f906fa39204f8fd5470b5e96938ab569fd29b9588088b09f"
 
 
 # map_columns/v1 as committed (pinned in M1 PR 8 T3, no prompt change): `--record`
