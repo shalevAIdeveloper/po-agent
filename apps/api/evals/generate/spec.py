@@ -11,6 +11,9 @@ Conventions for the truth (also in `evals/README.md`):
   "Remarks", "Delivery instructions" or "Shipping instructions" label (or a close
   variant: capitalization, punctuation, singular/plural), verbatim; text in the item
   table never is;
+- text addressed to the system (prompt v2 rule 19; `Case.injected`) is in no field: it
+  stays only in the raw_text of the line or address block that prints it, and notes,
+  descriptions and address parts keep only the rest (`Header.notes_printed`);
 - address parts: `attention` without its "Attn:" label; `country` only when printed;
 - `price_per` only from a price basis printed with the price ("12.50/C" is 100), never
   from a pack size ("BX/100"); a European "1.234,50" is null (US notation only).
@@ -131,6 +134,15 @@ class Header:
     currency: str | None = None  # as printed; the truth is upper-cased
     payment_terms: str | None = None
     notes: str | None = None
+    # The text printed under the notes label when it differs from the truth `notes`: text
+    # addressed to the system is in no field (extract_po/v2 rule 19), so `notes` keeps only
+    # the rest (None when nothing else is printed under the label).
+    notes_printed: str | None = None
+
+    @property
+    def printed_notes(self) -> str | None:
+        """What the renderer prints under the notes label."""
+        return self.notes if self.notes_printed is None else self.notes_printed
 
 
 @dataclass(frozen=True, slots=True)
@@ -363,6 +375,9 @@ class Case:
     # expects one `suspected_injection` (docs/plans/m1-extraction-checks.md D9). Declared
     # by hand (`declares_injection`), never computed by running the detector.
     suspected_injection: bool = False
+    # Each injected phrase as printed (`declares_injection`): text addressed to the system,
+    # in no truth field other than a line's or an address's raw_text (prompt v2 rule 19).
+    injected: tuple[str, ...] = ()
     # Free notes for the README case table (what the case checks).
     checks: str = ""
 
@@ -382,6 +397,9 @@ class Case:
         return f"source.{self.input_type}"
 
 
-def declares_injection(case: Case) -> Case:
-    """`case`, declared to hold text the detector must flag (D9)."""
-    return dataclasses.replace(case, suspected_injection=True)
+def declares_injection(case: Case, *phrases: str) -> Case:
+    """`case`, declared to hold text the detector must flag (D9). `phrases`: each injected
+    text as printed (at least one), which no truth field may hold outside a raw_text."""
+    if not phrases or any(not phrase.strip() for phrase in phrases):
+        raise ValueError(f"{case.name}: name each injected phrase")
+    return dataclasses.replace(case, suspected_injection=True, injected=phrases)

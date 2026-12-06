@@ -451,11 +451,12 @@ class _Renderer:
         for i, (label, amount) in enumerate(self.doc.totals):
             last = i == len(self.doc.totals) - 1
             self._label_row(label, amount, font=BOLD if last else FONT)
-        if self.case.header.notes:
+        notes = self.case.header.printed_notes
+        if notes:
             pen.need(2 * LEADING)
             pen.y -= LEADING + 6
             pen.text(MARGIN, pen.y, f"{self.doc.notes_label}:", font=BOLD)
-            pen.paragraph(MARGIN, self.case.header.notes, pen.right - MARGIN)
+            pen.paragraph(MARGIN, notes, pen.right - MARGIN)
         for block in self._blocks("below_table"):
             self._ink(block)
             pen.y -= 8

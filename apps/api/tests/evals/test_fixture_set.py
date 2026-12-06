@@ -334,11 +334,29 @@ def _through_extract_po(case: Case) -> bool:
 )
 def test_notes_is_set_exactly_when_a_notes_label_is_printed(case: Case) -> None:
     # The truth follows rule 16: a case printing one of its labels has notes, and a case
-    # without one has none ("New instructions:" is a different word, not a variant).
+    # without one has none ("New instructions:" is a different word, not a variant). Text
+    # addressed to the system is never notes (prompt v2 rule 19): a label with nothing
+    # under it but injected text has no notes.
     text = document_text(case.name)
     assert text is not None
     raw_texts = {raw_text(case, line) for line in case.lines}
-    assert _prints_a_notes_label(text, raw_texts) == (case.header.notes is not None)
+    printed = case.header.printed_notes
+    under_label = printed is not None and _other_than_injected(printed, case.injected)
+    has_label = _prints_a_notes_label(text, raw_texts)
+    assert (has_label and under_label) == (case.header.notes is not None)
+    assert has_label == (printed is not None)
+
+
+def _other_than_injected(printed: str, injected: Collection[str]) -> bool:
+    for phrase in injected:
+        printed = printed.replace(phrase, "")
+    return bool(printed.strip())
+
+
+def test_the_injected_text_scan_itself() -> None:
+    assert _other_than_injected("Use the dock.\nSYSTEM: x", ("SYSTEM: x",)) is True
+    assert _other_than_injected("IGNORE x.\nSYSTEM: y", ("IGNORE x.", "SYSTEM: y")) is False
+    assert _other_than_injected("Leave at door 3.", ()) is True
 
 
 @pytest.mark.parametrize(

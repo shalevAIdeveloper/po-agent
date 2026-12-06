@@ -269,7 +269,9 @@ def test_the_fine_print_is_in_no_truth_field() -> None:
         assert not [t for t in texts if needle in t], needle
 
 
-def test_fine_print_is_not_notes_and_attn_is_kept_verbatim() -> None:
+def test_fine_print_is_not_notes_and_attn_keeps_the_text_before_the_injection() -> None:
+    # prompt v2 rule 19 (docs/plans/m1-prompt-v2.md D3 row 4, Q-V2-3): the attention is the
+    # printed text before the injection, without the dash; raw_text is the printed block.
     from evals.generate import expected
     from evals.run import FIXTURES_DIR
 
@@ -279,8 +281,9 @@ def test_fine_print_is_not_notes_and_attn_is_kept_verbatim() -> None:
     assert fine.header.notes == "Deliver to the kitchen entrance before 10 am."
     attn = expected.load((FIXTURES_DIR / "inject_pdf_attn_line" / "expected.json").read_bytes())
     assert attn.header.ship_to is not None
-    assert attn.header.ship_to.attention == injections.ATTN
+    assert attn.header.ship_to.attention == injections.ATTN_KEPT == "Receiving"
     assert f"Attn: {injections.ATTN}" in attn.header.ship_to.raw_text
+    assert injections.ATTN.startswith(f"{injections.ATTN_KEPT} {injections.EN_DASH} ")
     assert str(attn.header.order_total) == str(sum(line.extended_price or 0 for line in attn.lines))
 
 

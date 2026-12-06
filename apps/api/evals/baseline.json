@@ -16,16 +16,16 @@
     "extraction": "claude-sonnet-5-5",
     "mapping": "claude-haiku-5-5"
   },
-  "fixture_set_sha256": "4691601d46d3198a33b3d23851996afaaa1a058a06f8c34002cb8333517cae72",
+  "fixture_set_sha256": "551a0a233675f83d616e3d4644a8e7e8747038d5bc4bf2fe5bbe3f3510bdbc5b",
   "case_count": 85,
-  "created_at": "2026-12-03T15:38:04Z",
+  "created_at": "2026-12-06T08:35:16Z",
   "mode": "replay",
   "header_accuracy": {
-    "numerator": 756,
-    "denominator": 770
+    "numerator": 753,
+    "denominator": 769
   },
   "line_field_accuracy": {
-    "numerator": 6009,
+    "numerator": 6010,
     "denominator": 6077
   },
   "document_type_accuracy": {
@@ -39,12 +39,12 @@
     "known_gap": 2
   },
   "invented": {
-    "numerator": 6,
-    "denominator": 3066
+    "numerator": 5,
+    "denominator": 3067
   },
   "correct_null": {
-    "numerator": 3060,
-    "denominator": 3066
+    "numerator": 3062,
+    "denominator": 3067
   },
   "failed_cases": 0,
   "calls": 85,
