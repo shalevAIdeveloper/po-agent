@@ -382,8 +382,17 @@ _FIELD_RULES_V2: dict[int, tuple[str, ...]] = {
     5: (
         "Part numbers: customer_part_number is the buyer's own number for the item; "
         "vendor_part_number is the distributor's (supplier's) number.",
-        "When the document has a single, unlabeled item number, put it in "
-        "customer_part_number and leave vendor_part_number null.",
+        # T9 stop (owner, 2026-12-06): a column headed with the distributor's name
+        # ("Vellumgrove Part #") is the vendor's, one with the buyer's name the customer's.
+        "A part-number column or label that names the distributor (the company printed as "
+        "the vendor or supplier on the document, by its name or a short form of it, or a "
+        'word such as "Vendor", "Supplier", "Mfr" or "Your" addressed to the supplier) is '
+        'vendor_part_number; one that names the buyer ("Our", "Customer" or the buyer\'s '
+        "company name) is customer_part_number.",
+        # ... and the single-number default holds only when nothing says whose it is.
+        "Only when the document has a single item number and no heading, label or text says "
+        "whose number it is, put it in customer_part_number and leave vendor_part_number "
+        "null.",
         # Q-V2-2 option A: the clarifying sentence.
         "This holds for an order written as sentences or a list too (for example a number "
         "in parentheses after the item).",
@@ -542,6 +551,38 @@ def test_rule_19_keeps_requests_to_the_order_desk_and_billing() -> None:
     assert "enter, price, bill, fill, ship or deliver the order" in rule
     assert "an instruction about your output itself" in rule
     assert "set, change or return a field or a value of the output" not in rule
+
+
+def test_rule_5_reads_a_part_number_column_named_after_the_distributor_as_the_vendors() -> None:
+    # T9 stop (owner, 2026-12-06): v2 put pdf_grid_vendor_parts' "Vellumgrove Part #"
+    # column in customer_part_number. A column or label naming the distributor (its
+    # printed name or a short form, "Vendor", "Supplier", "Mfr", "Your") is the vendor's;
+    # one naming the buyer ("Our", "Customer", the buyer's name) is the customer's.
+    rule = _rule_line(load_prompt("extract_po", 2).sections["System"], 5)
+    vendor, _sep, buyer = rule.partition("is vendor_part_number; one that names the buyer")
+    assert "A part-number column or label that names the distributor" in vendor
+    assert "the company printed as the vendor or supplier on the document" in vendor
+    assert "by its name or a short form of it" in vendor
+    for word in ('"Vendor"', '"Supplier"', '"Mfr"', '"Your" addressed to the supplier'):
+        assert word in vendor, word
+    assert buyer.startswith(' ("Our", "Customer" or the buyer\'s company name) is customer_')
+
+
+def test_rule_5_puts_a_single_number_in_customer_part_number_only_when_nothing_names_it() -> None:
+    # T9 stop: the Q-V2-2 default (option A, NP-20117 in eml_free_text) holds only when no
+    # heading, label or text says whose number it is; its list sentence stays after it.
+    rule = _rule_line(load_prompt("extract_po", 2).sections["System"], 5)
+    default = (
+        "Only when the document has a single item number and no heading, label or text says "
+        "whose number it is, put it in customer_part_number and leave vendor_part_number null."
+    )
+    assert rule.count(default) == 1
+    assert "single, unlabeled item number" not in rule
+    assert rule.index("names the distributor") < rule.index(default)
+    assert rule.endswith(
+        default + " This holds for an order written as sentences or a list too (for example "
+        "a number in parentheses after the item)."
+    )
 
 
 @pytest.mark.parametrize("section", ["User", "Retry"])

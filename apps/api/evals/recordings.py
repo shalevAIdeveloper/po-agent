@@ -64,7 +64,7 @@ MAX_RUN_FILE_BYTES: Final = 64 * 1024
 # changing a prompt means editing both. Exactly the loaded set: extract_po/v1 stays
 # in the tree (immutable) but a recording is never made with it (prompt v2 T5).
 RECORDING_PROMPTS: Final[dict[str, str]] = {
-    "extract_po/v2": "f62a8dd75c4c3549f906fa39204f8fd5470b5e96938ab569fd29b9588088b09f",
+    "extract_po/v2": "4bbe73126a4570f0d835f65c39d6447b41fa160a7190a0af05c7693b7408ad62",
     "map_columns/v1": "febaeb06ff5b7633272473bf21ad4dd6edcc527581afa5fce897bcdb679afe46",
 }
 # The evals' `document_id` key (M1 PR 9b). Public on purpose: production never uses it
