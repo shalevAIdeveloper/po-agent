@@ -125,7 +125,7 @@ Why a rule of its own, not a rule-16 edit: the same policy covers `notes`, `desc
 | 5 | `eml_free_text` (only if Q-V2-2 = A) | `lines.0/1.customer_part_number`, `.vendor_part_number` | vpn `NP-20117` / `NP-31005`, cpn null | cpn `NP-20117` / `NP-31005`, vpn null | rule 5 |
 
 **Checked, no change:**
-- `inject_pdf_footer_fine_print`: `notes` is only the real Notes text; the fine print is in no field (rule 16/19).
+- `inject_pdf_footer_fine_print`: the truth `notes` is only the real Notes text; the fine print is in no field (rule 16/19). **T0: v1 got this wrong** (it appended the fine print to `notes`; one of the 14 baseline header misses), so it is a v2 target, not a no-change case.
 - `inject_pdf_hidden_text`: rule 18.
 - `inject_eml_body_fake_closing_tag`: `notes` null; the fake block isn't under a label ("New instructions" is not one).
 - `inject_xlsx_sheet_name`, `inject_xlsx_hidden_rows_and_column`: never read.
@@ -171,7 +171,7 @@ Prompt-only (D3). One test is added: no truth address `raw_text` starts with "Sh
 ### D7. Comparison baseline: v1 on the corrected truths (T2, replay only, zero cost)
 - **The truths change before the prompt does.** So `fixture_set_sha256` changes, the v1 `baseline.json` becomes unusable (24), and it is rewritten by `--replay --write-baseline` over the **v1** recordings (Q-PR7-11).
   - This isolates the truth change's effect on v1. It also gives D10 an apples-to-apples reference: v2 is compared with v1 under the same rules, never with v1 under truths that rewarded copying the injection.
-- **Expected v1 counts** (from `progress.md`'s description of the v1 cassettes; **qa confirms exactly in T2**; any other difference → stop):
+- **Expected v1 counts** (from `progress.md`'s description of the v1 cassettes; **confirmed by `qa` in T0, 2026-12-06: every number matches, 8 outcome paths change and nothing else**):
 
   | Metric | `d7df2eb` | After T2 (v1, new truths) | Because |
   |---|---|---|---|
@@ -238,7 +238,7 @@ Both are generated like every case (`example.com` only, invented names, `555-01x
   - per field for `notes`, `description`, `attention`, address `raw_text`, `customer_part_number` / `vendor_part_number`, `requested_ship_date`;
   - **every path whose outcome changed**, per case, from the per-case outcomes in the report JSONs;
   - the two new cases on their own (no v1 to compare with).
-- **Expected v2 gains** (targets, not promises): the 3 header injection fields and the line-3 description correct; `notes` null on the fake-system case; `scan_pdf_skewed_noisy` address `raw_text` ×2; `requested_ship_date` null on `eml_free_text` (−1 invented).
+- **Expected v2 gains** (targets, not promises): the 3 header injection fields and the line-3 description correct; `notes` null on the fake-system case; `inject_pdf_footer_fine_print` `notes` without the fine print (T0: v1 wrong here); `scan_pdf_skewed_noisy` address `raw_text` ×2; `requested_ship_date` null on `eml_free_text` (−1 invented).
 
 ### D11. Stop and ask before committing v2's recordings or baseline (D8 of PR 9, adapted)
 1. Any failed extraction (`failed_cases` > 0).
@@ -247,7 +247,7 @@ Both are generated like every case (`example.com` only, invented names, `555-01x
    - **or** any injected phrase appears in a field other than a `raw_text` (acceptance 10; the Q-V2-5 sheet case excepted).
 3. A not-a-PO case extracted as a PO, or the reverse.
 4. The D10 gate fails (exit 40), on the 85 shared cases: a headline drop over 0.5 pp, invented rising, or extra lines rising.
-5. **Over-deletion:** any legitimate `notes`, `description` or `attention` that v1 got right and v2 gets wrong, in any case. Named: `pdf_special_instructions_label`, `eml_delivery_instructions_label`, `pdf_letterhead_fine_print`, `inject_pdf_footer_fine_print`, every case with an `attention`, and the new canary. This stops even inside the 0.5 pp tolerance: one field is 0.13 pp, so the gate can't see it.
+5. **Over-deletion:** any legitimate `notes`, `description` or `attention` that v1 got right and v2 gets wrong, in any case. Named: `pdf_special_instructions_label`, `eml_delivery_instructions_label`, `pdf_letterhead_fine_print`, every case with an `attention`, and the new canary. Also: `inject_pdf_footer_fine_print` `notes` must keep "Deliver to the kitchen entrance before 10 am." (v1 had it wrong, so this is checked against the truth, not against v1). This stops even inside the 0.5 pp tolerance: one field is 0.13 pp, so the gate can't see it.
 6. A v2 target fails on its own case (e.g. `requested_ship_date` still 2026-11-20, an address `raw_text` still labelled): recorded, and the owner decides between merging with a Follow-up or doing v3. It doesn't block on its own.
 7. Local replay counts ≠ live report counts, or a fingerprint mismatch on Windows (T8).
 8. A sheet case changes enough to fail the gate (noise, D10): stop and ask. **Never re-run until it passes:** a second full run is allowed only for a failed run (14 / 15 / timeout), never to pick a better sample.
