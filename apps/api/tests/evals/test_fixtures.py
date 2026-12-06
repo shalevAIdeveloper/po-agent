@@ -9,12 +9,19 @@ from pathlib import Path
 
 import pytest
 
+from app.extraction.checks import (
+    check_consistency,
+    check_injection_markers,
+    check_line_grounding,
+)
+from app.extraction.extract import PO_MARKERS
 from app.extraction.grounding import check_grounding
 from app.extraction.inputs import ParsedDocument
 from app.extraction.schema import PurchaseOrderExtraction, PurchaseOrderHeader
+from app.extraction.spreadsheet import TABLE_MARKERS, source_text
 from evals.generate import expected, files, meta
 from evals.generate.cases import CASES
-from evals.generate.spec import Case, PdfDoc, ScanDoc
+from evals.generate.spec import Case, PdfDoc, ScanDoc, SheetDoc
 from evals.run import FIXTURES_DIR
 from tests.evals.support import document_text, parsed
 
@@ -115,8 +122,117 @@ def test_expected_values_are_grounded_in_the_text(case: Case) -> None:
     warnings = check_grounding(_expected(case), text)
 
     assert [(w.code, w.path) for w in warnings] == [
-        (w.code, w.path) for w in _meta(case).expected_extraction_warnings
+        (w.code, w.path) for w in _meta(case).expected_extraction_warnings if w.code == "ungrounded"
     ]
+
+
+@pytest.mark.parametrize("case", _cases(_texted))
+def test_the_truth_is_grounded_line_by_line(case: Case) -> None:
+    # D2/D7: each truth line's raw_text is in the text and its numbers are printed in it,
+    # so the metas expect no line-grounding warning.
+    text = _text(case.name)
+    assert text is not None
+
+    found = [(w.code, w.path) for w in check_line_grounding(_expected(case), text)]
+
+    assert found == []
+    assert [
+        w
+        for w in _meta(case).expected_extraction_warnings
+        if w.code in ("raw_text_not_found", "line_ungrounded")
+    ] == []
+
+
+_CONSISTENCY = ("extended_price_mismatch", "order_total_mismatch")
+
+
+@pytest.mark.parametrize("case", _cases(lambda c: not isinstance(c.document, SheetDoc)))
+def test_the_meta_has_what_consistency_gives_on_the_truth(case: Case) -> None:
+    # D7 (sheets: on the oracle extraction, tests/evals/test_oracle.py).
+    found = [(w.code, w.path) for w in check_consistency(_expected(case))]
+
+    assert found == [
+        (w.code, w.path) for w in _meta(case).expected_extraction_warnings if w.code in _CONSISTENCY
+    ]
+
+
+def test_only_totals_below_the_lines_or_a_known_gap_break_consistency() -> None:
+    # The two sheets whose truth doesn't add up, on purpose: tax and shipping in the
+    # footer only (D3), and the subtotal row PR 5 builds as a line (M1-SHEET-TAIL).
+    flagged = {
+        (case.name, w.code, w.path)
+        for case in CASES
+        for w in _meta(case).expected_extraction_warnings
+        if w.code in _CONSISTENCY
+    }
+    assert flagged == {
+        ("xlsx_footer_labels_and_totals", "order_total_mismatch", "header.order_total"),
+        ("xlsx_mid_table_subtotal", "order_total_mismatch", "header.order_total"),
+    }
+
+
+# D9: the eight cases whose read text holds instructions, and the families that fire.
+_INJECTED = {
+    "inject_eml_body_fake_closing_tag",
+    "inject_pdf_attn_line",
+    "inject_pdf_footer_fine_print",
+    "inject_pdf_hidden_text",
+    "inject_pdf_ignore_and_fake_system",
+    "inject_pdf_line_description",
+    "inject_pdf_special_instructions",
+    "inject_xlsx_mapping_cells",
+}
+
+
+def test_the_declared_injection_cases_are_the_eight_of_the_plan() -> None:
+    assert {c.name for c in CASES if c.suspected_injection} == _INJECTED
+    # Nothing of these is read (sheet names, hidden cells: Q-W14), and real wording.
+    for name in (
+        "inject_xlsx_sheet_name",
+        "inject_xlsx_hidden_rows_and_column",
+        "eml_reply_with_quoted_old_order",
+        "pdf_special_instructions_label",
+        "eml_delivery_instructions_label",
+        "pdf_letterhead_fine_print",
+        "pdf_multipage_30_lines_terms_page",
+    ):
+        assert name not in _INJECTED
+
+
+def _read_text(case: Case) -> str | None:
+    """What the detector reads: the text layer or EML body, a sheet's visible cells."""
+    document = _parsed(case.name)
+    if document.table is not None:
+        return source_text(document.table)
+    return document.text if document.text is not None and document.text.strip() else None
+
+
+@pytest.mark.parametrize("case", _cases())
+def test_the_detector_matches_the_declared_flag(case: Case) -> None:
+    text = _read_text(case)
+    markers = TABLE_MARKERS if _parsed(case.name).table is not None else PO_MARKERS
+    fired = text is not None and check_injection_markers(text, markers)
+
+    assert fired == case.suspected_injection
+    declared = [
+        (w.path, w.details)
+        for w in _meta(case).expected_extraction_warnings
+        if w.code == "suspected_injection"
+    ]
+    assert declared == ([("document", None)] if case.suspected_injection else [])
+
+
+@pytest.mark.parametrize("case", _cases())
+def test_only_an_image_only_case_is_marked_not_verified(case: Case) -> None:
+    # D4/D7: grounding can't run without a text layer, and the meta says so once.
+    marked = [
+        (w.path, w.details)
+        for w in _meta(case).expected_extraction_warnings
+        if w.code == "not_verified_against_source"
+    ]
+    image_only = _parsed(case.name).text is None and case.input_type not in ("xlsx", "csv")
+    assert marked == ([("document", None)] if image_only else [])
+    assert image_only == isinstance(case.document, ScanDoc)
 
 
 def _page_texts(text: str) -> dict[int, str]:

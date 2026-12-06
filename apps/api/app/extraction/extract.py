@@ -9,7 +9,8 @@
   validation errors; `refusal` and `truncated` are final; every billed call is kept as a
   `RecordedCall` (purpose `extract`, attempt 1 or 2), also on a transport error
   (`ExtractionCallError`).
-- Grounding (Q16) adds `ungrounded` warnings for text inputs; it never changes a value.
+- Grounding (Q16) and the other flag-only checks (`checks.run_checks`) add warnings
+  after the call; they never change a value or anything sent to the model.
 - The delimiter id (`document_id`) is an HMAC keyed by a salt the parse child never sees:
   by default a fresh random one per extraction (M1 PR 9b, `sec` M).
 """
@@ -26,7 +27,8 @@ from typing import Any, Final, Literal
 
 import structlog
 
-from app.extraction.grounding import ExtractionWarning, check_grounding
+from app.extraction.checks import InjectionMarkers, run_checks
+from app.extraction.grounding import ExtractionWarning
 from app.extraction.schema import SCHEMA_VERSION, PurchaseOrderExtraction
 from app.extraction.structured_call import (
     WITHHELD_KEY,
@@ -117,6 +119,15 @@ _ROLE_HEADING_RE: Final = re.compile(
     "(?:system|user|assistant|retry)(?![a-z0-9_]))",
     re.IGNORECASE | re.MULTILINE,
 )
+
+
+def injection_markers(delimiters: re.Pattern[str]) -> InjectionMarkers:
+    """What `checks` looks for as a fake delimiter or role heading: `delimiters` (the
+    reading prompt's own) and this module's role headings."""
+    return InjectionMarkers(delimiters=delimiters, role_heading=_ROLE_HEADING_RE)
+
+
+PO_MARKERS: Final = injection_markers(_DELIMITER_RE)
 # C0 controls except tab and newline, DEL, and C1 controls.
 _CONTROL_RE: Final = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
@@ -279,16 +290,10 @@ async def extract_po(
             grounding_checked=False,
         )
     extraction = outcome.parsed
-    warnings: tuple[ExtractionWarning, ...] = ()
-    grounding_checked = False
-    if document.has_text and document.text is not None:
-        try:
-            warnings = check_grounding(extraction, document.text)
-            grounding_checked = True
-        except Exception as error:
-            # The calls are paid for: a bug in a flag-only check must never lose them
-            # (`sec` M1). The reviewer sees "not checked".
-            log.warning("extraction.grounding_failed", error_type=type(error).__name__)
+    # Flag-only, each check crash-safe: the paid calls are never lost (`sec` M1).
+    warnings, grounding_checked = run_checks(
+        extraction, document.text if document.has_text else None, PO_MARKERS
+    )
     return ExtractionResult(
         status="extracted",
         extraction=extraction,

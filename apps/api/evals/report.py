@@ -2,6 +2,9 @@
 
 - **Console** (stdout): the metrics, per tag and the gate result. Counts and rates only:
   no field value, no case name (public or private), no warning detail.
+- **Per warning code** (files only): matched / missing / unexpected over every case,
+  codes and counts only (`warnings_by_code`), so each check's hits and false alarms
+  are visible at a glance (docs/plans/m1-extraction-checks.md D7).
 - **Files** `evals/reports/<utc>-extract_po-v1-<model>.json|md` (gitignored; a live run's
   is `<utc>-live-extract_po-v1-<model>`, M1 PR 8): every case
   with its outcome per field path, its line alignment and its warnings diff. Expected and
@@ -201,6 +204,24 @@ def _case(case: CaseScore, label: str) -> dict[str, Any]:
     return data
 
 
+def warnings_by_code(run: RunScore) -> dict[str, dict[str, int]]:
+    """Per warning code, sorted: how many the metas expected and the run gave (matched),
+    expected only (missing), given only (unexpected). Codes and counts only, so private
+    cases count too (Q-PR7-10). Never in `Counts` or the baseline."""
+    table: dict[str, dict[str, int]] = {}
+
+    def add(keys: tuple[WarningKey, ...], column: str) -> None:
+        for code, _path, _details in keys:
+            row = table.setdefault(code, {"matched": 0, "missing": 0, "unexpected": 0})
+            row[column] += 1
+
+    for case in run.cases:
+        add(case.warnings.matched_items, "matched")
+        add(case.warnings.missing, "missing")
+        add(case.warnings.unexpected, "unexpected")
+    return dict(sorted(table.items()))
+
+
 def labels(cases: tuple[CaseScore, ...]) -> list[str]:
     """Public cases by name, private ones `private-<n>` in run order."""
     out = []
@@ -235,6 +256,7 @@ def to_json(run: RunScore, info: RunInfo) -> dict[str, Any]:
         },
         "totals": _counts(run.totals),
         "by_tag": {tag: _counts(c) for tag, c in run.by_tag.items()},
+        "warnings_by_code": warnings_by_code(run),
         "by_field": {
             name: {
                 **outcomes,
@@ -261,6 +283,13 @@ def to_markdown(run: RunScore, info: RunInfo) -> str:
         "```",
         summary(run, info).rstrip("\n"),
         "```",
+        "",
+        "| warning code | matched | missing | unexpected |",
+        "|---|---|---|---|",
+        *(
+            f"| {code} | {row['matched']} | {row['missing']} | {row['unexpected']} |"
+            for code, row in warnings_by_code(run).items()
+        ),
         "",
         "| case | status | header | line fields | lines matched / expected | extra | known gap"
         " | invented | warnings missing / unexpected |",

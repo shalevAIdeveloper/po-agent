@@ -164,3 +164,85 @@ def test_git_ignores_the_reports() -> None:
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == path
+
+
+# --- per-code warnings (extraction-checks T8) ---------------------------------------------
+
+_CHECK_CODES = (
+    "raw_text_not_found",
+    "line_ungrounded",
+    "extended_price_mismatch",
+    "order_total_mismatch",
+    "not_verified_against_source",
+    "suspected_injection",
+    "check_failed",
+)
+
+
+def _by_code_run() -> scoring.RunScore:
+    truth = builders.extraction()
+    expected = [
+        {"code": "extended_price_mismatch", "path": "lines.0.extended_price", "details": None},
+        {"code": "suspected_injection", "path": "document", "details": None},
+        {"code": "order_total_mismatch", "path": "header.order_total", "details": None},
+        {"code": "rows_skipped", "path": "lines", "details": None},
+    ]
+    found = (
+        ExtractionWarning(code="extended_price_mismatch", path="lines.0.extended_price"),
+        ExtractionWarning(code="suspected_injection", path="document"),
+        ExtractionWarning(code="raw_text_not_found", path="lines.1.raw_text"),
+        ExtractionWarning(code="line_ungrounded", path="lines.1.qty"),
+        ExtractionWarning(code="not_verified_against_source", path="document"),
+        ExtractionWarning(code="check_failed", path="checks.consistency"),
+        ExtractionWarning(
+            code="rows_skipped",
+            path="lines",
+            details=WarningDetails(rows=(9,), texts=(f"Total | {_MARKER}",)),
+        ),
+    )
+    cases = [
+        scoring.score_case(
+            name=name,
+            private=private,
+            meta=builders.meta(expected_extraction_warnings=expected),
+            expected=truth,
+            result=builders.result(truth, warnings=found),
+            input_warnings=(),
+            source_text=None,
+        )
+        for name, private in (("pdf_case", False), (_PRIVATE_NAME, True))
+    ]
+    return scoring.aggregate(cases)
+
+
+def test_the_report_counts_warnings_per_code(tmp_path: Path) -> None:
+    run = _by_code_run()
+    table = report.warnings_by_code(run)
+
+    two = {"matched": 2, "missing": 0, "unexpected": 0}
+    assert table["extended_price_mismatch"] == two
+    assert table["suspected_injection"] == two
+    assert table["order_total_mismatch"] == {"matched": 0, "missing": 2, "unexpected": 0}
+    for code in ("raw_text_not_found", "line_ungrounded", "not_verified_against_source"):
+        assert table[code] == {"matched": 0, "missing": 0, "unexpected": 2}, code
+    assert table["check_failed"] == {"matched": 0, "missing": 0, "unexpected": 2}
+    # rows_skipped differs by its details: one missing, one unexpected per case.
+    assert table["rows_skipped"] == {"matched": 0, "missing": 2, "unexpected": 2}
+    assert list(table) == sorted(table)
+    assert set(_CHECK_CODES) <= set(table)
+    # The totals agree with the per-case counts.
+    t = run.totals
+    assert sum(v["matched"] for v in table.values()) == t.warnings_matched
+    assert sum(v["missing"] for v in table.values()) == t.warnings_missing
+    assert sum(v["unexpected"] for v in table.values()) == t.warnings_unexpected
+
+    json_path, md_path = report.write(tmp_path, run, _info())
+    data = json.loads(json_path.read_text(encoding="utf-8"))
+    assert data["warnings_by_code"] == table
+    md = md_path.read_text(encoding="utf-8")
+    assert "| warning code | matched | missing | unexpected |" in md
+    assert "| suspected_injection | 2 | 0 | 0 |" in md
+    # Codes and counts only: no value, no private name, in the table or anywhere private.
+    assert _MARKER not in json.dumps(data["warnings_by_code"])
+    assert _PRIVATE_NAME not in md and _PRIVATE_NAME not in json_path.read_text(encoding="utf-8")
+    assert _MARKER not in json.dumps(data["cases"][1])

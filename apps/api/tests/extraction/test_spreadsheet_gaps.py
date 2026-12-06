@@ -3,7 +3,7 @@
 import pytest
 import structlog
 
-from app.extraction import spreadsheet as spreadsheet_module
+from app.extraction import checks as checks_module
 from app.llm.fake import FakeResponse
 from app.llm.prompts import load_prompt
 from tests.extraction.test_spreadsheet import STANDARD, mapped, run
@@ -48,7 +48,7 @@ async def test_a_grounding_crash_keeps_the_spreadsheet_extraction_and_its_calls(
     def boom(*_args: object) -> None:
         raise ArithmeticError("boom 00123-A")
 
-    monkeypatch.setattr(spreadsheet_module, "check_grounding", boom)
+    monkeypatch.setattr(checks_module, "check_grounding", boom)
     with structlog.testing.capture_logs() as logs:
         result = await run(STANDARD, FakeResponse(mapped()))
 
@@ -56,9 +56,36 @@ async def test_a_grounding_crash_keeps_the_spreadsheet_extraction_and_its_calls(
     assert result.extraction is not None
     assert len(result.extraction.lines) == 2
     assert result.grounding_checked is False
-    # The footer total is listed as a skipped row (owner, M4); nothing else.
-    assert [w.code for w in result.warnings] == ["rows_skipped"]
+    # The footer total is listed as a skipped row (owner, M4), and the extraction is
+    # marked not verified (M1 extraction-checks D4); nothing else.
+    assert [w.code for w in result.warnings] == ["rows_skipped", "not_verified_against_source"]
     assert [(c.purpose, c.attempt) for c in result.calls] == [("map_columns", 1)]
     [failed] = [line for line in logs if line["event"] == "extraction.grounding_failed"]
     assert failed["error_type"] == "ArithmeticError"
     assert "00123-A" not in repr(logs)  # neither the cell nor the exception message
+
+
+async def test_a_source_text_crash_keeps_the_extraction_and_its_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # `sec` L4: building the sheet's text for the checks is guarded like a check.
+    from app.extraction import spreadsheet
+
+    def boom(*_args: object) -> None:
+        raise ValueError("boom 00123-A")
+
+    monkeypatch.setattr(spreadsheet, "source_text", boom)
+    with structlog.testing.capture_logs() as logs:
+        result = await run(STANDARD, FakeResponse(mapped()))
+
+    assert result.status == "extracted"
+    assert result.extraction is not None
+    assert result.grounding_checked is False
+    assert [(c.purpose, c.attempt) for c in result.calls] == [("map_columns", 1)]
+    assert [(w.code, w.path) for w in result.warnings if w.code != "rows_skipped"] == [
+        ("not_verified_against_source", "document"),
+        ("check_failed", "checks.source_text"),
+    ]
+    [failed] = [line for line in logs if line["event"] == "extraction.check_failed"]
+    assert (failed["check"], failed["error_type"]) == ("source_text", "ValueError")
+    assert "00123-A" not in repr(logs)
