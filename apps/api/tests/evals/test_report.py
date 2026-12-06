@@ -7,6 +7,8 @@ from datetime import UTC, datetime
 from fractions import Fraction
 from pathlib import Path
 
+import pytest
+
 from app.extraction.grounding import ExtractionWarning, WarningDetails
 from evals import report, scoring
 from evals.baseline import Regression
@@ -110,7 +112,49 @@ def test_an_unsafe_model_id_never_reaches_the_file_name(tmp_path: Path) -> None:
     )
     json_path, _ = report.write(tmp_path, _run(), info)
     assert json_path.parent == tmp_path
-    assert json_path.name == "20261129T083005Z-extract_po-v1-.._.._evil_model.json"
+    assert json_path.name == "20261129T083005Z-extract_po-unknown-.._.._evil_model.json"
+
+
+@pytest.mark.parametrize(
+    ("prompts", "part"),
+    [
+        ({"extract_po/v2": "a" * 64, "map_columns/v1": "c" * 64}, "extract_po-v2"),
+        ({"map_columns/v1": "c" * 64, "extract_po/v1": "a" * 64}, "extract_po-v1"),
+        ({"extract_po/v12": "a" * 64}, "extract_po-v12"),
+        ({"map_columns/v1": "c" * 64}, "extract_po-unknown"),
+        ({"extract_po/v1": "a" * 64, "extract_po/v2": "b" * 64}, "extract_po-unknown"),
+    ],
+)
+def test_the_file_name_names_the_runs_extract_po_version(
+    tmp_path: Path, prompts: dict[str, str], part: str
+) -> None:
+    # Prompt v2 T5: the stem came from a hard-coded "extract_po-v1", so a v2 run's report
+    # was named v1. It is the run's own extract_po version now (one, or "unknown").
+    info = report.RunInfo(
+        created_at=_info().created_at,
+        extraction_model="claude-test-extract",
+        mapping_model="m",
+        prompts=prompts,
+        fixture_set_sha256="b" * 64,
+        gated=False,
+    )
+    json_path, md_path = report.write(tmp_path, _run(), info)
+    assert json_path.name == f"20261129T083005Z-{part}-claude-test-extract.json"
+    assert md_path == json_path.with_suffix(".md")
+
+
+def test_a_live_v2_run_is_named_live_extract_po_v2(tmp_path: Path) -> None:
+    info = report.RunInfo(
+        created_at=_info().created_at,
+        extraction_model="claude-sonnet-5-5",
+        mapping_model="claude-haiku-5-5",
+        prompts={"extract_po/v2": "a" * 64, "map_columns/v1": "c" * 64},
+        fixture_set_sha256="b" * 64,
+        gated=False,
+        mode="live",
+    )
+    json_path, _ = report.write(tmp_path, _run(), info)
+    assert json_path.name == "20261129T083005Z-live-extract_po-v2-claude-sonnet-5-5.json"
 
 
 def test_public_cases_show_values_and_private_cases_outcomes_only(tmp_path: Path) -> None:

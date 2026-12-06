@@ -397,13 +397,17 @@ def test_linked_below_walks_every_part_under_the_root(tmp_path: Path) -> None:
 
 
 def test_the_recording_pins_equal_the_test_literals_and_the_loaded_prompts() -> None:
+    from app.extraction import extract
     from tests.extraction.test_spreadsheet_gaps import (
-        EXTRACT_PO_V1_SHA256,
+        EXTRACT_PO_V2_SHA256,
         MAP_COLUMNS_V1_SHA256,
     )
 
+    # Prompt v2 T5: v2 is the only extract_po a recording may be made with (keeping v1
+    # here too would itself be a 12: `unpinned_prompts` compares the union).
+    assert extract.PROMPT_VERSION == 2
     assert recordings.RECORDING_PROMPTS == {
-        "extract_po/v1": EXTRACT_PO_V1_SHA256,
+        "extract_po/v2": EXTRACT_PO_V2_SHA256,
         "map_columns/v1": MAP_COLUMNS_V1_SHA256,
     }
     assert recordings.current_prompts() == recordings.RECORDING_PROMPTS

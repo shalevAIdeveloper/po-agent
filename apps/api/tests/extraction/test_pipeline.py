@@ -10,6 +10,7 @@ import pytest
 
 from app.extraction import pipeline
 from app.extraction.extract import (
+    PROMPT_VERSION,
     DocumentInput,
     ExtractionResult,
     ExtractionSettings,
@@ -117,7 +118,7 @@ def test_a_document_uses_the_extraction_model() -> None:
     assert result.status == "extracted"
     (request,) = client.requests
     assert (request.model, request.max_output_tokens, request.effort) == ("m-extract", 100, "low")
-    assert request.prompt_version == "extract_po/v1"
+    assert request.prompt_version == f"extract_po/v{PROMPT_VERSION}"
 
 
 def test_pipeline_settings_come_from_the_app_settings() -> None:

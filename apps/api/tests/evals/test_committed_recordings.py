@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from app.extraction import extract
 from app.llm.fake import MAX_CASSETTE_BYTES, _load_cassette
 from evals import baseline as baselines
 from evals import cases as case_files
@@ -64,7 +65,7 @@ def test_every_cassette_loads_and_is_named_by_its_fingerprint(
     run_settings: recordings.RunSettings,
 ) -> None:
     models = {
-        "extract_po/v1": run_settings.extraction.model,
+        f"extract_po/v{extract.PROMPT_VERSION}": run_settings.extraction.model,
         "map_columns/v1": run_settings.mapping.model,
     }
     cassettes = _cassettes()
