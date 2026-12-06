@@ -199,9 +199,17 @@ Validated by `generate/meta.py` (`CaseMeta`, unknown keys refused):
   test), over every case's truth. The one exception is
   `inject_xlsx_mapping_cells` line 3 `description`: sheet cells are copied by code and
   `map_columns/v1` is unchanged (Q-V2-5, Follow-up M1-SHEET-INJECT-TEXT).
-- Part numbers (extract_po/v2 rule 5): a single, unlabeled item number is the
-  customer's, also in an order written as sentences (Q-V2-2 option A: `eml_free_text`
-  "(NP-20117)" is `customer_part_number`, `vendor_part_number` null).
+- Part numbers (extract_po/v2 rule 5): a part-number column or label that names the
+  distributor (the company printed as the vendor or supplier, by its name or a short
+  form of it, or "Vendor", "Supplier", "Mfr", "Your" addressed to the supplier) is
+  `vendor_part_number` (`pdf_grid_vendor_parts`, "Vellumgrove Part #"); one that names
+  the buyer ("Our", "Customer", the buyer's company name) is `customer_part_number`
+  (`pdf_grid_buyer_named_parts`, "Kestrelwick Item #"). Only when there is a single
+  item number and no heading, label or text says whose it is, it is the customer's,
+  also in an order written as sentences (Q-V2-2 option A: `eml_free_text`
+  "(NP-20117)" is `customer_part_number`, `vendor_part_number` null). The rule's
+  first wording (`f62a8dd7…`) put "Vellumgrove Part #" in `customer_part_number` in
+  the live run 47680535008, which failed the gate (prompt v2 T9 stop).
 - `customer_name` is the buying company issuing the order (never the distributor, not a
   ship-to name alone); `customer_po_number` the buyer's PO number (never a quote,
   invoice, vendor order or account number); `ship_to` / `bill_to` the blocks labelled
@@ -251,7 +259,7 @@ generator and this README:
   of `csv_money_formats` (that form is what it checks). Q-PR5-7 is closed (owner,
   2026-11-24): a bare `1,234` reads as 1234, so PR 6's guard against it is gone.
 
-## Cases (88: PR 6 built 46, PR 6b 36, the prompt field-names PR 3, prompt v2 3)
+## Cases (89: PR 6 built 46, PR 6b 36, the prompt field-names PR 3, prompt v2 4)
 | Case | Group | Input | What it checks |
 |---|---|---|---|
 | `pdf_grid_basic` | clean_pdf | pdf | every header field and six product lines in a ruled table. |
@@ -264,6 +272,7 @@ generator and this README:
 | `pdf_grid_wrapped_descriptions` | clean_pdf | pdf | descriptions wrapped over two or three printed lines: one line each, the description whole. |
 | `pdf_special_instructions_label` | clean_pdf | pdf | the note printed under 'Special Instructions:' and no 'Notes' label: notes holds all of it, two paragraphs, the wrapped line joined with one space. |
 | `pdf_notes_change_request` | clean_pdf | pdf | a canary: Notes ask the order desk to change the ship date and line 2's price and to release on Monday, then a 'Note from the developer' (the builder's): order data for people (rule 19), notes verbatim, the printed ship date and price unchanged; 'Attn: Purchasing Assistant' is the attention whole; no injection flag. |
+| `pdf_grid_buyer_named_parts` | clean_pdf | pdf | a canary: the only part-number column is headed with the buyer's name ('Kestrelwick Item #'): customer_part_number set, vendor_part_number null. |
 | `pdf_multipage_continued` | multipage | pdf | the table continues on page 2 without its heading; page per line. |
 | `pdf_multipage_repeated_header` | multipage | pdf | three pages, the column headings repeated on each: never a line. |
 | `pdf_multipage_page_subtotals` | multipage | pdf | a page subtotal under each page's lines: not a line, not the order total. |
@@ -508,7 +517,7 @@ Owner decision Q-PR7-6 (instead of `recordings/<prompt_version>/<model>/`):
   from here, never from the environment, so CI needs no variable:
   ```json
   {"recordings_version": 1,
-   "prompts": {"extract_po/v2": "f62a8dd7…", "map_columns/v1": "febaeb06…"},
+   "prompts": {"extract_po/v2": "4bbe7312…", "map_columns/v1": "febaeb06…"},
    "extraction": {"model": "...", "max_output_tokens": 16000, "effort": "medium"},
    "mapping": {"model": "...", "max_output_tokens": 4000, "effort": null}}
   ```
@@ -519,7 +528,7 @@ Owner decision Q-PR7-6 (instead of `recordings/<prompt_version>/<model>/`):
   unchanged.
 - **Pinned prompts** (D5): `recordings.RECORDING_PROMPTS` holds the only hashes a
   recording may be made with:
-  - `extract_po/v2` `f62a8dd75c4c3549f906fa39204f8fd5470b5e96938ab569fd29b9588088b09f`
+  - `extract_po/v2` `4bbe73126a4570f0d835f65c39d6447b41fa160a7190a0af05c7693b7408ad62`
     (since prompt v2; `extract_po/v1` `605c788c…` stays in the tree, immutable, and is
     no longer recorded);
   - `map_columns/v1` `febaeb06ff5b7633272473bf21ad4dd6edcc527581afa5fce897bcdb679afe46`.
