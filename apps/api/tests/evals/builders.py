@@ -3,7 +3,7 @@
 from decimal import Decimal
 from typing import Any
 
-from app.extraction.extract import ExtractionResult
+from app.extraction.extract import PROMPT_NAME, PROMPT_VERSION, ExtractionResult
 from app.extraction.grounding import ExtractionWarning
 from app.extraction.schema import PurchaseOrderExtraction, PurchaseOrderLine
 from app.extraction.structured_call import RecordedCall
@@ -136,7 +136,7 @@ def result(
         error_code="llm_refusal" if predicted is None else None,
         warnings=warnings,
         calls=calls,
-        prompt_version="extract_po/v1",
+        prompt_version=f"{PROMPT_NAME}/v{PROMPT_VERSION}",
         prompt_sha256="0" * 64,
         grounding_checked=predicted is not None,
     )

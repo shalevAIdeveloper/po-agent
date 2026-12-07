@@ -27,7 +27,8 @@ from app.llm.types import ContentPart, StructuredRequest, TextPart, ValidationIs
 from tests.extraction.test_schema import a_document, a_line
 from tests.llm.helpers import fake_image
 
-PROMPT = load_prompt("extract_po", 1)
+PROMPT = load_prompt("extract_po", extract_module.PROMPT_VERSION)
+CURRENT = f"extract_po/v{extract_module.PROMPT_VERSION}"
 SETTINGS = ExtractionSettings(model="claude-sonnet-5-5", max_output_tokens=4000, effort="medium")
 SOURCE = "PO 4500012345\n1  00123-A  Widget, blue  12 CS  $1,234.50\n"
 PNG = fake_image(b"\x89PNG fake")
@@ -74,12 +75,12 @@ async def test_request_carries_prompt_schema_and_settings() -> None:
 
     [request] = client.requests
     assert request.system == PROMPT.system
-    assert request.prompt_version == "extract_po/v1"
+    assert request.prompt_version == CURRENT == "extract_po/v2"
     assert request.schema_version == SCHEMA_VERSION
     assert request.model == SETTINGS.model
     assert request.max_output_tokens == SETTINGS.max_output_tokens
     assert request.effort == SETTINGS.effort
-    assert result.prompt_version == "extract_po/v1"
+    assert result.prompt_version == CURRENT
     assert result.prompt_sha256 == PROMPT.sha256
 
 
@@ -95,7 +96,7 @@ async def test_retry_request_keeps_model_tokens_and_effort() -> None:
             request.effort,
             request.prompt_version,
             request.schema_version,
-        ) == ("m-x", 1234, "high", "extract_po/v1", SCHEMA_VERSION)
+        ) == ("m-x", 1234, "high", CURRENT, SCHEMA_VERSION)
 
 
 async def test_document_text_is_only_in_the_user_turn_inside_the_delimiters() -> None:
@@ -351,7 +352,9 @@ async def test_a_broken_retry_section_fails_before_any_call(
 ) -> None:
     # `sec` delta: a prompt bug found only on the retry would lose the first billed call.
     no_retry = parse_prompt(
-        "extract_po", 1, f"## System\n{PROMPT.system}\n\n## User\n{PROMPT.sections['User']}\n"
+        "extract_po",
+        extract_module.PROMPT_VERSION,
+        f"## System\n{PROMPT.system}\n\n## User\n{PROMPT.sections['User']}\n",
     )
     monkeypatch.setattr(extract_module, "load_prompt", lambda *_args: no_retry)
     client = FakeLLMClient([FakeResponse("{}"), FakeResponse(output())])

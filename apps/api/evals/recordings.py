@@ -60,10 +60,11 @@ CASSETTE_SUFFIX: Final = ".json"
 MAX_RUN_FILE_BYTES: Final = 64 * 1024
 # The prompts a recording may be made with (M1 PR 8, D5): `--record` exits 12 before any
 # request when a loaded prompt hashes otherwise. Pinned twice on purpose: these literals
-# and `EXTRACT_PO_V1_SHA256` / `MAP_COLUMNS_V1_SHA256` in the tests must agree, so
-# changing a prompt means editing both.
+# and `EXTRACT_PO_V2_SHA256` / `MAP_COLUMNS_V1_SHA256` in the tests must agree, so
+# changing a prompt means editing both. Exactly the loaded set: extract_po/v1 stays
+# in the tree (immutable) but a recording is never made with it (prompt v2 T5).
 RECORDING_PROMPTS: Final[dict[str, str]] = {
-    "extract_po/v1": "605c788c23ff50762a16e720be3d6d80a0ecead332805a9b1942818bcb90f67c",
+    "extract_po/v2": "4bbe73126a4570f0d835f65c39d6447b41fa160a7190a0af05c7693b7408ad62",
     "map_columns/v1": "febaeb06ff5b7633272473bf21ad4dd6edcc527581afa5fce897bcdb679afe46",
 }
 # The evals' `document_id` key (M1 PR 9b). Public on purpose: production never uses it

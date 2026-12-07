@@ -7,8 +7,8 @@
   "model": "claude-haiku-5-5",
   "raw_output": "{\"schema_version\":\"column_mapping.v1\",\"document_type\":\"purchase_order\",\"first_data_row\":6,\"columns\":[{\"column\":\"A\",\"field\":\"line_no\"},{\"column\":\"B\",\"field\":\"customer_part_number\"},{\"column\":\"C\",\"field\":\"description\"},{\"column\":\"D\",\"field\":\"qty\"},{\"column\":\"E\",\"field\":\"uom\"},{\"column\":\"F\",\"field\":\"unit_price\"},{\"column\":\"G\",\"field\":\"extended_price\"}],\"header_values\":[{\"field\":\"customer_name\",\"row\":1,\"column\":\"A\",\"value\":\"Fenwhistle & Rowe Builders\"},{\"field\":\"customer_po_number\",\"row\":2,\"column\":\"A\",\"value\":\"4500012411\"},{\"field\":\"po_date\",\"row\":3,\"column\":\"B\",\"value\":\"11/19/2026\"},{\"field\":\"order_total\",\"row\":11,\"column\":\"G\",\"value\":\"1268.25\"}],\"addresses\":[],\"footer_rows\":[11],\"confidence\":0.9}",
   "stop_reason": "end_turn",
-  "provider_request_id": "req_011ChcnJUPBrKqLCdCLXnviH",
-  "latency_ms": 3893,
+  "provider_request_id": "req_011Chn8y3Pj9QgXYh6E5iuH3",
+  "latency_ms": 3196,
   "input_tokens": 3540,
-  "output_tokens": 722
+  "output_tokens": 593
 }

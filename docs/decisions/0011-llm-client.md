@@ -84,6 +84,9 @@ M1 turns documents into `po_extraction.v1` (SPEC F2, §9) with an LLM. CLAUDE.md
 ### Note: grounding runs inside `run_checks` (M1 `feature/extraction-checks`, 2026-12-04)
 - `check_grounding` is unchanged in what it flags, but it is now the first of the flag-only checks in `app/extraction/checks.run_checks`, called by both `extract_po` and `extract_spreadsheet`. The source text is read once into a `SourceIndex` with the shared chunked NFKC (`grounding.normalize_text`, linear time, `sec` M1 of that PR), which grounding, line grounding and the injection detector all use. A grounding crash still logs `extraction.grounding_failed` (error type only) and leaves `grounding_checked` false; that state now also carries a `not_verified_against_source` warning. See ADR 0016.
 
+### Note: prompt versions, `extract_po/v2` (prompt v2, 2026-12-07)
+- `extract_po/v2.md` is a new file (`4bbe7312…`); `PROMPT_VERSION` is 2 and `RECORDING_PROMPTS` pins it with `map_columns/v1` (unchanged). `extract_po/v1.md` stays in the tree, immutable, its hash still pinned (`605c788c…`): a prompt is never edited after a baseline was recorded with it; a change is a new version with its own live run and baseline. What v2 changes (rule 19, text addressed to the system goes in no field; rules 5, 9, 12): ADR 0017.
+
 ## Consequences
 - Adding a provider means adding a module in `providers/`. The Protocol, doubles, pricing and logging stay the same.
 - A model change in env changes the fingerprint, so replay fails until a live run records new cassettes (Q9 enforcement, PR 8/9).

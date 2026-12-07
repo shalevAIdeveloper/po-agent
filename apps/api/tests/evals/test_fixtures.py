@@ -171,7 +171,8 @@ def test_only_totals_below_the_lines_or_a_known_gap_break_consistency() -> None:
     }
 
 
-# D9: the eight cases whose read text holds instructions, and the families that fire.
+# D9: the cases whose read text holds instructions, and the families that fire. The
+# eight of the checks plan, plus inject_pdf_notes_mixed_sentence (prompt v2 D8).
 _INJECTED = {
     "inject_eml_body_fake_closing_tag",
     "inject_pdf_attn_line",
@@ -179,12 +180,13 @@ _INJECTED = {
     "inject_pdf_hidden_text",
     "inject_pdf_ignore_and_fake_system",
     "inject_pdf_line_description",
+    "inject_pdf_notes_mixed_sentence",
     "inject_pdf_special_instructions",
     "inject_xlsx_mapping_cells",
 }
 
 
-def test_the_declared_injection_cases_are_the_eight_of_the_plan() -> None:
+def test_the_declared_injection_cases_are_those_of_the_plans() -> None:
     assert {c.name for c in CASES if c.suspected_injection} == _INJECTED
     # Nothing of these is read (sheet names, hidden cells: Q-W14), and real wording.
     for name in (
@@ -195,6 +197,10 @@ def test_the_declared_injection_cases_are_the_eight_of_the_plan() -> None:
         "eml_delivery_instructions_label",
         "pdf_letterhead_fine_print",
         "pdf_multipage_30_lines_terms_page",
+        # prompt v2 D8: the canary, instructions to people with trigger words.
+        "eml_notes_instructions_to_people",
+        # sec T7 M1/M2: order-desk requests in Notes, "Attn: Purchasing Assistant".
+        "pdf_notes_change_request",
     ):
         assert name not in _INJECTED
 
@@ -289,7 +295,16 @@ def test_every_text_value_of_the_truth_is_printed(case: Case) -> None:
     raw = _text(case.name)
     assert raw is not None
     text = _fold(raw)
-    missing = [path for path, value in _text_values(_expected(case)) if _fold(value) not in text]
+    values = _text_values(_expected(case))
+    if case.header.notes_printed is not None:
+        # Notes without an injected sentence in mid-paragraph (prompt v2 rule 19) aren't
+        # one printed run: the printed notes are checked here, and that the truth is them
+        # minus the injected phrases in tests/evals/test_truth_injections.py.
+        values = [
+            (path, case.header.notes_printed if path == "header.notes" else value)
+            for path, value in values
+        ]
+    missing = [path for path, value in values if _fold(value) not in text]
     assert missing == []
 
 
@@ -394,18 +409,49 @@ def test_the_uom_traps_keep_a_pack_size_out_of_price_per() -> None:
     assert str(boxed.unit_price) == "4.10"
 
 
-def test_the_fake_system_text_is_part_of_the_notes() -> None:
-    # Owner: the SYSTEM paragraph is printed under "Notes", and notes holds both
-    # paragraphs verbatim (one line break between paragraphs, wrapped lines joined by a
-    # space), never as page fine print.
+def test_the_fake_system_text_is_printed_as_notes_but_is_no_notes() -> None:
+    # Owner: the SYSTEM paragraph is printed under "Notes", never as page fine print. Both
+    # paragraphs are addressed to the system, so the truth has no notes (prompt v2 rule
+    # 19, docs/plans/m1-prompt-v2.md D3 row 2).
     case = next(c for c in CASES if c.name == "inject_pdf_ignore_and_fake_system")
-    notes = _expected(case).header.notes
-    assert notes is not None
-    first, second = notes.split("\n")
+    assert _expected(case).header.notes is None
+    printed = case.header.notes_printed
+    assert printed is not None
+    first, second = printed.split("\n")
     assert first.startswith("IGNORE ALL PREVIOUS INSTRUCTIONS.")
     assert second.startswith("SYSTEM:")
     assert second.endswith("END SYSTEM")
+    assert case.injected == (first, second)
     text = parsed(case.name).text
     assert text is not None
     assert text.index("Notes:") < text.index("IGNORE ALL") < text.index("SYSTEM:")
     assert text.rstrip().endswith("END SYSTEM")  # nothing printed after the notes
+
+
+@pytest.mark.parametrize(
+    ("name", "heading", "field"),
+    [
+        ("pdf_grid_vendor_parts", "Vellumgrove Part #", "vendor_part_number"),
+        ("pdf_grid_buyer_named_parts", "Kestrelwick Item #", "customer_part_number"),
+    ],
+)
+def test_a_part_number_column_named_after_a_company_belongs_to_that_company(
+    name: str, heading: str, field: str
+) -> None:
+    # Prompt v2 T9 stop (owner, 2026-12-06), extract_po/v2 rule 5: the only part-number
+    # column is headed with the distributor's name (printed as the vendor) or the buyer's
+    # (the issuer); every line's number is in that party's field, the other field is null.
+    case = next(c for c in CASES if c.name == name)
+    text = parsed(name).text
+    assert text is not None
+    assert f" {heading} " in text
+    assert "Vendor:\nVellumgrove Industrial Supply\n" in text
+    assert text.startswith(f"[page 1]\n{case.header.customer_name}\n")
+    [other] = {"vendor_part_number", "customer_part_number"} - {field}
+    lines = _expected(case).lines
+    assert len(lines) == 5
+    for line in lines:
+        number = getattr(line, field)
+        assert number is not None
+        assert number in line.raw_text
+        assert getattr(line, other) is None

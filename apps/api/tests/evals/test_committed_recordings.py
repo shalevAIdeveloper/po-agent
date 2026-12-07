@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from app.extraction import extract
 from app.llm.fake import MAX_CASSETTE_BYTES, _load_cassette
 from evals import baseline as baselines
 from evals import cases as case_files
@@ -20,7 +21,7 @@ from evals import recordings
 from evals.generate.cases import by_name
 from evals.run import BASELINE_PATH, FIXTURES_DIR, RECORDINGS_DIR, _discover
 
-MIN_CASES = 85  # the first baseline (M1 PR 9)
+MIN_CASES = 89  # the v2 baseline (prompt v2 T9); 85 in the first (M1 PR 9)
 _CASSETTE_PATH = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}/[0-9a-f]{64}\.json$")
 # Anything that looks like a key or a machine path must never be in a committed file.
 _FORBIDDEN = ("sk-ant-", "LLM_API_KEY", "/home/", "/Users/", "\\Users\\", "C:\\")
@@ -64,7 +65,7 @@ def test_every_cassette_loads_and_is_named_by_its_fingerprint(
     run_settings: recordings.RunSettings,
 ) -> None:
     models = {
-        "extract_po/v1": run_settings.extraction.model,
+        f"extract_po/v{extract.PROMPT_VERSION}": run_settings.extraction.model,
         "map_columns/v1": run_settings.mapping.model,
     }
     cassettes = _cassettes()

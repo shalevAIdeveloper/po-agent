@@ -23,6 +23,7 @@ from typing import Any
 import pytest
 from pydantic import BaseModel
 
+from app.extraction import extract
 from app.extraction.inputs import ParsedDocument, parse_document, run_parsers
 from app.llm.client import build_result
 from app.llm.errors import LLMError
@@ -34,6 +35,10 @@ from tests.evals.replay_support import (
     record,
     write_run_file,
 )
+
+# The extract_po version the runner loads ("extract_po/v2" since prompt v2 T5).
+EXTRACT_PROMPT = f"extract_po/v{extract.PROMPT_VERSION}"
+EXTRACT_STEM = EXTRACT_PROMPT.replace("/", "-")
 
 # Kept before the autouse fixture replaces it: a live run needs an event loop, whose
 # self-pipe on Windows is a localhost socket pair (plan "Live-test guard").
@@ -523,7 +528,7 @@ def test_a_live_run_without_record_scores_and_leaves_the_recordings_absent(
     assert "evals: 2 case(s) scored (0 private), 0 failed extraction(s)\n" in out
     assert not run.RECORDINGS_DIR.exists()
     assert not run.BASELINE_PATH.exists()
-    assert len(list(run.REPORTS_DIR.glob("*-live-extract_po-v1-claude-sonnet-5-5.json"))) == 1
+    assert len(list(run.REPORTS_DIR.glob(f"*-live-{EXTRACT_STEM}-claude-sonnet-5-5.json"))) == 1
 
 
 @pytest.mark.parametrize("record", [False, True])
@@ -852,7 +857,7 @@ def test_recordings_made_with_another_prompt_fail(
     _case(fixtures, "clean_pdf")
     _record("clean_pdf")
     other = RUN_SETTINGS.model_copy(
-        update={"prompts": {**RUN_SETTINGS.prompts, "extract_po/v1": "0" * 64}}
+        update={"prompts": {**RUN_SETTINGS.prompts, EXTRACT_PROMPT: "0" * 64}}
     )
     write_run_file(run.RECORDINGS_DIR, other)
 
@@ -946,8 +951,8 @@ def test_a_scored_replay_passes_without_a_baseline_when_not_gating(
     assert out.startswith("evals: 1 case(s) scored (0 private), 0 failed extraction(s)\n")
     assert "  header accuracy           100.00 %  (2 / 2)\n" in out
     assert out.endswith("gate: not run (no --fail-on-regression)\n")
-    assert len(list(run.REPORTS_DIR.glob("*-extract_po-v1-claude-test-extract.json"))) == 1
-    assert len(list(run.REPORTS_DIR.glob("*-extract_po-v1-claude-test-extract.md"))) == 1
+    assert len(list(run.REPORTS_DIR.glob(f"*-{EXTRACT_STEM}-claude-test-extract.json"))) == 1
+    assert len(list(run.REPORTS_DIR.glob(f"*-{EXTRACT_STEM}-claude-test-extract.md"))) == 1
 
 
 def test_write_baseline_then_the_gate_passes_and_a_changed_answer_fails(
@@ -1158,7 +1163,7 @@ def _run_live_arm(
                 shutil.copytree(run.RECORDINGS_DIR, fresh)
             patch.setattr(run, "RECORDINGS_DIR", fresh)
         if scenario == "prompt_changed":
-            patch.setitem(recordings.RECORDING_PROMPTS, "extract_po/v1", "0" * 64)
+            patch.setitem(recordings.RECORDING_PROMPTS, EXTRACT_PROMPT, "0" * 64)
         if scenario == "nondeterministic":
             _nondeterministic_parse(patch)
         code, _, err = _run(capsys, *argv)

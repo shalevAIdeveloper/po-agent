@@ -7,8 +7,8 @@
   "model": "claude-haiku-5-5",
   "raw_output": "{\"schema_version\":\"column_mapping.v1\",\"document_type\":\"purchase_order\",\"first_data_row\":7,\"columns\":[{\"column\":\"A\",\"field\":\"line_no\"},{\"column\":\"B\",\"field\":\"customer_part_number\"},{\"column\":\"C\",\"field\":\"description\"},{\"column\":\"D\",\"field\":\"qty\"},{\"column\":\"E\",\"field\":\"uom\"},{\"column\":\"F\",\"field\":\"unit_price\"},{\"column\":\"G\",\"field\":\"extended_price\"}],\"header_values\":[{\"field\":\"customer_po_number\",\"row\":1,\"column\":\"B\",\"value\":\"CBM-PO-30590\"},{\"field\":\"customer_name\",\"row\":2,\"column\":\"B\",\"value\":\"Corvanthe Building Maintenance\"},{\"field\":\"po_date\",\"row\":3,\"column\":\"B\",\"value\":\"11/20/2026\"},{\"field\":\"order_total\",\"row\":12,\"column\":\"G\",\"value\":\"3,376.50\"}],\"addresses\":[{\"field\":\"ship_to\",\"cells\":[{\"row\":4,\"column\":\"B\"},{\"row\":4,\"column\":\"C\"},{\"row\":4,\"column\":\"D\"}]}],\"footer_rows\":[12],\"confidence\":0.9}",
   "stop_reason": "end_turn",
-  "provider_request_id": "req_011ChcmeNbNqDw9rDCqBvC5T",
-  "latency_ms": 4465,
+  "provider_request_id": "req_011Chn8HxFKknZ2HPn2Jvzqp",
+  "latency_ms": 4348,
   "input_tokens": 3643,
-  "output_tokens": 849
+  "output_tokens": 852
 }

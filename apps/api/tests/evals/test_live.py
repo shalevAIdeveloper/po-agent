@@ -20,12 +20,17 @@ import pytest
 from pydantic import SecretStr
 
 from app.config import Settings
+from app.extraction import extract
 from app.llm import factory
 from app.llm.errors import LLMError
 from app.llm.fake import FakeLLMClient, FakeResponse
 from app.llm.providers import anthropic as anthropic_provider
 from evals import live, recordings, run
 from tests.evals.replay_support import oracle_answer
+
+# The extract_po version the runner loads ("extract_po/v2" since prompt v2 T5).
+EXTRACT_PROMPT = f"extract_po/v{extract.PROMPT_VERSION}"
+EXTRACT_STEM = EXTRACT_PROMPT.replace("/", "-")
 
 # Planted as LLM_API_KEY: it must never appear in any output, file or report.
 KEY_MARKER = "sk-ant-MARKER-KEY-5f1e9c0d7b"
@@ -340,7 +345,7 @@ def test_a_live_run_scores_and_reports_and_writes_no_recording(
     assert "evals: 4 case(s) scored (0 private), 0 failed extraction(s)\n" in out
     assert "live budget: $0.000000 spent of the $5 cap\n" in out
     assert not run.RECORDINGS_DIR.exists()
-    (report_file,) = run.REPORTS_DIR.glob("*-live-extract_po-v1-claude-sonnet-5-5.json")
+    (report_file,) = run.REPORTS_DIR.glob(f"*-live-{EXTRACT_STEM}-claude-sonnet-5-5.json")
     data = json.loads(report_file.read_text(encoding="utf-8"))
     assert data["mode"] == "live"
     assert data["budget"] == {"spent_usd": "0.000000", "cap_usd": "5"}
@@ -492,7 +497,7 @@ def _request(model: str, *parts: Any, max_output_tokens: int = 16000) -> Any:
         system="s" * 100,
         content=parts,
         output_model=Answer,
-        prompt_version="extract_po/v1",
+        prompt_version=EXTRACT_PROMPT,
         schema_version="answer.v1",
         model=model,
         max_output_tokens=max_output_tokens,
@@ -861,15 +866,15 @@ def test_an_unpinned_prompt_refuses_to_record_before_any_request(
     provider = Provider()
     mock_adapter(provider)
     # What a local, uncommitted prompt edit looks like to the runner.
-    monkeypatch.setitem(recordings.RECORDING_PROMPTS, "extract_po/v1", "f" * 64)
+    monkeypatch.setitem(recordings.RECORDING_PROMPTS, EXTRACT_PROMPT, "f" * 64)
 
     code, out, err = main(capsys, *LIVE, "--max-cost-usd", "5", "--yes", "--record")
 
     assert code == run.EXIT_RECORD_PROMPT == 12
-    loaded = recordings.current_prompts()["extract_po/v1"]
+    loaded = recordings.current_prompts()[EXTRACT_PROMPT]
     assert err == (
         "evals: --record needs the pinned prompts:"
-        f" extract_po/v1 loaded {loaded[:12]} pinned {'f' * 12}\n"
+        f" {EXTRACT_PROMPT} loaded {loaded[:12]} pinned {'f' * 12}\n"
     )
     assert out == ""
     assert provider.requests == []

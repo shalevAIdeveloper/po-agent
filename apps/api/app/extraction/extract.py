@@ -1,6 +1,7 @@
 """Extraction core: one document in, a validated `PurchaseOrderExtraction` or a failure out.
 
-- The prompt is `extract_po/v1`. The document goes only into the user turn, between
+- The prompt is `extract_po/v2` (`PROMPT_VERSION`; v1 is kept unchanged, ADR 0011).
+  The document goes only into the user turn, between
   `<document>` and `</document>`; delimiter-like text inside it is neutralized, so the
   document can't close the block or open a new one (SPEC section 9, principle 3). Metadata
   (sender, received time) is untrusted too: one short line each, inside the block.
@@ -64,7 +65,7 @@ DOCUMENT_ID_CHARS: Final = 32  # 128 bits
 DOCUMENT_ID_VERSION: Final = 3
 DOCUMENT_SALT_BYTES: Final = 32  # a fresh salt (`new_document_salt`)
 MIN_DOCUMENT_SALT_BYTES: Final = 16  # the least `document_id` accepts
-PROMPT_VERSION: Final = 1
+PROMPT_VERSION: Final = 2
 MAX_EMAIL_CHARS: Final = 254
 MAX_RECEIVED_AT_CHARS: Final = 64
 UNKNOWN: Final = "unknown"

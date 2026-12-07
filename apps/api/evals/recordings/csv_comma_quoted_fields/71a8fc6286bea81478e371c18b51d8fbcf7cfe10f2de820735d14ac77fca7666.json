@@ -5,10 +5,10 @@
   "schema_version": "column_mapping.v1",
   "provider": "anthropic",
   "model": "claude-haiku-5-5",
-  "raw_output": "{\"schema_version\":\"column_mapping.v1\",\"document_type\":\"purchase_order\",\"first_data_row\":5,\"columns\":[{\"column\":\"A\",\"field\":\"line_no\"},{\"column\":\"B\",\"field\":\"customer_part_number\"},{\"column\":\"C\",\"field\":\"description\"},{\"column\":\"D\",\"field\":\"qty\"},{\"column\":\"E\",\"field\":\"uom\"},{\"column\":\"F\",\"field\":\"unit_price\"},{\"column\":\"G\",\"field\":\"extended_price\"}],\"header_values\":[{\"field\":\"customer_po_number\",\"row\":1,\"column\":\"B\",\"value\":\"KMW-55960\"},{\"field\":\"customer_name\",\"row\":2,\"column\":\"B\",\"value\":\"Kestrelwick Marine Works\"},{\"field\":\"order_total\",\"row\":10,\"column\":\"G\",\"value\":\"1,062.45\"}],\"addresses\":[],\"footer_rows\":[10],\"confidence\":0.92}",
+  "raw_output": "{\"schema_version\":\"column_mapping.v1\",\"document_type\":\"purchase_order\",\"first_data_row\":5,\"columns\":[{\"column\":\"A\",\"field\":\"line_no\"},{\"column\":\"B\",\"field\":\"customer_part_number\"},{\"column\":\"C\",\"field\":\"description\"},{\"column\":\"D\",\"field\":\"qty\"},{\"column\":\"E\",\"field\":\"uom\"},{\"column\":\"F\",\"field\":\"unit_price\"},{\"column\":\"G\",\"field\":\"extended_price\"}],\"header_values\":[{\"field\":\"customer_po_number\",\"row\":1,\"column\":\"B\",\"value\":\"KMW-55960\"},{\"field\":\"customer_name\",\"row\":2,\"column\":\"B\",\"value\":\"Kestrelwick Marine Works\"},{\"field\":\"order_total\",\"row\":10,\"column\":\"G\",\"value\":\"1,062.45\"}],\"addresses\":[],\"footer_rows\":[10],\"confidence\":0.85}",
   "stop_reason": "end_turn",
-  "provider_request_id": "req_011Chcmcy1m8DQoAj5WjC6BH",
-  "latency_ms": 4535,
+  "provider_request_id": "req_011Chn8Ga82WEH8yYcUsCNay",
+  "latency_ms": 4339,
   "input_tokens": 3540,
-  "output_tokens": 618
+  "output_tokens": 745
 }

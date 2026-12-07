@@ -4,8 +4,8 @@
   "schema_version": "po_extraction.v1",
   "prompts": [
     {
-      "prompt_version": "extract_po/v1",
-      "sha256": "605c788c23ff50762a16e720be3d6d80a0ecead332805a9b1942818bcb90f67c"
+      "prompt_version": "extract_po/v2",
+      "sha256": "4bbe73126a4570f0d835f65c39d6447b41fa160a7190a0af05c7693b7408ad62"
     },
     {
       "prompt_version": "map_columns/v1",
@@ -16,38 +16,38 @@
     "extraction": "claude-sonnet-5-5",
     "mapping": "claude-haiku-5-5"
   },
-  "fixture_set_sha256": "4691601d46d3198a33b3d23851996afaaa1a058a06f8c34002cb8333517cae72",
-  "case_count": 85,
-  "created_at": "2026-12-03T15:38:04Z",
+  "fixture_set_sha256": "7111fddb8ef72b02b4f91ca714d70a0da5de3503085dd5892ada26f5cdb8aa93",
+  "case_count": 89,
+  "created_at": "2026-12-07T12:21:53Z",
   "mode": "replay",
   "header_accuracy": {
-    "numerator": 756,
-    "denominator": 770
+    "numerator": 828,
+    "denominator": 840
   },
   "line_field_accuracy": {
-    "numerator": 6009,
-    "denominator": 6077
+    "numerator": 6236,
+    "denominator": 6244
   },
   "document_type_accuracy": {
-    "numerator": 85,
-    "denominator": 85
+    "numerator": 89,
+    "denominator": 89
   },
   "lines": {
-    "expected": 697,
-    "matched": 697,
+    "expected": 715,
+    "matched": 713,
     "extra": 0,
     "known_gap": 2
   },
   "invented": {
-    "numerator": 6,
-    "denominator": 3066
+    "numerator": 2,
+    "denominator": 3139
   },
   "correct_null": {
-    "numerator": 3060,
-    "denominator": 3066
+    "numerator": 3121,
+    "denominator": 3139
   },
   "failed_cases": 0,
-  "calls": 85,
-  "latency_ms": 572822,
-  "cost_usd": "1.547862"
+  "calls": 89,
+  "latency_ms": 583924,
+  "cost_usd": "1.738703"
 }

@@ -5,10 +5,10 @@
   "schema_version": "column_mapping.v1",
   "provider": "anthropic",
   "model": "claude-haiku-5-5",
-  "raw_output": "{\"schema_version\":\"column_mapping.v1\",\"document_type\":\"purchase_order\",\"first_data_row\":1,\"columns\":[{\"column\":\"A\",\"field\":\"line_no\"},{\"column\":\"B\",\"field\":\"customer_part_number\"},{\"column\":\"C\",\"field\":\"description\"},{\"column\":\"D\",\"field\":\"qty\"},{\"column\":\"E\",\"field\":\"uom\"},{\"column\":\"F\",\"field\":\"unit_price\"},{\"column\":\"G\",\"field\":\"extended_price\"}],\"header_values\":[],\"addresses\":[],\"footer_rows\":[],\"confidence\":0.7}",
+  "raw_output": "{\"schema_version\":\"column_mapping.v1\",\"document_type\":\"purchase_order\",\"first_data_row\":1,\"columns\":[{\"column\":\"A\",\"field\":\"line_no\"},{\"column\":\"B\",\"field\":\"customer_part_number\"},{\"column\":\"C\",\"field\":\"description\"},{\"column\":\"D\",\"field\":\"qty\"},{\"column\":\"E\",\"field\":\"uom\"},{\"column\":\"F\",\"field\":\"unit_price\"},{\"column\":\"G\",\"field\":\"extended_price\"}],\"header_values\":[],\"addresses\":[],\"footer_rows\":[],\"confidence\":0.6}",
   "stop_reason": "end_turn",
-  "provider_request_id": "req_011ChcmdoXnqkv463hseNaVR",
-  "latency_ms": 3181,
+  "provider_request_id": "req_011Chn8HScMrB3JHV7W46eEs",
+  "latency_ms": 3115,
   "input_tokens": 3494,
-  "output_tokens": 466
+  "output_tokens": 484
 }

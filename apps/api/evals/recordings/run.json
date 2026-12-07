@@ -1,7 +1,7 @@
 {
   "recordings_version": 1,
   "prompts": {
-    "extract_po/v1": "605c788c23ff50762a16e720be3d6d80a0ecead332805a9b1942818bcb90f67c",
+    "extract_po/v2": "4bbe73126a4570f0d835f65c39d6447b41fa160a7190a0af05c7693b7408ad62",
     "map_columns/v1": "febaeb06ff5b7633272473bf21ad4dd6edcc527581afa5fce897bcdb679afe46"
   },
   "extraction": {

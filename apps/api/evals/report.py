@@ -5,8 +5,9 @@
 - **Per warning code** (files only): matched / missing / unexpected over every case,
   codes and counts only (`warnings_by_code`), so each check's hits and false alarms
   are visible at a glance (docs/plans/m1-extraction-checks.md D7).
-- **Files** `evals/reports/<utc>-extract_po-v1-<model>.json|md` (gitignored; a live run's
-  is `<utc>-live-extract_po-v1-<model>`, M1 PR 8): every case
+- **Files** `evals/reports/<utc>-extract_po-v<N>-<model>.json|md` (gitignored; a live
+  run's is `<utc>-live-extract_po-v<N>-<model>`, M1 PR 8; `v<N>` is the run's own
+  extract_po version, prompt v2 T5): every case
   with its outcome per field path, its line alignment and its warnings diff. Expected and
   predicted values appear only for public (synthetic) cases, for prompt work in PR 9. A
   private case is `private-<n>`, with its counts and per-path outcomes only.
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
     from evals.baseline import Regression
 
 REPORT_VERSION: Final = 1
+_EXTRACT_PROMPT_PREFIX: Final = "extract_po/"
 _UNSAFE_FILENAME: Final = re.compile(r"[^a-z0-9._-]")
 
 
@@ -320,12 +322,22 @@ def to_markdown(run: RunScore, info: RunInfo) -> str:
     return "\n".join(out) + "\n"
 
 
+def _extract_prompt(prompts: dict[str, str]) -> str:
+    """The run's extract_po version as a file-name part (`extract_po-v2`), from the prompts
+    it ran with; `extract_po-unknown` unless there is exactly one."""
+    versions = [name for name in prompts if name.startswith(_EXTRACT_PROMPT_PREFIX)]
+    if len(versions) != 1:
+        return "extract_po-unknown"
+    return _UNSAFE_FILENAME.sub("_", versions[0].replace("/", "-").lower())
+
+
 def write(directory: Path, run: RunScore, info: RunInfo) -> tuple[Path, Path]:
-    """`<utc>-extract_po-v1-<model>.json` and `.md` in `directory` (created if needed)."""
+    """`<utc>-extract_po-v<N>-<model>.json` and `.md` in `directory` (created if needed)."""
     directory.mkdir(parents=True, exist_ok=True)
     model = _UNSAFE_FILENAME.sub("_", info.extraction_model.lower())
     mode = "-live" if info.mode == "live" else ""
-    stem = f"{info.created_at:%Y%m%dT%H%M%SZ}{mode}-extract_po-v1-{model}"
+    prompt = _extract_prompt(info.prompts)
+    stem = f"{info.created_at:%Y%m%dT%H%M%SZ}{mode}-{prompt}-{model}"
     json_path, md_path = directory / f"{stem}.json", directory / f"{stem}.md"
     text = json.dumps(to_json(run, info), indent=2, ensure_ascii=False) + "\n"
     json_path.write_text(text, encoding="utf-8", newline="\n")

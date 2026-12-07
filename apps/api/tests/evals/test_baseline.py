@@ -71,7 +71,7 @@ def test_a_baseline_round_trips(tmp_path: Path) -> None:
 def test_a_baseline_names_the_prompts_and_their_hashes() -> None:
     prompts = {p.prompt_version: p.sha256 for p in _baseline().prompts}
     assert prompts == {
-        "extract_po/v1": load_prompt("extract_po", 1).sha256,
+        "extract_po/v2": load_prompt("extract_po", 2).sha256,
         "map_columns/v1": load_prompt("map_columns", 1).sha256,
     }
 

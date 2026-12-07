@@ -26,6 +26,15 @@ from tests.extraction.test_spreadsheet import STANDARD, mapped, run
 # (PR 7) and every stored extraction records it. From the PR 9 baseline on, v1 is immutable.
 EXTRACT_PO_V1_SHA256 = "605c788c23ff50762a16e720be3d6d80a0ecead332805a9b1942818bcb90f67c"
 
+# extract_po/v2 (docs/plans/m1-prompt-v2.md D1, owner 2026-12-06): the default since prompt
+# v2 T5 (`extract.PROMPT_VERSION`). Immutable once a baseline uses it, like v1. No
+# baseline used it before. Previous hashes, never committed as recordings:
+# - 2d5a2b7, before the `sec` T7 M1/M2 rule 19 wording:
+#   c0ce731f5e4214a776eaf92fa4d78501c830bfea947fd62019189d96a56e6810
+# - d1f0528, live run 47680535008, failed the D10 gate; rule 5 fixed after the T9 stop:
+#   f62a8dd75c4c3549f906fa39204f8fd5470b5e96938ab569fd29b9588088b09f
+EXTRACT_PO_V2_SHA256 = "4bbe73126a4570f0d835f65c39d6447b41fa160a7190a0af05c7693b7408ad62"
+
 
 # map_columns/v1 as committed (pinned in M1 PR 8 T3, no prompt change): `--record`
 # refuses to record with any other hash (`evals.recordings.RECORDING_PROMPTS`).
@@ -34,6 +43,10 @@ MAP_COLUMNS_V1_SHA256 = "febaeb06ff5b7633272473bf21ad4dd6edcc527581afa5fce897bcd
 
 def test_the_extract_po_prompt_hash_is_pinned() -> None:
     assert load_prompt("extract_po", 1).sha256 == EXTRACT_PO_V1_SHA256
+
+
+def test_the_extract_po_v2_prompt_hash_is_pinned() -> None:
+    assert load_prompt("extract_po", 2).sha256 == EXTRACT_PO_V2_SHA256
 
 
 def test_the_map_columns_prompt_hash_is_pinned() -> None:

@@ -7,8 +7,8 @@
   "model": "claude-haiku-5-5",
   "raw_output": "{\"schema_version\":\"column_mapping.v1\",\"document_type\":\"purchase_order\",\"first_data_row\":3,\"columns\":[{\"column\":\"A\",\"field\":\"line_no\"},{\"column\":\"B\",\"field\":\"customer_part_number\"},{\"column\":\"C\",\"field\":\"description\"},{\"column\":\"D\",\"field\":\"qty\"},{\"column\":\"E\",\"field\":\"uom\"},{\"column\":\"F\",\"field\":\"unit_price\"},{\"column\":\"G\",\"field\":\"extended_price\"}],\"header_values\":[{\"field\":\"customer_po_number\",\"row\":1,\"column\":\"A\",\"value\":\"JHC-118355\"}],\"addresses\":[],\"footer_rows\":[],\"confidence\":0.8}",
   "stop_reason": "end_turn",
-  "provider_request_id": "req_011ChcnFu5fQwV6Tb3RtuEYy",
-  "latency_ms": 3702,
+  "provider_request_id": "req_011Chn8vRfLm3w55PAR5PmGR",
+  "latency_ms": 2895,
   "input_tokens": 3510,
-  "output_tokens": 753
+  "output_tokens": 538
 }

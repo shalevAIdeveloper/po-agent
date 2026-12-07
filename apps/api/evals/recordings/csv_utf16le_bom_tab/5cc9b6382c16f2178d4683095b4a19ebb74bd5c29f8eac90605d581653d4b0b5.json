@@ -5,10 +5,10 @@
   "schema_version": "column_mapping.v1",
   "provider": "anthropic",
   "model": "claude-haiku-5-5",
-  "raw_output": "{\"schema_version\":\"column_mapping.v1\",\"document_type\":\"purchase_order\",\"first_data_row\":5,\"columns\":[{\"column\":\"A\",\"field\":\"line_no\"},{\"column\":\"B\",\"field\":\"customer_part_number\"},{\"column\":\"C\",\"field\":\"description\"},{\"column\":\"D\",\"field\":\"qty\"},{\"column\":\"E\",\"field\":\"uom\"},{\"column\":\"F\",\"field\":\"unit_price\"},{\"column\":\"G\",\"field\":\"extended_price\"}],\"header_values\":[{\"field\":\"customer_po_number\",\"row\":1,\"column\":\"B\",\"value\":\"HCM-0544\"},{\"field\":\"customer_name\",\"row\":2,\"column\":\"B\",\"value\":\"Harrowmoss Mechanical\"},{\"field\":\"order_total\",\"row\":11,\"column\":\"G\",\"value\":\"3,244.81\"}],\"addresses\":[],\"footer_rows\":[11],\"confidence\":0.9}",
+  "raw_output": "{\"schema_version\":\"column_mapping.v1\",\"document_type\":\"purchase_order\",\"first_data_row\":5,\"columns\":[{\"column\":\"A\",\"field\":\"line_no\"},{\"column\":\"B\",\"field\":\"customer_part_number\"},{\"column\":\"C\",\"field\":\"description\"},{\"column\":\"D\",\"field\":\"qty\"},{\"column\":\"E\",\"field\":\"uom\"},{\"column\":\"F\",\"field\":\"unit_price\"},{\"column\":\"G\",\"field\":\"extended_price\"}],\"header_values\":[{\"field\":\"customer_po_number\",\"row\":1,\"column\":\"B\",\"value\":\"HCM-0544\"},{\"field\":\"customer_name\",\"row\":2,\"column\":\"B\",\"value\":\"Harrowmoss Mechanical\"}],\"addresses\":[],\"footer_rows\":[11],\"confidence\":0.92}",
   "stop_reason": "end_turn",
-  "provider_request_id": "req_011ChcmerMieFSn8pT8yRzXE",
-  "latency_ms": 3989,
+  "provider_request_id": "req_011Chn8JRnHR84cbL2Mvadn8",
+  "latency_ms": 2983,
   "input_tokens": 3587,
-  "output_tokens": 861
+  "output_tokens": 530
 }

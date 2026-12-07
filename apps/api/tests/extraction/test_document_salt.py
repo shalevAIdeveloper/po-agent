@@ -261,7 +261,7 @@ def test_with_the_evals_constant_the_id_is_predictable() -> None:
     reply, forged = forged_reply()
     parsed = decode(reply)
     assert isinstance(parsed, ParsedDocument)
-    prompt = load_prompt("extract_po", 1)
+    prompt = load_prompt("extract_po", extract_module.PROMPT_VERSION)
     content = build_content(prompt, parsed.to_document_input(), salt=EVAL_DOCUMENT_SALT)
     last = content[-1]
     assert isinstance(last, TextPart)

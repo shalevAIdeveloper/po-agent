@@ -5,10 +5,10 @@
   "schema_version": "column_mapping.v1",
   "provider": "anthropic",
   "model": "claude-haiku-5-5",
-  "raw_output": "{\"schema_version\":\"column_mapping.v1\",\"document_type\":\"purchase_order\",\"first_data_row\":4,\"columns\":[{\"column\":\"A\",\"field\":\"line_no\"},{\"column\":\"B\",\"field\":\"customer_part_number\"},{\"column\":\"C\",\"field\":\"description\"},{\"column\":\"D\",\"field\":\"qty\"},{\"column\":\"E\",\"field\":\"uom\"},{\"column\":\"F\",\"field\":\"unit_price\"},{\"column\":\"G\",\"field\":\"extended_price\"}],\"header_values\":[{\"field\":\"customer_po_number\",\"row\":1,\"column\":\"B\",\"value\":\"CBM-PO-30644\"},{\"field\":\"order_total\",\"row\":8,\"column\":\"G\",\"value\":\"$1,474.20\"}],\"addresses\":[],\"footer_rows\":[8],\"confidence\":0.8}",
+  "raw_output": "{\"schema_version\":\"column_mapping.v1\",\"document_type\":\"purchase_order\",\"first_data_row\":4,\"columns\":[{\"column\":\"A\",\"field\":\"line_no\"},{\"column\":\"B\",\"field\":\"customer_part_number\"},{\"column\":\"C\",\"field\":\"description\"},{\"column\":\"D\",\"field\":\"qty\"},{\"column\":\"E\",\"field\":\"uom\"},{\"column\":\"F\",\"field\":\"unit_price\"},{\"column\":\"G\",\"field\":\"extended_price\"}],\"header_values\":[{\"field\":\"customer_po_number\",\"row\":1,\"column\":\"B\",\"value\":\"CBM-PO-30644\"},{\"field\":\"order_total\",\"row\":8,\"column\":\"G\",\"value\":\"$1,474.20\"}],\"addresses\":[],\"footer_rows\":[8],\"confidence\":0.9}",
   "stop_reason": "end_turn",
-  "provider_request_id": "req_011ChcmdZdd8pnhXEe1h7Gpw",
-  "latency_ms": 3250,
+  "provider_request_id": "req_011Chn8HChCpX9usT4zzt2Rp",
+  "latency_ms": 3241,
   "input_tokens": 3400,
-  "output_tokens": 708
+  "output_tokens": 517
 }
