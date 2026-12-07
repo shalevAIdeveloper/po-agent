@@ -114,7 +114,7 @@ SPEC F2: a spreadsheet is parsed by code, and the model only maps columns. The p
   - No new dev dependency: every test workbook and CSV is built in code; no binary test file is committed.
 
 ## Consequences
-- The worker (PR 14) calls `parse_isolated` through `asyncio.to_thread`. Its job lease must cover the 60 s parse plus the LLM deadline (ADR 0011).
+- The worker (PR 14) calls `parse_isolated` through `asyncio.to_thread`. Its job lease must cover the 60 s parse plus the LLM deadline (ADR 0011). (See ADR 0013 for the lease.)
 - Small hostile files can still use the full 60 s, for example dense text operators or 200,000 MIME parts. That costs worker time, not safety. PR 13/14 limit parses per org and run at most (container memory ÷ 2 GiB) children at once (Follow-up M1-PARSE-LOAD).
 - The API (PR 13) runs detection and the size cap on upload too (415/413) but never the parsers. Parsing happens only in the worker's child process.
 - Up to 20 page images per request is real input-token cost. It is measured in PR 9's live eval, and prompt caching is M1-CACHE.

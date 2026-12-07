@@ -1,0 +1,248 @@
+# 0014 — Extraction persistence, status lifecycle and the `llm_calls` table
+
+## Context
+SPEC §6 lists `documents`, `extractions` and `jobs` with their key columns. CLAUDE.md requires `prompt_version`, model, latency and cost to be stored per call. M1's acceptance criterion 2 asks for one row per provider call, the schema retry included.
+
+What the engine hands over (as built on `m1/engine` @ `8b6f1ba`, checked 2026-12-07):
+- **`ExtractionResult`** (`app/extraction/extract.py`): `status` (`extracted` | `failed`), `extraction` (`po_extraction.v1` or None), `error_code` (`schema_validation_failed` | `llm_refusal` | `llm_truncated`), `warnings` (with bounded `details`, ADR 0012/0016), `calls` (every billed `RecordedCall(purpose, attempt, result)` in order, `purpose` = `extract` | `map_columns`, `attempt` 1 or 2; ADR 0011 PR 5 note), `prompt_version`, `prompt_sha256`, `grounding_checked`, `sources` (the spreadsheet cell of each header fact).
+- **`LLMResult`** (`app/llm/types.py`): `outcome` (`ok` | `invalid_output` | `refusal` | `truncated`), `raw_output` as **text** (it may not be valid JSON), `parsed`, sanitized `validation_errors`, `provider`, `model`, `provider_request_id`, `stop_reason`, `latency_ms`, `input_tokens`, `output_tokens`, `cost_usd` (None for an unpriced model), `retries_taken`.
+- A transport failure raises `ExtractionCallError` carrying the calls made before it (ADR 0011).
+
+Owner decisions:
+- 2026-11-14: Q3 (no orders in M1), Q10 (duplicates), Q11 (cost guard), Q17 (`not_a_po`), Q18 (who reads what).
+- 2026-12-07 (`docs/plans/m1.md`): OD7, OD11, OD12, OD13, OD14, OD18, OD19, and after the `sec`/`qa` reviews OD20 (upload order), OD21, OD22 (status triggers), OD23 (cost columns), OD25.
+- Follow-ups D3, M1-COST, M1-SHEET-STORE, M3-SOURCE.
+
+## Decision
+
+### Tables (PR 10)
+Common to every table:
+- `org_id uuid not null` → `public.organizations` on delete cascade;
+- RLS enabled and forced;
+- explicit grants (ADR 0004);
+- **`unique (org_id, id)`**, so children reference their parent **with the org in the key**: composite FKs `(org_id, document_id) → documents`, `(org_id, job_id) → jobs`, `(org_id, extraction_id) → extractions` (`sec` M2). A row can't point at another org's parent; pgTAP checks that a cross-org reference is refused.
+
+- **`public.documents`**
+  - From SPEC: `id` (`gen_random_uuid()`, created by `register_document`), `source` (`upload` | `email`; M1 writes `upload`), `storage_path` (built by the function), `mime` (one of the six types of ADR 0013), `sha256` (64 lower-case hex), `sender_email` (null for uploads; M6), `received_at` (server time), `status` (`awaiting_upload` | `received` | `extracting` | `extracted` | `failed`).
+  - Added: `original_filename` (≤ 255 characters, no control characters; display only, never logged), `size_bytes` (declared by the API), `page_count`, `uploaded_by` (→ `auth.users`, on delete set null), `error_code`, `created_at`, `updated_at`.
+  - **Unique `(org_id, sha256)`** (Q10). A second org's same file is not a duplicate.
+  - Checks:
+    - `(status = 'failed') = (error_code is not null) or (status = 'extracting' and error_code = 'spend_limit_reached')`. A failed document always has a code. Any other status has none, except an `extracting` document waiting out the spend cap, whose code is cleared when its next run starts (below; tested);
+    - `error_code ~ '^[a-z_]{1,64}$'` (`sec` N8).
+- **`public.jobs`**
+  - From SPEC: `id`, `type` (`extract_document`), `status` (`queued` | `running` | `succeeded` | `failed`), `attempts`, `run_after`, `locked_at`, `last_error` (a code, `^[a-z_]{1,64}$`).
+  - Added: `document_id` (composite FK), `max_attempts` (3), `locked_by` (`^[a-z0-9-]{1,64}$`), `lock_token` uuid (the fencing token, a new `gen_random_uuid()` per claim; set only by `claim_job`, ADR 0013), `created_at`, `updated_at`.
+  - Check: `attempts between 0 and max_attempts`.
+  - **Partial unique index** `(document_id) where status in ('queued', 'running')`: at most one live job per document (pgTAP in PR 10).
+  - **`payload` is dropped** (`sec` L8): the only job type needs only `document_id`, which is a typed column. So there is no free-form jsonb that could ever carry content.
+- **`public.extractions`**: one row per run that reached the model.
+  - From SPEC: `id`, `document_id`, `model`, `prompt_version`, `raw_output`, `parsed` jsonb, `latency_ms`, `cost_usd`, `created_at`.
+  - Added: `job_id`, `status` (`running` | `succeeded` | `failed`), `schema_version`, `prompt_sha256`, `error_code`, `validation_errors` jsonb, `input_tokens`, `output_tokens`, `warnings` jsonb (codes, paths and `details`, unchanged from `ExtractionResult`, ADR 0016), `sources` jsonb, `grounding_checked`, `parse_path`, `finished_at`, `updated_at`.
+    - `validation_errors` is sanitized: path, type, fixed message. Its paths can hold model-invented key names (`extra_forbidden`), bounded to 64 characters per segment and escaped by `app/llm/client.py` (ADR 0010).
+  - **`raw_output` is `text`, not `jsonb`:** an invalid or truncated answer isn't always JSON, and it is exactly what must be kept. It is the final call's output (OD12).
+  - `latency_ms`, tokens and `cost_usd` are sums over the run's `llm_calls`. **`cost_usd` is null if any call's cost is null** (an unpriced model), never a partial sum. Tokens are always summed.
+  - Checks: `(status = 'failed') = (error_code is not null)` and `error_code ~ '^[a-z_]{1,64}$'` (`sec` N8).
+  - **Partial unique indexes:** `(document_id) where status = 'succeeded'` and `(document_id) where status = 'running'`. One success and one live run per document at most (`qa` blocker 3).
+  - **Columns the worker may UPDATE** (exact list): `status`, `error_code`, `model`, `schema_version`, `prompt_version`, `prompt_sha256`, `raw_output`, `parsed`, `validation_errors`, `warnings`, `sources`, `grounding_checked`, `latency_ms`, `input_tokens`, `output_tokens`, `cost_usd`, `finished_at`, `updated_at`.
+  - **Columns it may INSERT:** `org_id`, `document_id`, `job_id`, `status` (`running` only, by the trigger below), `parse_path`. So `parse_path` is fixed at creation.
+- **`public.llm_calls`**: one row per provider call, the schema retry and the spreadsheet mapping call included.
+  - Columns: `id`, `extraction_id` (composite FK), `purpose` (`extract` | `map_columns`), `attempt` (1 | 2), `provider`, `model`, `prompt_version`, `prompt_sha256`, `outcome` (`ok` | `invalid_output` | `refusal` | `truncated` | `transport_error`), `error_code`, `stop_reason`, `latency_ms`, `input_tokens`, `output_tokens` (null when the provider gave no usage), `retries_taken`, `cost_usd` (nullable), `reserve_usd` (**not null**: the reserve computed before the call, below), `fenced` (boolean, default false: written by a run that had lost its fence, ADR 0013), `provider_request_id`, `raw_output` text (admins and owners only), `validation_error_count`, `created_at`.
+  - Checks: `(outcome = 'transport_error') = (error_code is not null)` and `error_code ~ '^[a-z_]{1,64}$'`.
+  - A transport failure gets its own row (`transport_error`, usage null), because an `llm_timeout` may have been billed (ADR 0011).
+
+### Deviations from SPEC §6: **approved by the owner on 2026-12-07** (OD11, OD12, OD13, OD25)
+1. **The new table `llm_calls`.** SPEC §6 keeps model, latency and cost on `extractions` only. That can't express the schema retry or the spreadsheet mapping call as separate paid calls.
+2. **`extractions.raw_output` is `text`**, not `jsonb` (above).
+3. **`jobs.payload` is dropped**; `jobs.document_id` replaces it (above).
+4. **Extra columns and statuses:** columns on `documents`, `jobs` and `extractions` (listed above), and the document status `awaiting_upload` (OD20). Every other SPEC column keeps its meaning.
+5. **The parse is stored** as a storage object `<org_id>/<document_id>/parse.v1.json` (OD13, ADR 0013), path in `extractions.parse_path`. The worker writes it after parsing and before the first call. It holds:
+   - the document's `sha256`;
+   - the text the model read (text layer, email body, or the visible spreadsheet cells the mapping read);
+   - the page count;
+   - the input warnings with their `details`.
+
+   Page images are not stored: M3 renders the original. This is what M3-SOURCE shows next to the extraction. On a later run (`qa` 13): if the object exists and its `sha256` equals the document's, the worker keeps it; otherwise it overwrites it with the worker's key. Tested.
+
+SPEC §6 gets a pointer to this ADR in the same PR that builds the tables (PR 10).
+
+### Who reads and writes what (Q18, D3, OD21, OD23)
+- **New helper `private.user_org_ids(p_roles text[] default null)`:**
+  - set-returning, `SECURITY DEFINER`, `stable`, `set search_path = ''`;
+  - returns the caller's org ids, optionally only those where the caller has one of `p_roles`;
+  - EXECUTE for `authenticated` only.
+
+  Every new policy for `authenticated` uses `org_id in (select private.user_org_ids(...))`, evaluated once per statement, not once per row. **Closes D3** (orders and lines use it from M2).
+- **Every policy states both clauses** (`USING` and `WITH CHECK`) where the command has them (`qa` 10). A read-only policy is `FOR SELECT … USING (…)`.
+- **Members** (`reviewer`+; every org role is) SELECT their orgs' `documents` and `extractions`. On `documents`, an `awaiting_upload` row is visible **only to its uploader** (`status <> 'awaiting_upload' or uploaded_by = (select auth.uid())`, `sec` N1). Another member's pending upload is neither listed nor usable by anyone else; the storage policy's `EXISTS` sees the same rows. On `extractions` they get column-level SELECT on everything **except `raw_output`, `cost_usd`, `input_tokens` and `output_tokens`** (OD23).
+- **Admins and owners** also SELECT `llm_calls` (policy with `user_org_ids(array['owner','admin'])`). Costs, tokens and the final call's raw output are readable there. Column grants can't depend on the org role, so this is how Q18 and OD23 are kept without a view.
+- **`jobs`** is granted to no client role at all. Members see the document's status instead.
+- **No client INSERT, UPDATE or DELETE** on any of the four tables. The API writes only through `private.register_document` and `private.confirm_upload` (below). An operator re-runs a failed document only through `private.admin_rerun_document` (below). The worker writes as `po_worker` (ADR 0013). Later API writes get their own functions.
+- **Storage:** members get **no SELECT** on `storage.objects` in M1 (OD21). M3 decides how reviewers view originals (Follow-up M3-SIGNED-URLS).
+
+### Upload: `private.register_document` and `private.confirm_upload` (OD7, OD20)
+The upload API (PR 13):
+1. streams the file, checks size and magic bytes, derives the MIME from the detected kind and computes the SHA-256;
+2. calls **`register_document`** in a short transaction as `authenticated`;
+3. if the result is `awaiting_upload`, uploads the object to that document's path with the caller's JWT (`x-upsert: false`). An "already exists" answer is accepted only for a resumed upload by the same user (the storage policy and `register_document` only resume the caller's own pending document); `confirm_upload` then checks the object's owner (`sec` N1);
+4. calls **`confirm_upload`**.
+
+A refusal in step 2 means nothing was uploaded, so no orphan object.
+
+**SQLSTATEs** (`qa` N6, round 4 item 5). Every fixed error these functions raise uses a **dedicated `P0xxx` code**, never a native SQLSTATE. The service maps them like `app/services/orgs.py`'s `_SQLSTATE_ERRORS`:
+
+| SQLSTATE | Message (fixed) | Raised by | API / tool |
+|---|---|---|---|
+| `P0400` | `invalid input` | `register_document`, `admin_rerun_document` (bounds of actor/reason) | 422 |
+| `P0403` | `not authorized` | `register_document`, `confirm_upload` | 404 |
+| `P0409` | `upload missing` | `confirm_upload` | 409, retryable |
+| `P0422` | `not rerunnable` | `admin_rerun_document` | operator tool message |
+| `P0425` | `requires READ COMMITTED` | all three | 500 (our bug) |
+| `P0429` | `daily limit reached` | `register_document` | 429 |
+
+"Upload in progress" is not an error: `register_document` returns it as a result, and the API answers 409 (below). **Any native SQLSTATE** (`42501` from a revoked grant, `22023`, `53400`, `55000`, …) is unmapped and gives 500, never a 404 or 4xx that would hide a bug. A pytest per mapped code checks that a native error with the "same" meaning gives 500.
+
+**`private.register_document(p_org_id uuid, p_sha256 text, p_mime text, p_size_bytes bigint, p_original_filename text, p_daily_limit integer)`**
+- Returns `(document_id uuid, duplicate boolean, status text, error_code text)`. Order of checks:
+  1. **Caller:** `auth.uid()` not null and the caller isn't anonymous, else `P0403` `not authorized`. Then `private.has_org_role(p_org_id, array['owner','admin','reviewer'])`, else **the same `P0403`**: a non-member and a nonexistent org get identical errors (the API answers 404 for both, ADR 0003).
+  2. **Inputs**, else `P0400` `invalid input` (one fixed message, never echoing a value):
+     - `p_sha256` is 64 lower-case hex;
+     - `p_mime` is one of the six types;
+     - `1 ≤ p_size_bytes ≤ 20971520`;
+     - the filename is non-empty, at most 255 characters, with no control characters;
+     - `p_daily_limit` is not null and ≥ 1.
+  3. **Isolation:** not READ COMMITTED → `P0425` (same reason as `create_organization`, ADR 0004).
+  4. **Lock the org row** (`for no key update`, the lock order of ADR 0003; no advisory lock, so D11 stays open).
+  5. **Duplicate first (Q10, OD19):** an existing `(org_id, sha256)` row is returned before the cap is checked, with no new row, no job and no charge:
+     - status `awaiting_upload` **uploaded by the caller**: `duplicate = false`, so the API resumes the upload to the same path;
+     - status `awaiting_upload` **uploaded by another member, created less than 1 hour ago**: `duplicate = true` with status `awaiting_upload`. The API answers **409 "upload in progress"**. The caller can't upload into it (storage policy);
+     - status `awaiting_upload` **uploaded by another member, 1 hour old or more**: **taken over only if no `storage.objects` row exists at its path** (read by the definer, as in `confirm_upload`): `uploaded_by := caller`, `duplicate = false`, and the caller resumes. If the first member's object is already there, the row is not taken over: 409 "upload in progress" as below 1 hour, until the first member confirms or M1-ORPHANS removes the row and object (so a takeover never ends in a stuck `P0409`). pgTAP: an old pending row with no object is taken over; with an object it is not;
+     - pgTAP (PR 10) and integration (PR 13) for the three `awaiting_upload` cases;
+     - any other status: `duplicate = true` with its `status` and `error_code` (a failed document shows its error).
+  6. **Daily cap (Q11, OD14):** count the org's documents with `created_at >= (date_trunc('day', now() at time zone 'utc') at time zone 'utc')`, every status **including `awaiting_upload`**. At or above `least(p_daily_limit, 1000)`, raise `P0429` `daily limit reached` (API: 429).
+     - The API passes `EXTRACTION_DAILY_LIMIT_PER_ORG` (200 on dev).
+     - **The 1000 ceiling is the only bound the database puts on that value** (`sec` L9). A larger value from the API is cut to it.
+     - Tests at 23:59:59 and 00:00:00 UTC.
+  7. **Insert** the document with status `awaiting_upload`, a new id, and `storage_path` built **inside** the function as `<org_id>/<id>/original`. No job yet.
+
+**`private.confirm_upload(p_org_id uuid, p_document_id uuid)`**
+- Returns `(document_id uuid, status text, error_code text)`.
+- Same caller checks, plus **the caller must be the document's `uploaded_by`** (`sec` N5). All refusals are the same `P0403`, identical for a nonexistent document. Then the isolation check.
+- Then it locks the document row:
+  - **already past `awaiting_upload`** → returns the current status unchanged (an idempotent retry);
+  - **no object at `storage_path`** in bucket `documents`, **or its owner doesn't match** (`owner_id = uploaded_by::text` is false; `owner_id` is `text`) (`sec` N1), **or its `metadata` lacks `size` or `mimetype`** (`sec` N4) → `P0409` `upload missing`. The document stays `awaiting_upload` and the API may retry.
+  - **re-checks size and type** from `storage.objects.metadata`: `size` ≤ 20971520 and equal to `size_bytes`; `mimetype` equal to `mime` and one of the six types. **Only present, non-matching values** make the document `failed` with `upload_mismatch`, returned and committed, not raised.
+    - `mimetype` is the Content-Type the uploader sent: a consistency check only. The worker's SHA-256 comparison and the parse child's magic-byte detection are the real checks (ADR 0013).
+  - **otherwise:** the document becomes `received` and its job is inserted `queued` in the same transaction.
+- **PR 13 tests** (`qa` N8):
+  - `P0409`, then a retry that succeeds;
+  - `upload_mismatch` (declared size ≠ object size);
+  - an idempotent confirm on a `received` document;
+  - a resumed upload answered "already exists", then a confirm that succeeds;
+  - a second member uploading to the first member's pending path is refused (also pgTAP, `sec` N1).
+- Whether a `SECURITY DEFINER` function owned by `postgres` can read `storage.objects` on the hosted project is **verified in PR 10** (locally and on `po-agent-dev` in 16b). This check is what covers the case where the storage INSERT policy can't see the metadata (ADR 0013, OD20 caveat).
+
+**Hardening of both functions (required; each item has a pgTAP test in PR 10):**
+- `SECURITY DEFINER`, owned by `postgres`, with a fixed **`set search_path = ''`**. Every name inside is schema-qualified (`public.documents`, `storage.objects`, `private.has_org_role`, `auth.uid()`, `pg_catalog.now()`).
+- **`REVOKE ALL ON FUNCTION … FROM PUBLIC, anon, authenticated, service_role, po_api`**, then **`GRANT EXECUTE … TO authenticated` only**: the API's transactions switch to `authenticated` (ADR 0003), and no other role needs it. `po_worker` doesn't exist yet in PR 10, so it isn't in the list. PR 11's guard checks that it can execute nothing but `claim_job` (ADR 0013).
+- They live in `private`, which the Data API doesn't expose (`supabase/config.toml` `[api] schemas = ["public", "graphql_public"]`), so a browser can't call them through PostgREST. A test pins that `private` stays unexposed.
+- **pgTAP pins the owner of every definer function as `postgres`**: `register_document`, `confirm_upload`, `admin_rerun_document`, `user_org_ids` in PR 10; `claim_job` in PR 11.
+- **SQLSTATEs and messages are fixed and enumerated** (table above): `P0400`, `P0403`, `P0409`, `P0425`, `P0429` (and `P0422` for the re-run). Each has a pgTAP test, as do duplicates in the same org, the same file in another org (not a duplicate), and a cap that counts `awaiting_upload` rows.
+- **`sec` reviews both functions specifically in PR 10**, apart from the rest of the migration.
+- The six MIME types and 20971520 bytes are the constants of `app/extraction/inputs/limits.py`; a pytest compares the migration with them (`qa` 7).
+
+### Operator re-run: `private.admin_rerun_document` (`qa` N3)
+- `private.admin_rerun_document(p_document_id uuid, p_actor text, p_reason text)`:
+  - `SECURITY DEFINER`, `set search_path = ''`;
+  - **no EXECUTE for any client role**: revoked from `PUBLIC`, `anon`, `authenticated`, `service_role`, `po_api` (and `po_worker` from PR 11). Only its owner `postgres` runs it, through an operator tool over the admin connection, like `set_api_role_password`. It isn't called through the Data API.
+- It is **the only actor** for document `failed → received`.
+- **It refuses** with `P0422` `not rerunnable` (one fixed message) when:
+  - the document's status isn't `failed`;
+  - its `error_code` is `upload_mismatch` (the file itself is wrong: upload it again instead);
+  - the document already has a `queued` or `running` job.
+
+  `p_actor` and `p_reason` must fit the audit table's own checks (actor 1–200 characters, reason 3–500 after trimming), else `P0400`.
+- Otherwise, in one transaction it:
+  - sets the document `received` and **clears `error_code`**;
+  - inserts a new `queued` job;
+  - leaves the old extraction `failed`;
+  - writes a `private.admin_audit_log` row (actor, reason, org, document). The table's action check gains `rerun_document` in a new migration.
+- pgTAP, one case each: success, not `failed`, `upload_mismatch`, a live job, actor or reason out of bounds, grants (PR 10); no `po_worker` EXECUTE (PR 11). Tool and runbook in PR 16a.
+
+### Status lifecycle (OD22)
+Service code drives the transitions. A **`BEFORE UPDATE` trigger on each status column** (`documents.status`, `jobs.status`, `extractions.status`) **refuses any from/to pair not in this table** (`sec` N7, `qa` N4):
+- It checks only when `new.status IS DISTINCT FROM old.status`, so updating another column (for example `page_count` on an `extracting` document) passes.
+- **It checks the pair and the role** (`sec` ruling, round 4). `postgres` (the definer functions and the operator) may make any listed pair. `po_worker` may make only the pairs whose actor is "the worker", and never with `error_code` `lease_expired` or `upload_mismatch`. Any other role may make none.
+  - The worker pairs are:
+    - document `received → extracting`, `extracting → extracted`, `extracting → failed`, `received → failed`;
+    - job `running → queued`, `running → succeeded`, `running → failed`;
+    - extraction `running → succeeded`, `running → failed`.
+  - The trigger is `SECURITY INVOKER`, so `current_user` is `postgres` inside a definer function and `po_worker` in the worker's own statements.
+- **`BEFORE INSERT` pins the initial status and the role:**
+  - `documents` and `jobs` only when `current_user = 'postgres'` (the definer functions);
+  - `extractions` and `llm_calls` only when `current_user = 'po_worker'`.
+- The trigger functions are `SECURITY INVOKER` with `set search_path = ''`.
+- No path, the operator re-run included, ever disables a trigger.
+
+pgTAP tests every allowed pair and refused ones per table, for example `extracted → received`, and that a `page_count` update on an `extracting` document passes (PR 10 for the API, worker and re-run paths). **PR 11:** as `po_worker`, `failed → received`, `awaiting_upload → received`, `awaiting_upload → failed` and job `queued → running` are refused, while the same pairs through the definer functions pass; `claim_job` paths.
+
+| Entity | From → To | Actor, when |
+|---|---|---|
+| document | (insert) → `awaiting_upload` | `register_document` |
+| document | `awaiting_upload` → `received` | `confirm_upload`, object checked; job inserted |
+| document | `awaiting_upload` → `failed` | `confirm_upload`, `upload_mismatch` (set only by `confirm_upload`, never by the worker) |
+| document | `received` → `extracting` | **the worker's first fenced transaction after the claim** (start of a run); clears `error_code` |
+| document | `extracting` → `extracted` | the worker: extraction `succeeded`, including `not_a_po` with no lines (Q17) |
+| document | `extracting` → `failed` | the worker: a final code, or the third transient failure (with the last transient code) |
+| document | `received` → `failed` | the worker: the third transient failure before any run started (`qa` N5) |
+| document | `received` / `extracting` → `failed` | **`claim_job`**: `lease_expired` after the last attempt |
+| document | `failed` → `received` | **only `private.admin_rerun_document`** (operator, audited) |
+| job | (insert) → `queued` | `confirm_upload`, or `admin_rerun_document` |
+| job | `queued` → `running` | `claim_job` |
+| job | `running` → `running` | **`claim_job`, expired lease reclaimed** (`attempts` + 1, new `lock_token`). A same-status update, so the trigger doesn't check it; listed for completeness |
+| job | `running` → `queued` | the worker: transient (counts), configuration or deferred requeue (`attempts − 1`, ADR 0013) |
+| job | `running` → `succeeded` / `failed` | the worker, end of the run |
+| job | `running` → `failed` | **`claim_job`**: `lease_expired` |
+| extraction | (insert) → `running` | the worker, after the parse is stored and the spend check passed |
+| extraction | `running` → `succeeded` | the worker, end of the run |
+| extraction | `running` → `failed` | **the run itself**, whenever it ends without a result after its extraction row exists, any class (final, transient, configuration, deferred), with the run's code, in the same fenced transaction as its job update; or **`claim_job`** with `lease_expired`, when it reclaims the job of a stale run (in the claim transaction) or sweeps an exhausted one |
+
+- **General rule (`qa` N1):** a run that ends without a result after its extraction row exists marks that extraction `failed` with the run's code, in the same fenced transaction as the job update. A fenced-out run writes nothing (only the `llm_calls` row of a call that already returned, `fenced = true`). **`claim_job` marks the stale run's `running` extraction `failed` / `lease_expired` when it reclaims the job.** The worker itself may never write `lease_expired` (the trigger's role rule), so this moved from "the reclaiming run" into the claim. PR 14 test: a transient error on call 1 leaves a `failed` extraction, and the next run creates a new one that succeeds.
+- `extracting → extracting` (a later run's start, or a deferral setting `spend_limit_reached`) changes only `error_code`, not the status. The trigger doesn't check it.
+- `extracted` (documents), `succeeded` and `failed` (jobs, extractions) are final in M1. Document `failed` is final except through the audited operator re-run.
+- An `awaiting_upload` row that is never confirmed stays as it is. It counts toward the daily cap, is never extracted, and is swept with orphan objects by Follow-up M1-ORPHANS.
+- Re-running a failed document is an operator action in M1 (`admin_rerun_document`, runbook in PR 16a). Self-service comes with M3 (Follow-up M3-RERUN).
+- No `orders`/`order_lines` rows in M1 (Q3). M2 creates them from `extractions`.
+- Every worker status or result write is **fenced** by the job's `lock_token` (ADR 0013). A stale run writes nothing except the `llm_calls` row of an already-returned call.
+
+### Billed calls and the spend cap (OD11, OD14, M1-COST)
+- **The spend cap is checked before the extraction row is created.** A run deferred at start leaves no extraction. Then before every call, the schema retry included. A run that ends without a result leaves its extraction `failed` with its code (the general rule above).
+- **Spend:** the sum, over the org's `llm_calls` since UTC midnight, of `coalesce(cost_usd, reserve_usd) + retries_taken × reserve_usd`, the same charge as the evals' `BudgetedClient`. A call is refused when `spent + reserve(next call) > EXTRACTION_DAILY_COST_LIMIT_USD` (about $5 on dev).
+  - The reserve (the model's highest price tier × the request's tokens and max output tokens) moves from `evals/live.py` into `app/llm/pricing.py` in PR 14, so `app/` doesn't import `evals`, and both use one function.
+  - An unpriced model is refused as `llm_config` before any call, because the cap couldn't be enforced.
+  - The Anthropic workspace limit stays the hard backstop.
+- **Each call's row is written as the call returns** (or raises: `transport_error`), in its own short transaction, by a persisting wrapper around `LLMClient` (the same pattern as `BudgetedClient`).
+  - A crash after a paid call still leaves its row. `purpose` comes from the request's prompt name; `attempt` is counted per purpose.
+  - The row is written **even if the run has lost its fence meanwhile** (`sec` N2): org-scoped by `po.worker_org_id`, referencing the run's own extraction, `fenced = true`. Only status and result writes are fenced.
+  - PR 14 test: a stale run's paid call counts in the org's spend sum.
+- **Settings** (tests in PR 14):
+  - `EXTRACTION_DAILY_COST_LIMIT_USD` is required when `EXTRACTION_ENABLED=true`;
+  - the API refuses to start outside `APP_ENV=local` without `EXTRACTION_DAILY_LIMIT_PER_ORG`;
+  - `EXTRACTION_ENABLED` defaults to false (ADR 0013).
+
+### What is stored with the extraction (M1-SHEET-STORE)
+- `warnings` (with `details`) and `sources` are stored unchanged. `grounding_checked` is stored too, so "no warnings" never reads as "checked".
+- One warning of each code from ADR 0016, and a sheet warning with `details`, are round-tripped by a PR 14 test.
+- The worker passes the parser's warnings through `extract_parsed`, which already forwards `ParsedDocument.warnings` to `extract_spreadsheet`. PR 14's test fails if they are dropped (M1-SHEET-INPUTWARN).
+
+### Logging
+- Ids, statuses, codes, counts, tokens, latency and cost only.
+- Never: a filename, a SHA-256, `raw_output`, `parsed`, a warning's `details`, parse text, or **a Storage API response body** (it can echo the path or our request).
+- PR 13 and PR 14 each have a log test that runs the upload and a worker run with a canary filename, a canary file whose SHA-256 is known, and canary document text, and asserts none of the three appears in any log line (R5).
+
+## Consequences
+- Every paid call is attributable to an org, a document and a prompt version, and summable per day. M1-COST's caps read the same table.
+- **Members see no raw model output, cost or tokens. Admins and owners see them through `llm_calls`** (OD23).
+- A file is registered before it is uploaded. So a refused upload leaves nothing in Storage, and the storage policy only accepts an object for a document the API registered.
+- A failed document can't be fixed by uploading the same file again. An operator can re-run it (audited) until M3-RERUN gives members a way. That is the price of Q10's "no second charge".
+- `parse.v1.json` is document content in Storage. It follows the original's access rules and retention (SPEC §10, M7).
+- Orders, retention and audit rows are not created by M1 (M2, M7, M5).
