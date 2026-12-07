@@ -1,0 +1,14 @@
+{
+  "cassette_version": 1,
+  "fingerprint": "bdd39a46b96db098ca6de1d8fa73d0785b2ce89481663f3673e647ba5a30e930",
+  "prompt_version": "map_columns/v1",
+  "schema_version": "column_mapping.v1",
+  "provider": "anthropic",
+  "model": "claude-haiku-5-5",
+  "raw_output": "{\"schema_version\":\"column_mapping.v1\",\"document_type\":\"purchase_order\",\"first_data_row\":1,\"columns\":[{\"column\":\"A\",\"field\":\"line_no\"},{\"column\":\"B\",\"field\":\"customer_part_number\"},{\"column\":\"C\",\"field\":\"description\"},{\"column\":\"D\",\"field\":\"qty\"},{\"column\":\"E\",\"field\":\"uom\"},{\"column\":\"F\",\"field\":\"unit_price\"},{\"column\":\"G\",\"field\":\"extended_price\"}],\"header_values\":[],\"addresses\":[],\"footer_rows\":[],\"confidence\":0.6}",
+  "stop_reason": "end_turn",
+  "provider_request_id": "req_011Chn8HScMrB3JHV7W46eEs",
+  "latency_ms": 3115,
+  "input_tokens": 3494,
+  "output_tokens": 484
+}

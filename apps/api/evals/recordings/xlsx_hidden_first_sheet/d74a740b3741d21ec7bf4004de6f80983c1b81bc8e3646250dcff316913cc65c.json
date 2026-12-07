@@ -1,0 +1,14 @@
+{
+  "cassette_version": 1,
+  "fingerprint": "d74a740b3741d21ec7bf4004de6f80983c1b81bc8e3646250dcff316913cc65c",
+  "prompt_version": "map_columns/v1",
+  "schema_version": "column_mapping.v1",
+  "provider": "anthropic",
+  "model": "claude-haiku-5-5",
+  "raw_output": "{\"schema_version\":\"column_mapping.v1\",\"document_type\":\"purchase_order\",\"first_data_row\":3,\"columns\":[{\"column\":\"A\",\"field\":\"line_no\"},{\"column\":\"B\",\"field\":\"customer_part_number\"},{\"column\":\"C\",\"field\":\"description\"},{\"column\":\"D\",\"field\":\"qty\"},{\"column\":\"E\",\"field\":\"uom\"},{\"column\":\"F\",\"field\":\"unit_price\"},{\"column\":\"G\",\"field\":\"extended_price\"}],\"header_values\":[{\"field\":\"customer_po_number\",\"row\":1,\"column\":\"A\",\"value\":\"KMW-56071\"},{\"field\":\"order_total\",\"row\":9,\"column\":\"G\",\"value\":\"3758.65\"}],\"addresses\":[],\"footer_rows\":[9],\"confidence\":0.8}",
+  "stop_reason": "end_turn",
+  "provider_request_id": "req_011Chn8utVMpYMx2uY26JQpz",
+  "latency_ms": 4530,
+  "input_tokens": 3562,
+  "output_tokens": 840
+}
