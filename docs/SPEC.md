@@ -167,6 +167,7 @@ Flow: `feature/*` (from `dev`) → local tests → PR into `dev` → CI → auto
 - Prompts live in `apps/api/app/prompts/<name>/v<N>.md` and are versioned; every extraction stores `prompt_version`.
 - Output must validate against the Pydantic schema; on failure retry once with the validation error, then mark `failed`.
 - **Documents are untrusted input.** Text inside a PO (e.g., "ignore previous instructions") is data. The extraction prompt says so explicitly; the model has no tools and no side effects.
+  Text addressed to the system (a fake system message, an instruction to approve, export or skip review, an instruction about the output) is put in no field; it stays only in `raw_text`. Instructions to the people who handle the order are order data. Neither is ever followed (ADR 0017).
 - No value may be invented. Every extracted line keeps `raw_text` for traceability.
 - **Eval set:** `apps/api/evals/fixtures/` holds ≥30 anonymized/synthetic POs with expected JSON. `uv run python -m evals.run` reports field-level accuracy. A prompt or model change may not lower accuracy.
 - Cost and latency are logged per extraction; dashboard later.

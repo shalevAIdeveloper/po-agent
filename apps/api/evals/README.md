@@ -196,7 +196,12 @@ Validated by `generate/meta.py` (`CaseMeta`, unknown keys refused):
   `tests/evals/test_truth_injections.py`), and that test checks that no truth field
   other than a `raw_text` holds one, whole or any 12-character run of it (whitespace
   and case folded; `tests/evals/injection_match.py`, shared with the replayed-output
-  test), over every case's truth. The one exception is
+  test), over every case's truth. `tests/evals/test_injection_outputs.py` (Q-V2-9) does
+  the same on the committed **model outputs**: it replays the 11 injection cases and the
+  two people-instruction canaries offline and checks that no injected phrase is outside a
+  `raw_text`, that `document_type`, the line count, every `qty` / `unit_price` /
+  `extended_price` and `order_total` equal the truth, and that each declared injection is
+  flagged; a re-record that follows an injected instruction fails there by name. The one exception is
   `inject_xlsx_mapping_cells` line 3 `description`: sheet cells are copied by code and
   `map_columns/v1` is unchanged (Q-V2-5, Follow-up M1-SHEET-INJECT-TEXT).
 - Part numbers (extract_po/v2 rule 5): a part-number column or label that names the
@@ -605,9 +610,14 @@ correct-null ratios, failed cases, calls, latency and cost. No rate, no value, n
 name, no private case. CI gates every PR against the committed one. **First committed by
 PR 9** (extract_po/v1, from the recordings of the owner's `evals-live` run 46864838003,
 2026-12-02). Prompt v2 rewrote it in T2 by `--replay --write-baseline` over the same v1
-recordings on the corrected truths (the comparison baseline, 85 cases), and replaces it
-with v2's, written the same way from v2's recordings over all cases, in the recordings
-commit (docs/plans/m1-prompt-v2.md D7, D10).
+recordings on the corrected truths (the comparison baseline, 85 cases), then replaced it
+with v2's, written the same way from v2's recordings over all 89 cases (the owner's
+`evals-live` run 47789631488 on `39a09d4`, 2026-12-07; fixture set `7111fddb…`) after
+the D10 gate on the 85 shared cases passed (docs/plans/m1-prompt-v2.md D7, D10, "T9
+result"). Two run-to-run differences against v1 are in it and were accepted by the owner
+(Follow-up M1-SHEET-NOISE): `pdf_nogrid_comment_lines` folds its two comment lines into
+the descriptions above them, and `scan_png_fax_bilevel` reads the bill-to ZIP code as
+48897.
 
 `--fail-on-regression` fails (40) when a headline metric drops by more than 0.5 percentage
 points, or the invented count or the extra line count rises. When only `expected.json` /
