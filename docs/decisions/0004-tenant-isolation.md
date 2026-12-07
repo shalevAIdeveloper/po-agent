@@ -16,3 +16,8 @@ SPEC principle 5: every query is scoped by `org_id`, with RLS on every tenant ta
 - Local and hosted behave the same; a forgotten grant fails closed.
 - `supabase/tests/00_security_guards.test.sql` checks every table, view and function in `public`/`private` (RLS forced, nothing for `anon` incl. column grants, definer functions pin `search_path`, views are `security_invoker`, no `TRUNCATE` for API roles), so new migrations are covered automatically.
 - Policies call a function per row; fine for small tables. Large tenant tables (orders, lines) should use a set-returning helper (`org_id in (select private.user_org_ids())`) — follow-up D3.
+
+## Note: superseded in part by ADR 0013 and ADR 0014 (M1, 2026-12-07)
+- **Worker identity:** the last decision bullet ("the worker uses `service_role`, which bypasses RLS") is superseded by ADR 0013. The worker logs in as `po_worker` (no BYPASSRLS, no membership in any role, org-scoped policies through a per-transaction `po.worker_org_id` setting that guards against a forgotten filter; the role is cross-tenant by design). The Supabase secret key is used only for Storage, only on Railway `dev` with synthetic data, until pilot gate P4.
+- **D3:** ADR 0014 adds `private.user_org_ids(p_roles)` and uses it in every M1 tenant table's policies.
+- **API writes:** besides `create_organization`, tenant rows written for a user go through `SECURITY DEFINER` functions in the unexposed `private` schema (first: `private.register_document` and `private.confirm_upload`, ADR 0014), with the same hardening rules as here.

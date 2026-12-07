@@ -1,0 +1,216 @@
+# 0013 — Worker identity, job queue and storage access
+
+## Context
+Phase B of M1 (PR 10–16, `docs/plans/m1.md`) turns the worker from a no-op into the extraction pipeline:
+- claim a job;
+- download the original from Supabase Storage;
+- parse it in the isolated child (ADR 0012);
+- call the LLM through `LLMClient` (ADR 0011);
+- store the result (ADR 0014).
+
+As of `m1/engine` @ `8b6f1ba` (checked 2026-12-07):
+- `app/worker/__init__.py` runs a no-op `tick`.
+- `.railway/railway.ts` gives the `worker` service `DATABASE_URL: api.env.DATABASE_URL`, so it would log in as `po_api`. It has no Supabase or LLM key, and `replicas: { [REGION]: 1 }`.
+- ADR 0004 still says "the worker uses `service_role`".
+- ADR 0008 says "the worker's own role comes with M1".
+- The migrations have `po_api` (NOINHERIT, member of `authenticated` with `SET` only, 8 s / 15 s timeouts) and the helpers `private.is_org_member` / `private.has_org_role`. There is no queue and no bucket.
+
+Inputs to this ADR:
+- **Q13 (2026-11-14):** a dedicated restricted `po_worker` role instead of `service_role`, the Supabase secret key on the worker only, and the API uploading with the caller's token.
+- **SPEC §7:** a Postgres queue with `FOR UPDATE SKIP LOCKED`.
+- **ADR 0003:** no external I/O inside a transaction (15 s idle-in-transaction timeout).
+- **ADR 0011:** one LLM call is bounded by `LLM_TIMEOUT_SECONDS` + 60 s. `llm_timeout` is not transient.
+- **ADR 0012:** parse in a child with a 60 s timeout and a CPU backstop of timeout + 15 s. The worker must be `exec`ed and non-dumpable.
+- **Follow-ups:** D11, A20, M1-COST, M1-PARSE-LOAD, M1-PARSE-NET.
+- **Owner decisions of 2026-12-07** (`docs/plans/m1.md`): OD5, OD6 (pilot gate P4), OD8, OD9, OD10, OD13 (the stored parse), OD14, OD15, OD16, OD20 (upload order), OD21 (no storage SELECT), OD22 (status triggers), OD24 (pilot gate P5), OD25.
+- The `sec` and `qa` reviews of this ADR (2026-12-07) are folded in.
+
+## Decision
+
+### Database role `po_worker` (PR 11)
+- **A login role** `po_worker`: `LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION`, created idempotently like `po_api`. It is **not a member of any role**: not `authenticated`, `anon`, `service_role` or `po_api`.
+  - Role-level `statement_timeout = '8s'` and `idle_in_transaction_session_timeout = '15s'`, as for `po_api`.
+  - No password in the migration. Locally `supabase/roles.sql` sets one. Hosted, the owner sets it out of band with `tools/set_api_role_password --role po_worker --generate` (only a SCRAM verifier is sent; A2).
+  - Supavisor addresses it as `po_worker.<project-ref>`. TLS is verify-full with the same CA as the API (ADR 0008).
+- **Explicit grants, column lists only** (ADR 0004). The tables are ADR 0014's. PR 10 creates the tables before the role exists, so PR 11 adds these grants.
+
+  | Object | `po_worker` may |
+  |---|---|
+  | `public.jobs` | SELECT (`id`, `org_id`, `document_id`, `type`, `status`, `attempts`, `max_attempts`, `run_after`, `locked_at`, `locked_by`, `lock_token`, `last_error`); UPDATE (`status`, `attempts`, `run_after`, `last_error`, `updated_at`). **Not** `lock_token`, `locked_by` or `locked_at`: only `claim_job` sets them |
+  | `public.documents` | SELECT (`id`, `org_id`, `source`, `storage_path`, `mime`, `sha256`, `size_bytes`, `page_count`, `status`, `error_code`): **not** `original_filename` or `sender_email`; UPDATE (`status`, `error_code`, `page_count`, `updated_at`) |
+  | `public.extractions` | SELECT; INSERT; UPDATE only of the result columns listed in ADR 0014. Never `id`, `org_id`, `document_id`, `job_id`, `parse_path` or `created_at` |
+  | `public.llm_calls` | INSERT (including the `fenced` flag, ADR 0014); SELECT (idempotency and the spend sum) |
+  | `private.claim_job(text, integer)` | EXECUTE; USAGE on schema `private` |
+  | anything else in `public` or `private` (`organizations`, `memberships`, `private.admin_*`, `register_document`, `confirm_upload`, the helpers) | **nothing** |
+
+  No DELETE and no TRUNCATE anywhere.
+- **PR 11 guards** (pgTAP): `po_worker` can EXECUTE exactly `private.claim_job` and no other function in `public` or `private`. The schema-wide checks of `00_security_guards.test.sql` cover `po_worker` as they cover the API roles. This closes the worker part of A20: the worker's database access no longer goes through `service_role`.
+
+### Org scoping per transaction (OD5)
+- **What it is for:** `po_worker` is **cross-tenant by design**. It works for every org, and it can set any org id. So the per-transaction org setting **guards against a forgotten filter in our code, not against a compromised worker**. A compromised worker with its credentials can read and write every org's documents, extractions, jobs and calls. Its limits are the grants above, which keep it away from orgs, memberships and admin tables.
+- **One helper sets it:** every worker transaction that touches tenant rows starts with one Python helper. It runs `select pg_catalog.set_config('po.worker_org_id', $1, true)` (transaction-local: the third argument is `true`) with the job's `org_id`.
+  - It is the only place that sets it.
+  - A test checks that it is transaction-local: after commit, a new transaction on the same connection sees it unset.
+  - The helper is Python, not a SQL function, so `po_worker`'s EXECUTE stays exactly `claim_job`.
+- **Every policy `to po_worker`**, on `jobs`, `documents`, `extractions` and `llm_calls`, is written with both clauses (`USING` and `WITH CHECK`): `org_id = nullif(pg_catalog.current_setting('po.worker_org_id', true), '')::uuid`.
+  - Unset (null or empty) matches nothing.
+  - The worker's SQL also filters by `org_id` explicitly (SPEC principle 5).
+- **pgTAP guard (PR 11):** no policy whose roles are not exactly `{po_worker}` mentions `po.worker_org_id` in its `USING` or `WITH CHECK`. The setting carries no authority for any client role, and `po_api` never sets it.
+- **Only the claim reads across orgs.** `private.claim_job(p_worker text, p_lease_seconds integer)`:
+  - `SECURITY DEFINER`, owned by `postgres`, `set search_path = ''`, schema-qualified names;
+  - revoke list identical to `private.register_document`'s (ADR 0014): `REVOKE ALL … FROM PUBLIC, anon, authenticated, service_role, po_api`, then `GRANT EXECUTE … TO po_worker` only;
+  - `p_worker` must match `^[a-z0-9-]{1,64}$`. The worker builds it **once per process** as `<host>-<pid>-<random>` (lower-cased), so two processes never share an id;
+  - `p_lease_seconds` is clamped inside to at least 1500 and at most 7200, so a caller can't shorten the lease below 25 min. `Settings` also refuses `WORKER_LEASE_SECONDS < 1500`;
+  - returns at most one row: `job_id`, `org_id`, `document_id`, `type`, `lock_token` (the fencing token, below);
+  - **the SQL function lands in PR 11** (with the role and its pgTAP). PR 12 builds the Python queue on top of it.
+
+### Job queue (PR 12)
+- **`claim_job` in one short transaction:**
+  1. **Sweep exhausted jobs.** Up to 10 jobs that are `running`, whose lease expired, and whose `attempts >= max_attempts`, `order by locked_at for update skip locked`. For each:
+     - set the job `failed` with `last_error = 'lease_expired'`;
+     - set its document `failed` with `error_code = 'lease_expired'`, also when the document never got past `received`;
+     - set its `running` extraction, if any, `failed` with that code.
+
+     `claim_job` is the actor for these transitions (ADR 0014). PR 11 tests: a swept job whose document was still `received` ends `failed` / `lease_expired`; a sweep of 10 rows plus the claim fits in the 8 s `statement_timeout`.
+  2. **Claim** one job where `(status = 'queued' and run_after <= now() and attempts < max_attempts) or (status = 'running' and locked_at < now() - lease and attempts < max_attempts)`, `order by run_after, created_at for update skip locked limit 1`. Set `status = 'running'` (a reclaim is `running → running`), `locked_at = now()`, `locked_by = p_worker`, `attempts = attempts + 1` and **`lock_token = gen_random_uuid()`**. On a reclaim, the same transaction marks the stale run's `running` extraction `failed` with `lease_expired` (the worker may never write that code, ADR 0014).
+  3. Return it, or no row.
+  4. Commit.
+
+  Download, parse and LLM calls run **outside any transaction** (ADR 0003).
+- **Fencing (`sec` M3, N6; `qa` N2):** the run's token is **`jobs.lock_token`**, a new `gen_random_uuid()` on every claim. `po_worker` can't update it; `attempts` only counts.
+  - Every worker UPDATE on `jobs` carries `where id = :job and locked_by = :me and lock_token = :token and status = 'running'`.
+  - Every worker transaction that writes **status or results** (`documents`, `extractions`, the job) first runs `select 1 from public.jobs where id = :job and locked_by = :me and lock_token = :token and status = 'running' for update`.
+  - **Zero rows → the run is stale.** Another run reclaimed it, or the job was swept. The stale run makes no further call and writes no status or result, and logs `worker.fenced` with ids only.
+  - **The one write a stale run still makes** (`sec` N2): the `llm_calls` row of a call that had already returned, because that call was paid. The row is scoped by `po.worker_org_id`, references the stale run's own extraction, and carries `fenced = true` (ADR 0014). It counts in the spend sum.
+  - Tests:
+    - PR 12: run A claims; the lease expires; run B reclaims; B is requeued as configuration; run C claims. `attempts` is then back at A's value (the configuration requeue gives the attempt back), yet **A's write updates 0 rows**. That is why `attempts` can't be the token.
+    - PR 14: a stale run makes no call after losing the fence, and its last paid call is stored and counted.
+- **Lease = 25 min** (`WORKER_LEASE_SECONDS`, default 1500, OD10).
+  - One job can be: parse (60 s + 15 s CPU backstop) + two sequential LLM calls (the schema retry). Each call is bounded by `LLM_TIMEOUT_SECONDS` + 60 s, ≈ 23 min with the defaults.
+  - **`Settings` refuses `WORKER_LEASE_SECONDS < PARSE_TIMEOUT_SECONDS + 15 + 2 × (LLM_TIMEOUT_SECONDS + 60) + 60`**. With the maximum `LLM_TIMEOUT_SECONDS` (900) that is 2055 s, so the lease must be raised with it. `claim_job` gets the value as `p_lease_seconds` and clamps it to 1500…7200.
+  - No heartbeat in M1. A crashed worker's job waits up to the lease before it is claimed again.
+- **Attempts and backoff:**
+  - `max_attempts = 3`.
+  - A transient error sets `status = 'queued'` and `run_after = now() + 30 s × 4^(attempts − 1) × U(0.8, 1.2)` (30 s, then 120 s, ±20 %), in one fenced UPDATE. The third transient failure is final.
+  - A seeded-RNG test pins the delays.
+  - `last_error` is a **stable code only**, never text.
+- **Error classes (OD15, review fixes):**
+
+  | Class | Codes | Effect |
+  |---|---|---|
+  | transient | `llm_rate_limited`, `llm_unavailable`, `db_unavailable` (DB serialization, deadlock, timeout or connection errors), `storage_unavailable` (storage 5xx or connection errors) | requeue with backoff (counts the attempt). After the 3rd, the document is `failed` with **the last transient code** as `error_code` |
+  | final | `llm_timeout` (may be billed, ADR 0011), `llm_refusal`, `llm_truncated`, `schema_validation_failed`, `llm_bad_request`, `llm_provider_error`, every parse code (ADR 0012), `source_mismatch`, `source_missing` (any storage 4xx), `lease_expired`, `internal_error` (any other exception, logged by class name only) | document `failed` with the code; never re-run |
+  | configuration | `llm_auth`, `llm_config` | nothing was billed. One fenced UPDATE sets `status = 'queued'`, `run_after = now() + 15 min` and **`attempts = attempts - 1`**, so it doesn't count. `worker.config_error` log (code only) |
+  | deferred | `spend_limit_reached` (the org's daily spend cap, ADR 0014) | nothing is called. The same fenced UPDATE with `attempts = attempts - 1` and `run_after` = next UTC midnight. The document stays `extracting` with `error_code = spend_limit_reached`, cleared when the next run starts (ADR 0014) |
+
+  Test: 5 configuration requeues in a row leave `attempts` at 0. (`upload_mismatch` is not a worker code: `confirm_upload` sets it before any job exists, ADR 0014.)
+- **A run that ends without a result** fails its extraction (if one exists) with the run's code, whatever the class, in the same fenced transaction as the job update (ADR 0014).
+- `messages.py` (ADR 0012) gets a fixed user sentence for every code above, the transient ones included (PR 14).
+- **Idempotent:** before any paid call, a run whose document already has a `succeeded` extraction finishes the job without a call. The previous run's `running` extraction is already `failed` / `lease_expired` by then (`claim_job` does it on the reclaim, ADR 0014). It never re-sends calls already stored for an extraction that reached a final state.
+- **One job at a time** per worker process, and **one replica**. A test over `.railway/railway.ts` asserts the worker's replicas are 1 (PR 11). So at most one parse child exists at a time. Together with the API's per-org daily cap (ADR 0014) this closes **M1-PARSE-LOAD**. More replicas or concurrency need the memory rule (container memory ÷ 2 GiB children) first.
+- **Known M1 limitation, pilot gate P5 (OD24, `sec` M7):** the claim is FIFO across all orgs. One org with many due jobs delays every other org's documents. **Before the pilot:** a fair claim per org (for example the org with the oldest least-recently-served job first), or a cap on `queued + running` jobs per org, with a test that a second org's job is claimed before a flooding org's backlog drains.
+- **No advisory locks.** The queue doesn't need them, so **D11 stays open** for the next advisory lock.
+- **Kill switch:** `EXTRACTION_ENABLED` defaults to **false** (OD14). While it is false the worker makes **no** database query and no call: it logs `worker.disabled` once and idles. A deploy whose variables or migrations aren't in place yet therefore does nothing.
+
+### Storage (PR 10 bucket and policies, PR 13 upload, PR 14 read)
+- **Bucket** `documents`, created in a migration:
+  - private;
+  - `file_size_limit` **20971520** bytes (SPEC §10);
+  - `allowed_mime_types` = the six types the API derives from the detected kind (ADR 0012): `application/pdf`, `image/png`, `image/jpeg`, `message/rfc822`, `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet` (XLSX and XLSM), `text/csv`.
+
+  PR 10 adds these as constants next to `MAX_FILE_BYTES` in `app/extraction/inputs/limits.py`. A pytest checks that the bucket row in the migration and `register_document`'s constants equal them (`qa` 7).
+- **Paths:** `<org_id>/<document_id>/original` (the upload) and `<org_id>/<document_id>/parse.v1.json` (the parse the model read, written by the worker; ADR 0014, OD13). Both ids are lower-case UUIDs. `document_id` comes from `register_document` (ADR 0014).
+- **Upload order (OD20):**
+  1. `private.register_document` creates the document as `awaiting_upload`, with no job.
+  2. The API uploads the object with the caller's JWT.
+  3. `private.confirm_upload` checks it and enqueues the job (`awaiting_upload → received`).
+
+  Both functions and their checks are in ADR 0014.
+- **Policies on `storage.objects` for `authenticated`:**
+  - **INSERT only** (`WITH CHECK`, there is no `USING` for INSERT), and only when **all** of these hold:
+    - `bucket_id = 'documents'`;
+    - `name` matches `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/original$`, checked **before** any `::uuid` cast of a segment;
+    - a `public.documents` row exists with that `org_id` and `id`, status `awaiting_upload`, **`uploaded_by = (select auth.uid())`** (`sec` N1: another member can't upload into someone else's pending document), in an org of the caller (`private.user_org_ids()`; every org role is `reviewer` or higher);
+    - **the policy itself enforces the size and the type (owner, OD20)**, null-tolerant, in exactly this form (`sec` N3):
+      - `(metadata->>'size' is null or (metadata->>'size' ~ '^[0-9]{1,12}$' and (metadata->>'size')::bigint <= 20971520))`
+      - `(metadata->>'mimetype' is null or metadata->>'mimetype' in (<the six types>))`
+
+      The bucket's own limits apply on top.
+  - **Caveat, to verify in PR 10:** it is **not verified** whether `storage.objects.metadata` (size, mimetype) is already filled when the INSERT policy is evaluated.
+    - If it isn't, the null-tolerant clauses pass, and **the bucket limits plus `confirm_upload` are the real enforcement**. `confirm_upload` re-checks size and mimetype from `storage.objects.metadata` against the row's declared `size_bytes` and `mime` (ADR 0014).
+    - `mimetype` is the Content-Type the uploader sent, so it is a consistency check, not a type check. **The worker's SHA-256 comparison and the parse child's magic-byte detection are the real checks** of what the file is.
+    - pgTAP and integration tests cover both: the policy refusing an oversize or wrong-type object if the metadata is visible, and `confirm_upload` refusing it in any case.
+    - pgTAP and an integration test show that a second member of the same org can't upload to the first member's pending path.
+  - **No SELECT, UPDATE or DELETE** for `authenticated` in M1 (OD8, OD21). No upsert, no overwrite, no listing. PR 10 verifies that an upload without upsert needs INSERT only. M3 decides how reviewers view originals (signed URLs, Follow-up M3-SIGNED-URLS).
+- **The API (PR 13, OD9)** uploads with the **caller's JWT** plus the project's **publishable key** (the Storage API requires an `apikey` header), with `x-upsert: false`. New api variable `SUPABASE_PUBLISHABLE_KEY` (public, declared with `preserve()` like web's, so it is never confused with the secret key). The API never holds the secret key or the LLM key.
+- **Worker read and write (OD6, dev only):** the worker uses the Storage API with `SUPABASE_SECRET_KEY`, which bypasses storage RLS.
+  - It builds the object path itself from the job's `org_id` and `document_id`, and **asserts it equals `documents.storage_path`** before any request (`sec` L6). A mismatch is `internal_error`.
+  - It reads only that object. It computes the SHA-256 of the bytes and compares it with `documents.sha256` before parsing (`source_mismatch`, OD8).
+  - It writes only that document's `parse.v1.json` (ADR 0014).
+  - Storage API response bodies are never logged (ADR 0014).
+  - **Allowed only on Railway `dev` with synthetic data.** Under `APP_ENV=prod`, startup scans **every `os.environ` value**, not only `Settings` fields (`Settings` has `extra="ignore"`; `qa` 14, `sec` M6, N9). It refuses:
+    - the presence of a `SUPABASE_SECRET_KEY` variable;
+    - any value starting with `sb_secret_`;
+    - any value that decodes as a JWT whose payload `role` is `service_role` or `supabase_admin` (legacy keys). The payload is decoded only, with no signature check, and values that don't parse as a JWT are ignored.
+
+    The error names the variable, never the value. A test checks that the value appears neither in the exception nor in any log line (tested in PR 11). So a production worker can't start with such a key. Replacing the key is **pilot gate P4** (below).
+
+### Secrets and variables per service
+| Service | Secret (owner sets, `preserve()`) | Never |
+|---|---|---|
+| `api` | `DATABASE_URL` (`po_api`), `DATABASE_CA_CERT`, `SUPABASE_PUBLISHABLE_KEY` (public, preserved for clarity) | `SUPABASE_SECRET_KEY`, `LLM_API_KEY` |
+| `worker` | `DATABASE_URL` (**`po_worker`**, replaces today's reference to the api's), `SUPABASE_SECRET_KEY` (**dev only, P4**), `LLM_API_KEY` (a dedicated key, workspace spend cap) | `po_api` credentials |
+| `web` | `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | any server secret |
+
+Plain variables:
+- **Worker:** `LLM_PROVIDER`, `LLM_EXTRACTION_MODEL`, `LLM_MAPPING_MODEL`, `LLM_EFFORT`, `STORAGE_BUCKET`, `EXTRACTION_ENABLED`, `EXTRACTION_DAILY_COST_LIMIT_USD`, `WORKER_LEASE_SECONDS` (optional). `DATABASE_CA_CERT` stays a reference to the api's.
+- **API:** `STORAGE_BUCKET`, `EXTRACTION_DAILY_LIMIT_PER_ORG`.
+
+Declared in `.railway/railway.ts` by PR 11 / 16a; values set by the owner after the final merge. That the model ids equal the committed `baseline.json`'s is a **16b checklist step** (checked by hand before `EXTRACTION_ENABLED=true`), not something IaC can assert.
+
+### Process hardening
+- The worker must be **`exec`ed**, with no shell or launcher holding the secrets (ADR 0012).
+  - The API image's `CMD` already uses `sh -c "exec …"`.
+  - The worker's start command in `railway.ts` is `python -m app.worker`. Whether Railway runs it through a shell is **not verified**. PR 11 either makes it explicit (`sh -c "exec python -m app.worker"`) or 16b's smoke proves PID 1 is Python.
+- `isolate._make_parent_undumpable()` already runs before the first parse child. The image runs as uid 10001.
+- **M1-PARSE-NET (OD16):** M1 only does the deploy smoke checks (16b): on Railway a parse child can't `fork` and can't read the worker's `/proc/<pid>/environ`, and the worker is PID 1 or `exec`ed. Restricting the child's network (seccomp, Landlock or a network namespace) moves to **before the pilot**, because M1 sends only synthetic documents.
+
+### Pilot gate P4: no Supabase secret key on the worker
+The secret key bypasses storage RLS for every org. It is also the `service_role` key, which can still write `organizations`/`memberships` through the Data API without an audit row (A20). It may stay on the dev worker only.
+
+**Scope:** pilot users go **only on the production project**. `po-agent-dev` stays invite-only (`enable_signup = false`, as today) until P4 closes, so no real user's documents ever sit where the key lives.
+
+Options examined:
+
+| Option | How | For | Against |
+|---|---|---|---|
+| A. Storage policy `to po_worker` | `storage.objects` INSERT/SELECT `to po_worker`, scoped by `bucket_id` and the `po.worker_org_id` prefix | Same RLS model as the tables; no storage secret | **Not reachable as is.** The Storage API authenticates a JWT and switches to the JWT's `role`. A database login like `po_worker` sees only `storage.objects` *metadata* through SQL, never the bytes. Reaching such a policy through the Storage API needs a JWT with `role: po_worker`, signed with the project's signing secret (legacy HS256 JWT secret), which is a stronger secret than the one it replaces (it can mint any user's token). Rejected unless Supabase offers a scoped way to issue such tokens (recheck at P4) |
+| B. Supabase Storage S3 access keys | An S3 key pair (Storage → S3 access keys) on the worker, used with SigV4 | Storage only: can't reach the Data API, Auth or the DB; can be revoked alone | Still a long-lived secret on the worker, with full read/write on every bucket and org (no RLS). Needs a SigV4 client: `boto3` is large (R8), a small signer over `httpx` is code to maintain. Availability and limits on the hosted plan not checked yet (enabled locally in `config.toml` `[storage.s3_protocol]`) |
+| C. Bytes in Postgres | `confirm_upload` (ADR 0014) also stores the original (≤ 20971520 bytes) in a `private` table; `po_worker` reads it under its org-scoped policy; `parse.v1.json` becomes a column | **No storage credential at all on the worker**; tenant scoping by the same per-transaction org setting | Database size and backups (Free 500 MB; Pro 8 GB included); 20 MB rows through the pooler; reads must fit the 8 s `statement_timeout` (measure); the bytes are kept twice while Storage keeps the original for M3 |
+| D. Signed URL in the job | The API, as the user, creates a signed download URL and stores it on the job | No secret on the worker | A bearer credential stored in the DB; its TTL must outlive queue delays and retries. Rejected |
+| E. Worker asks the API | An internal API endpoint returns the bytes | No storage secret on the worker | Needs a service-to-service credential: the same problem moved. Rejected |
+
+**What closes P4:**
+1. The owner picks B or C (or A, if Supabase offers scoped tokens by then), after a measured spike: C's read time for a 20 MB file within the timeouts, and B's availability on the plan.
+2. It is built.
+3. These tests pass:
+   - startup under `APP_ENV=prod` refuses the `SUPABASE_SECRET_KEY` variable, and any environment value that is `sb_secret_…` or a `service_role`/`supabase_admin` JWT (exists from PR 11);
+   - a test over `.railway/railway.ts` evaluated for `production` asserts the worker declares no `SUPABASE_SECRET_KEY`;
+   - a deployed check lists the production worker's **variable names only** and finds no `SUPABASE_SECRET_KEY`;
+   - for B: a test that the S3 credentials are refused by the Data API;
+   - for C: pgTAP showing `po_worker` reads another org's bytes as zero rows.
+4. **The legacy JWT API keys (`anon` / `service_role` JWTs) are disabled on the production project** (`sec` M6). The owner does this in the dashboard; it is checked with a request that a legacy key gets 401.
+5. A20's row is updated with the result.
+
+### Supersedes
+- **ADR 0004**, last decision bullet ("the worker uses `service_role`, which bypasses RLS"): the worker uses `po_worker` (no BYPASSRLS, org-scoped policies). The secret key is used only for Storage, only on dev, until P4.
+- **ADR 0008**, "One image, two services" ("until M1 it connects as `po_api`…"): the worker connects as `po_worker` with its own `DATABASE_URL`. `DATABASE_CA_CERT` stays a reference to the api's.
+
+## Consequences
+- A **forgotten** filter in worker SQL reads or writes nothing. The worker still can't touch orgs, memberships or admin tables. Only `private.claim_job` crosses orgs, and it returns ids and the token only.
+- A **compromised** worker is cross-tenant within its grants, and on dev it holds the secret key (P4). That's the reason for the pilot gates.
+- A crash costs up to the lease (25 min) of delay for that job. A stale run can't overwrite a reclaimed run's work (fencing). Billed calls already stored aren't lost or repeated (ADR 0014).
+- `llm_timeout` and the other final codes need a person, never a silent retry (M1-COST).
+- New Railway variables must be in place before `EXTRACTION_ENABLED` is turned on. With the default off, a deploy that lands first does nothing.
+- The pilot can't start while the worker holds the secret key (P4), nor while one org can starve the others (P5).
+- Stale `awaiting_upload` rows, and objects without a confirmed row, accumulate slowly until M1-ORPHANS. They are never extracted.
