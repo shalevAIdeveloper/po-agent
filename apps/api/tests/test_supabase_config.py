@@ -58,6 +58,14 @@ def test_base_auth_hardening_holds() -> None:
         assert (ROOT / template["content_path"].removeprefix("./")).is_file()
 
 
+def test_private_schema_is_not_exposed() -> None:
+    # The definer functions in `private` (register_document, confirm_upload,
+    # admin_rerun_document, user_org_ids; ADR 0014) must never be reachable as Data API RPC.
+    api = CONFIG["api"]
+    assert api["schemas"] == ["public", "graphql_public"]
+    assert "private" not in api.get("extra_search_path", [])
+
+
 def test_base_config_leaves_dashboard_smtp_alone() -> None:
     # SMTP is set in the dashboard. An `[auth.email.smtp]` table here would be pushed:
     # `enabled = false` sends an empty host (disables it), `true` overwrites it with

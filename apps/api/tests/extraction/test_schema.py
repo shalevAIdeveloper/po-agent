@@ -1,3 +1,4 @@
+import hashlib
 import json
 from datetime import date
 from decimal import Decimal
@@ -564,6 +565,20 @@ def test_committed_schema_is_up_to_date() -> None:
     uv run python -m app.extraction.schema app/extraction/po_extraction.v1.schema.json
     """
     assert COMMITTED.read_text(encoding="utf-8") == render()
+
+
+# v1 is frozen from the PR 9 baseline (50adbf6) on (ADR 0010). The drift test above would
+# let the model and the file change together; this hash makes any change to v1 fail.
+# A new shape is po_extraction.v2, never an edit here.
+_V1_SCHEMA_SHA256 = "fba9dec8b7d44905f7780e15bd30f6bda9bb48e82d27496041a2a083802c299a"
+
+
+def test_v1_schema_file_is_frozen() -> None:
+    data = COMMITTED.read_bytes()
+
+    # `.gitattributes` keeps it LF; a CRLF checkout would change the hash for no real reason.
+    assert b"\r" not in data, "po_extraction.v1.schema.json has CR bytes (CRLF checkout?)"
+    assert hashlib.sha256(data).hexdigest() == _V1_SCHEMA_SHA256
 
 
 def test_serialization_schema_matches_validation_schema() -> None:
