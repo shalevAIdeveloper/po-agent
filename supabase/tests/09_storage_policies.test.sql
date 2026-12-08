@@ -7,7 +7,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(35);
+select plan(36);
 
 insert into auth.users (id, email, aud, role) values
   ('feed0000-0000-4000-8000-000000000901', 'uploader901@pgtap.test', 'authenticated', 'authenticated'),
@@ -231,6 +231,20 @@ select set_config('request.jwt.claims', '{"sub":"feed0000-0000-4000-8000-0000000
 select throws_ok(
   $$ select pg_temp.pgtap_put(pg_temp.pgtap_path(11), p_owner => 'feed0000-0000-4000-8000-000000000903') $$,
   '42501', null, 'org B''s member cannot upload into org A''s prefix'
+);
+reset role;
+
+-- ===== the policy's own uploaded_by clause, independent of documents' RLS =====
+-- documents' SELECT policy already hides another member's pending row from the EXISTS.
+-- Widen it for this test (a temporary extra permissive policy, rolled back) so the
+-- storage policy's `uploaded_by = auth.uid()` is the only guard left (sec N1, mutation 13).
+create policy pgtap_tmp_members_see_pending on public.documents
+  for select to authenticated using (org_id in (select private.user_org_ids()));
+set local role authenticated;
+select set_config('request.jwt.claims', '{"sub":"feed0000-0000-4000-8000-000000000902","role":"authenticated"}', true);
+select throws_ok(
+  $$ select pg_temp.pgtap_put(pg_temp.pgtap_path(11), p_owner => 'feed0000-0000-4000-8000-000000000902') $$,
+  '42501', null, 'even when the pending row is visible, another member cannot upload into it'
 );
 reset role;
 
