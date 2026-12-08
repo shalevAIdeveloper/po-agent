@@ -84,16 +84,23 @@ select is_empty(
   'the definer bodies call built-ins schema-qualified (pg_catalog.now(), ...)'
 );
 
--- Non-keyword type names (uuid, text, jsonb, ...) are schema-qualified in casts and in
--- DECLARE blocks (sec L1); keyword types (bigint, integer, boolean, interval) can't be
--- shadowed. Signatures are resolved to OIDs at creation, so only bodies are scanned.
+-- Non-keyword type names (uuid, text, jsonb, ...) are schema-qualified in casts
+-- (`::t`, `CAST(x AS t)`) and in every DECLARE block (sec L1, L-B); keyword types
+-- (bigint, integer, boolean, interval) can't be shadowed. Case-insensitive, quoted
+-- names included. Signatures are resolved to OIDs at creation, so only bodies are scanned.
+create temporary table pgtap_type_re (re text) on commit drop;
+insert into pgtap_type_re values
+  ('"?(uuid|text|jsonb|json|timestamptz|timestamp|date|numeric|int2|int4|int8|bool|float4|float8|bytea|regclass|name|varchar)"?\M');
 select is_empty(
   $$ select f.sig from pgtap_m1_functions f
      join pg_proc p on p.oid = to_regprocedure(f.sig)
-     where p.prosrc ~ '::\s*(uuid|text|jsonb|json|timestamptz|numeric|varchar)\M'
-        or coalesce(substring(p.prosrc from 'declare(.*?)\mbegin\M'), '')
-           ~ '\m[a-z_][a-z0-9_]*\s+(constant\s+)?(uuid|text|jsonb|json|timestamptz|numeric|varchar)\M' $$,
-  'no M1 function body casts to or declares an unqualified uuid/text/jsonb type'
+     cross join pgtap_type_re t
+     where p.prosrc ~* ('(::\s*|\mas\s+)' || t.re)
+        or exists (
+          select 1 from regexp_matches(p.prosrc, 'declare(.*?)\mbegin\M', 'gi') as m (block)
+          where m.block[1] ~* ('\m[a-z_][a-z0-9_]*\s+(constant\s+)?' || t.re)
+        ) $$,
+  'no M1 function body casts to or declares an unqualified uuid/text/jsonb/... type'
 );
 
 -- ===== EXECUTE matrix =====

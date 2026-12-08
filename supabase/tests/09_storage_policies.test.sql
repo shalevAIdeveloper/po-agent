@@ -7,7 +7,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(37);
+select plan(39);
 
 insert into auth.users (id, email, aud, role) values
   ('feed0000-0000-4000-8000-000000000901', 'uploader901@pgtap.test', 'authenticated', 'authenticated'),
@@ -22,7 +22,8 @@ insert into public.memberships (org_id, user_id, role) values
   ('feed0000-0000-4000-8000-0000000009b0', 'feed0000-0000-4000-8000-000000000903', 'reviewer');
 insert into storage.buckets (id, name) values ('pgtap-other', 'pgtap-other');
 
--- In A: d01-d07 and d09-d12 pending by 901, d08 pending by 902, d02 received by 901.
+-- In A: d01-d07 and d09-d14 pending by 901, d08 pending by 902, d02 received by 901;
+-- d13 idle 46 minutes, d14 idle 44 minutes (the policy's 45-minute window, sec M-A).
 -- In B: d20 pending by 903.
 insert into public.documents (id, org_id, storage_path, mime, sha256, size_bytes, original_filename, uploaded_by)
 select v.id, v.org, v.org::text || '/' || v.id::text || '/original', 'application/pdf',
@@ -36,8 +37,10 @@ cross join lateral (
               when n = 20 then 'feed0000-0000-4000-8000-000000000903'::uuid
               else 'feed0000-0000-4000-8000-000000000901'::uuid end as who
 ) as v
-where n <= 12 or n = 20;
+where n <= 14 or n = 20;
 update public.documents set status = 'received' where id = 'feed0000-0000-4000-8000-00000d090102';
+update public.documents set updated_at = now() - interval '46 minutes' where id = 'feed0000-0000-4000-8000-00000d090113';
+update public.documents set updated_at = now() - interval '44 minutes' where id = 'feed0000-0000-4000-8000-00000d090114';
 
 -- The object path of document n, built from constants: a lookup as the caller would hit
 -- documents' RLS and give null for a hidden row (a refusal for the wrong reason).
@@ -130,6 +133,18 @@ select lives_ok(
 select throws_ok(
   $$ select pg_temp.pgtap_put(pg_temp.pgtap_path(1)) $$,
   '23505', null, 'a second plain upload to the same path: already exists (T5)'
+);
+
+-- the row must have been registered or resumed in the last 45 minutes: a signed upload
+-- URL lives 2 h and skips RLS on upload, so 45 min + 2 h + upload stays under the 3 h
+-- takeover age (sec M-A)
+select throws_ok(
+  $$ select pg_temp.pgtap_put(pg_temp.pgtap_path(13)) $$,
+  '42501', null, 'the own pending path is refused once the row is idle over 45 minutes'
+);
+select lives_ok(
+  $$ select pg_temp.pgtap_put(pg_temp.pgtap_path(14)) $$,
+  'the own pending path is allowed while the row is idle under 45 minutes'
 );
 
 -- path and row
@@ -270,8 +285,8 @@ reset role;
 
 select results_eq(
   $$ select count(*) from storage.objects where bucket_id = 'documents' $$,
-  $$ values (6::bigint) $$,
-  'exactly the six allowed uploads were stored'
+  $$ values (7::bigint) $$,
+  'exactly the seven allowed uploads were stored'
 );
 
 select * from finish();

@@ -5,7 +5,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(29);
+select plan(30);
 
 insert into auth.users (id, email, aud, role) values
   ('feed0000-0000-4000-8000-000000001101', 'uploader1101@pgtap.test', 'authenticated', 'authenticated'),
@@ -89,6 +89,14 @@ select throws_ok($$ select * from pg_temp.pgtap_confirm(11) $$, 'P0403', 'not au
 select pg_temp.pgtap_as('feed0000-0000-4000-8000-000000001102');
 select throws_ok($$ select * from pg_temp.pgtap_confirm(11) $$, 'P0403', 'not authorized',
   'claims.sub (another member) differing from claim.sub (the uploader) is refused');
+select set_config('request.jwt.claim.sub', '', true);
+-- sec L-A: the singular legacy request.jwt.claim (which auth.jwt() prefers) doesn't count.
+select set_config('request.jwt.claims', '', true);
+select set_config('request.jwt.claim', '{"sub":"feed0000-0000-4000-8000-000000001101","role":"authenticated"}', true);
+select set_config('request.jwt.claim.sub', 'feed0000-0000-4000-8000-000000001101', true);
+select throws_ok($$ select * from pg_temp.pgtap_confirm(11) $$, 'P0403', 'not authorized',
+  'the uploader named only by the legacy request.jwt.claim and claim.sub is refused');
+select set_config('request.jwt.claim', '', true);
 select set_config('request.jwt.claim.sub', '', true);
 select pg_temp.pgtap_as('feed0000-0000-4000-8000-000000001103');
 select throws_ok($$ select * from pg_temp.pgtap_confirm(11) $$, 'P0403', 'not authorized', 'a non-member is refused');

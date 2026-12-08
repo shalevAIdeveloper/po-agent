@@ -30,17 +30,19 @@ declare
   -- The only bound the database puts on the API's per-org daily limit (sec L9).
   c_daily_ceiling constant integer := 1000;
   v_user_id pg_catalog.uuid := (select auth.uid());
+  v_claims pg_catalog.jsonb := nullif(pg_catalog.current_setting('request.jwt.claims', true), '')::pg_catalog.jsonb;
   v_doc public.documents%rowtype;
   v_today bigint;
   v_id pg_catalog.uuid;
 begin
   -- 1. Caller. A non-member and a nonexistent org get the identical error (API: 404).
-  -- The uid must come from the verified claims (request.jwt.claims), not from the legacy
-  -- request.jwt.claim.sub setting alone, and both must name the same user (sec L2).
+  -- The caller is read from request.jwt.claims (the verified JWT PostgREST sets) only, never
+  -- from auth.jwt(), which prefers the singular legacy request.jwt.claim, and auth.uid()
+  -- (which also reads the legacy request.jwt.claim.sub) must name the same user (sec L2, L-A).
   if v_user_id is null
-     or (select auth.jwt()) is null
-     or (select auth.jwt()) ->> 'sub' is distinct from v_user_id::pg_catalog.text
-     or coalesce((select auth.jwt()) ->> 'is_anonymous', 'false') <> 'false' then
+     or v_claims is null
+     or v_claims ->> 'sub' is distinct from v_user_id::pg_catalog.text
+     or coalesce(v_claims ->> 'is_anonymous', 'false') <> 'false' then
     raise exception 'not authorized' using errcode = 'P0403';
   end if;
   if not private.has_org_role(p_org_id, array['owner', 'admin', 'reviewer']) then
@@ -79,8 +81,10 @@ begin
 
   if found then
     if v_doc.status = 'awaiting_upload' then
-      -- The caller's own pending upload: resume it.
+      -- The caller's own pending upload: resume it, restarting the clock so the storage
+      -- policy's 45-minute window opens again for the fresh signed URL (sec M-A).
       if v_doc.uploaded_by = v_user_id then
+        update public.documents d set updated_at = pg_catalog.now() where d.id = v_doc.id;
         return query select v_doc.id, false, v_doc.status, v_doc.error_code;
         return;
       end if;
@@ -138,6 +142,7 @@ as $$
 #variable_conflict use_column
 declare
   v_user_id pg_catalog.uuid := (select auth.uid());
+  v_claims pg_catalog.jsonb := nullif(pg_catalog.current_setting('request.jwt.claims', true), '')::pg_catalog.jsonb;
   v_doc public.documents%rowtype;
   v_owner_id pg_catalog.text;
   v_metadata pg_catalog.jsonb;
@@ -146,12 +151,13 @@ declare
   v_mismatch boolean;
 begin
   -- 1. Caller, as in register_document.
-  -- The uid must come from the verified claims (request.jwt.claims), not from the legacy
-  -- request.jwt.claim.sub setting alone, and both must name the same user (sec L2).
+  -- The caller is read from request.jwt.claims (the verified JWT PostgREST sets) only, never
+  -- from auth.jwt(), which prefers the singular legacy request.jwt.claim, and auth.uid()
+  -- (which also reads the legacy request.jwt.claim.sub) must name the same user (sec L2, L-A).
   if v_user_id is null
-     or (select auth.jwt()) is null
-     or (select auth.jwt()) ->> 'sub' is distinct from v_user_id::pg_catalog.text
-     or coalesce((select auth.jwt()) ->> 'is_anonymous', 'false') <> 'false' then
+     or v_claims is null
+     or v_claims ->> 'sub' is distinct from v_user_id::pg_catalog.text
+     or coalesce(v_claims ->> 'is_anonymous', 'false') <> 'false' then
     raise exception 'not authorized' using errcode = 'P0403';
   end if;
   if not private.has_org_role(p_org_id, array['owner', 'admin', 'reviewer']) then

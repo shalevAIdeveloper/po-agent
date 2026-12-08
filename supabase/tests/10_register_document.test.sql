@@ -9,7 +9,7 @@ create extension if not exists pgtap with schema extensions;
 -- Only to observe the org-row lock mode below; rolled back with the test.
 create extension if not exists pgrowlocks with schema extensions;
 
-select plan(47);
+select plan(53);
 
 insert into auth.users (id, email, aud, role) values
   ('feed0000-0000-4000-8000-000000001001', 'owner1001@pgtap.test', 'authenticated', 'authenticated'),
@@ -86,6 +86,17 @@ select throws_ok(
   $$ select * from pg_temp.pgtap_register('feed0000-0000-4000-8000-0000000010a0', 1) $$,
   'P0403', 'not authorized', 'claims.sub and the legacy claim.sub naming two different members is refused'
 );
+select set_config('request.jwt.claim.sub', '', true);
+-- sec L-A: auth.jwt() prefers the singular legacy request.jwt.claim; the functions read
+-- request.jwt.claims only.
+select set_config('request.jwt.claims', '', true);
+select set_config('request.jwt.claim', '{"sub":"feed0000-0000-4000-8000-000000001003","role":"authenticated"}', true);
+select set_config('request.jwt.claim.sub', 'feed0000-0000-4000-8000-000000001003', true);
+select throws_ok(
+  $$ select * from pg_temp.pgtap_register('feed0000-0000-4000-8000-0000000010a0', 1) $$,
+  'P0403', 'not authorized', 'a member named only by the legacy request.jwt.claim and claim.sub is refused'
+);
+select set_config('request.jwt.claim', '', true);
 select set_config('request.jwt.claim.sub', '', true);
 select pg_temp.pgtap_as('feed0000-0000-4000-8000-000000001006');
 select throws_ok(
@@ -184,6 +195,55 @@ as $$
   update public.documents set updated_at = now() - p_age
   where org_id = p_org and sha256 = lpad(p_sha::text, 64, '0');
 $$;
+
+-- ===== an own resume refreshes updated_at (sec M-A) =====
+-- sha 9: the caller's own pending upload, idle 1 hour, so outside the storage policy's
+-- 45-minute window until a resume refreshes it.
+select pg_temp.pgtap_doc('feed0000-0000-4000-8000-0000000010a0', 9, 'feed0000-0000-4000-8000-000000001003');
+select pg_temp.pgtap_age('feed0000-0000-4000-8000-0000000010a0', 9, interval '1 hour');
+-- storage-api's createObject INSERT for the caller's own pending row (as in 09).
+create function pg_temp.pgtap_put_own(p_sha integer)
+returns void
+language sql
+as $$
+  insert into storage.objects (bucket_id, name, owner, owner_id, metadata, version)
+  select 'documents', d.storage_path, d.uploaded_by, d.uploaded_by::text,
+         '{"mimetype": "application/pdf", "contentLength": 100}', 'v1'
+  from public.documents d
+  where d.org_id = 'feed0000-0000-4000-8000-0000000010a0' and d.sha256 = lpad(p_sha::text, 64, '0');
+$$;
+set local role authenticated;
+select pg_temp.pgtap_as('feed0000-0000-4000-8000-000000001003');
+select throws_ok(
+  $$ select pg_temp.pgtap_put_own(9) $$,
+  '42501', null, 'an own pending row idle 1 hour can''t take an upload (45-minute window)'
+);
+select results_eq(
+  $$ select duplicate, status from pg_temp.pgtap_register('feed0000-0000-4000-8000-0000000010a0', 9) $$,
+  $$ values (false, 'awaiting_upload'::text) $$,
+  'own resume of the idle row: duplicate = false'
+);
+reset role;
+select is(
+  (select updated_at = now() from public.documents
+   where org_id = 'feed0000-0000-4000-8000-0000000010a0' and sha256 = lpad('9', 64, '0')),
+  true,
+  'the own resume refreshed updated_at'
+);
+set local role authenticated;
+select pg_temp.pgtap_as('feed0000-0000-4000-8000-000000001003');
+select lives_ok(
+  $$ select pg_temp.pgtap_put_own(9) $$,
+  'after the resume the upload passes the storage policy'
+);
+reset role;
+select is(
+  (select count(*) from storage.objects o join public.documents d on d.storage_path = o.name
+   where o.bucket_id = 'documents' and d.org_id = 'feed0000-0000-4000-8000-0000000010a0'
+     and d.sha256 = lpad('9', 64, '0')),
+  1::bigint,
+  'and the object was stored'
+);
 
 -- ===== duplicates, before the cap (Q10, OD19) =====
 set local role authenticated;

@@ -46,6 +46,10 @@ create policy documents_insert_own_pending
           and d.id = (split_part(objects.name, '/', 2))::uuid
           and d.status = 'awaiting_upload'
           and d.uploaded_by = (select auth.uid())
+          -- Registered or resumed in the last 45 minutes: a signed upload URL lives 2 h and
+          -- skips RLS on upload, so 45 min + 2 h + upload stays under the 3 h takeover age
+          -- and the object can't land after another member took the row over (sec M-A).
+          and d.updated_at > pg_catalog.now() - interval '45 minutes'
           and d.org_id in (select private.user_org_ids())
       )
       else false
