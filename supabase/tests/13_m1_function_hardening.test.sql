@@ -4,7 +4,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(17);
+select plan(18);
 
 create temporary table pgtap_m1_functions (sig text primary key, definer boolean not null) on commit drop;
 insert into pgtap_m1_functions (sig, definer) values
@@ -82,6 +82,18 @@ select is_empty(
      where f.definer
        and p.prosrc ~ '(^|[^.[:alnum:]_])(now|current_setting|date_trunc|gen_random_uuid)\s*\(' $$,
   'the definer bodies call built-ins schema-qualified (pg_catalog.now(), ...)'
+);
+
+-- Non-keyword type names (uuid, text, jsonb, ...) are schema-qualified in casts and in
+-- DECLARE blocks (sec L1); keyword types (bigint, integer, boolean, interval) can't be
+-- shadowed. Signatures are resolved to OIDs at creation, so only bodies are scanned.
+select is_empty(
+  $$ select f.sig from pgtap_m1_functions f
+     join pg_proc p on p.oid = to_regprocedure(f.sig)
+     where p.prosrc ~ '::\s*(uuid|text|jsonb|json|timestamptz|numeric|varchar)\M'
+        or coalesce(substring(p.prosrc from 'declare(.*?)\mbegin\M'), '')
+           ~ '\m[a-z_][a-z0-9_]*\s+(constant\s+)?(uuid|text|jsonb|json|timestamptz|numeric|varchar)\M' $$,
+  'no M1 function body casts to or declares an unqualified uuid/text/jsonb type'
 );
 
 -- ===== EXECUTE matrix =====

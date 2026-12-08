@@ -3,11 +3,13 @@
 -- org-row lock. Fixed P0xxx codes and messages only.
 -- Fixture convention (ADR 0005): feed0000- ids, pgtap- slugs, @pgtap.test emails.
 begin;
+-- The daily cap must use UTC midnight whatever the session time zone (UTC+14 here: qa M04).
+set local timezone = 'Pacific/Kiritimati';
 create extension if not exists pgtap with schema extensions;
 -- Only to observe the org-row lock mode below; rolled back with the test.
 create extension if not exists pgrowlocks with schema extensions;
 
-select plan(42);
+select plan(47);
 
 insert into auth.users (id, email, aud, role) values
   ('feed0000-0000-4000-8000-000000001001', 'owner1001@pgtap.test', 'authenticated', 'authenticated'),
@@ -71,6 +73,20 @@ select throws_ok(
   $$ select * from pg_temp.pgtap_register('feed0000-0000-4000-8000-0000000010a0', 1) $$,
   'P0403', 'not authorized', 'an anonymous member is refused'
 );
+-- sec L2: auth.uid() also reads the legacy request.jwt.claim.sub; the uid must come from
+-- the claims, and both must name the same user.
+select set_config('request.jwt.claims', '', true);
+select set_config('request.jwt.claim.sub', 'feed0000-0000-4000-8000-000000001003', true);
+select throws_ok(
+  $$ select * from pg_temp.pgtap_register('feed0000-0000-4000-8000-0000000010a0', 1) $$,
+  'P0403', 'not authorized', 'a member named only by the legacy request.jwt.claim.sub is refused'
+);
+select pg_temp.pgtap_as('feed0000-0000-4000-8000-000000001004');
+select throws_ok(
+  $$ select * from pg_temp.pgtap_register('feed0000-0000-4000-8000-0000000010a0', 1) $$,
+  'P0403', 'not authorized', 'claims.sub and the legacy claim.sub naming two different members is refused'
+);
+select set_config('request.jwt.claim.sub', '', true);
 select pg_temp.pgtap_as('feed0000-0000-4000-8000-000000001006');
 select throws_ok(
   $$ select * from pg_temp.pgtap_register('feed0000-0000-4000-8000-0000000010a0', 1) $$,
@@ -159,11 +175,13 @@ as $$
   from (select gen_random_uuid() as id) v
   returning id;
 $$;
-create function pg_temp.pgtap_age(p_org uuid, p_sha integer)
+-- Ages a pending upload: only updated_at, which the takeover rule reads (Q-PR10-8), so a
+-- rule that read created_at instead fails these tests (qa M03).
+create function pg_temp.pgtap_age(p_org uuid, p_sha integer, p_age interval default '4 hours')
 returns void
 language sql
 as $$
-  update public.documents set updated_at = now() - interval '2 hours', created_at = now() - interval '2 hours'
+  update public.documents set updated_at = now() - p_age
   where org_id = p_org and sha256 = lpad(p_sha::text, 64, '0');
 $$;
 
@@ -179,7 +197,7 @@ select pg_temp.pgtap_as('feed0000-0000-4000-8000-000000001004');
 select results_eq(
   $$ select duplicate, status, error_code from pg_temp.pgtap_register('feed0000-0000-4000-8000-0000000010a0', 1) $$,
   $$ values (true, 'awaiting_upload'::text, null::text) $$,
-  'another member''s pending upload under 1 hour: duplicate, awaiting_upload (409 upload in progress)'
+  'another member''s fresh pending upload: duplicate, awaiting_upload (409 upload in progress)'
 );
 reset role;
 select pg_temp.pgtap_age('feed0000-0000-4000-8000-0000000010a0', 1);
@@ -188,7 +206,7 @@ select pg_temp.pgtap_as('feed0000-0000-4000-8000-000000001004');
 select results_eq(
   $$ select duplicate, status from pg_temp.pgtap_register('feed0000-0000-4000-8000-0000000010a0', 1) $$,
   $$ values (false, 'awaiting_upload'::text) $$,
-  'another member''s pending upload 1 hour old with no object: taken over, duplicate = false'
+  'another member''s pending upload over 3 hours old with no object: taken over, duplicate = false'
 );
 reset role;
 select is(
@@ -201,7 +219,7 @@ select pg_temp.pgtap_as('feed0000-0000-4000-8000-000000001002');
 select results_eq(
   $$ select duplicate, status from pg_temp.pgtap_register('feed0000-0000-4000-8000-0000000010a0', 1) $$,
   $$ values (true, 'awaiting_upload'::text) $$,
-  'right after a takeover a third member is refused: the hour restarts (Q-PR10-8)'
+  'right after a takeover a third member is refused: the 3 hours restart (Q-PR10-8)'
 );
 reset role;
 
@@ -213,6 +231,14 @@ select pg_temp.pgtap_doc('feed0000-0000-4000-8000-0000000010a0', 4, 'feed0000-00
 select pg_temp.pgtap_doc('feed0000-0000-4000-8000-0000000010a0', 5, 'feed0000-0000-4000-8000-000000001003');
 select pg_temp.pgtap_age('feed0000-0000-4000-8000-0000000010a0', 2);
 select pg_temp.pgtap_age('feed0000-0000-4000-8000-0000000010a0', 3);
+-- The 3-hour boundary (sec M1): sha 6 exactly 3 h idle, sha 7 one second short, sha 8
+-- with a deleted uploader but only 2 h idle.
+select pg_temp.pgtap_doc('feed0000-0000-4000-8000-0000000010a0', 6, 'feed0000-0000-4000-8000-000000001003');
+select pg_temp.pgtap_doc('feed0000-0000-4000-8000-0000000010a0', 7, 'feed0000-0000-4000-8000-000000001003');
+select pg_temp.pgtap_doc('feed0000-0000-4000-8000-0000000010a0', 8, null);
+select pg_temp.pgtap_age('feed0000-0000-4000-8000-0000000010a0', 6, interval '3 hours');
+select pg_temp.pgtap_age('feed0000-0000-4000-8000-0000000010a0', 7, interval '3 hours' - interval '1 second');
+select pg_temp.pgtap_age('feed0000-0000-4000-8000-0000000010a0', 8, interval '2 hours');
 update public.documents set status = 'failed', error_code = 'upload_mismatch'
 where org_id = 'feed0000-0000-4000-8000-0000000010a0' and sha256 = lpad('4', 64, '0');
 update public.documents set status = 'received'
@@ -233,6 +259,21 @@ select results_eq(
   $$ select duplicate, status from pg_temp.pgtap_register('feed0000-0000-4000-8000-0000000010a0', 3) $$,
   $$ values (false, 'awaiting_upload'::text) $$,
   'an old pending upload whose uploader was deleted (null) is taken over'
+);
+select results_eq(
+  $$ select duplicate, status from pg_temp.pgtap_register('feed0000-0000-4000-8000-0000000010a0', 6) $$,
+  $$ values (false, 'awaiting_upload'::text) $$,
+  'exactly 3 hours idle: taken over (the boundary counts as old)'
+);
+select results_eq(
+  $$ select duplicate, status from pg_temp.pgtap_register('feed0000-0000-4000-8000-0000000010a0', 7) $$,
+  $$ values (true, 'awaiting_upload'::text) $$,
+  'one second under 3 hours idle: not taken over (409)'
+);
+select results_eq(
+  $$ select duplicate, status from pg_temp.pgtap_register('feed0000-0000-4000-8000-0000000010a0', 8) $$,
+  $$ values (true, 'awaiting_upload'::text) $$,
+  'a deleted uploader''s pending upload under 3 hours idle: duplicate (409), not taken over'
 );
 select results_eq(
   $$ select duplicate, status, error_code from pg_temp.pgtap_register('feed0000-0000-4000-8000-0000000010a0', 4) $$,

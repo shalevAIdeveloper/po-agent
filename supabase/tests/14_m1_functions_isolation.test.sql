@@ -6,7 +6,7 @@
 begin isolation level repeatable read;
 create extension if not exists pgtap with schema extensions;
 
-select plan(9);
+select plan(10);
 
 insert into auth.users (id, email, aud, role) values
   ('feed0000-0000-4000-8000-000000001401', 'reviewer1401@pgtap.test', 'authenticated', 'authenticated'),
@@ -43,6 +43,10 @@ select throws_ok(
 select throws_ok(
   $$ select * from private.register_document('feed0000-0000-4000-8000-0000000014a0', repeat('2', 64), 'application/pdf', 100, 'po.pdf', 200) $$,
   'P0425', 'requires READ COMMITTED', 'register_document is refused under REPEATABLE READ'
+);
+select throws_ok(
+  $$ select * from private.register_document('feed0000-0000-4000-8000-0000000014a0', repeat('1', 64), 'application/pdf', 100, 'po.pdf', 200) $$,
+  'P0425', 'requires READ COMMITTED', 'register_document: an existing sha also gets P0425 (isolation before the duplicate lookup)'
 );
 
 -- ===== confirm_upload: caller and uploader, then isolation =====

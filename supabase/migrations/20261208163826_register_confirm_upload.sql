@@ -29,13 +29,17 @@ as $$
 declare
   -- The only bound the database puts on the API's per-org daily limit (sec L9).
   c_daily_ceiling constant integer := 1000;
-  v_user_id uuid := (select auth.uid());
+  v_user_id pg_catalog.uuid := (select auth.uid());
   v_doc public.documents%rowtype;
   v_today bigint;
-  v_id uuid;
+  v_id pg_catalog.uuid;
 begin
   -- 1. Caller. A non-member and a nonexistent org get the identical error (API: 404).
+  -- The uid must come from the verified claims (request.jwt.claims), not from the legacy
+  -- request.jwt.claim.sub setting alone, and both must name the same user (sec L2).
   if v_user_id is null
+     or (select auth.jwt()) is null
+     or (select auth.jwt()) ->> 'sub' is distinct from v_user_id::pg_catalog.text
      or coalesce((select auth.jwt()) ->> 'is_anonymous', 'false') <> 'false' then
     raise exception 'not authorized' using errcode = 'P0403';
   end if;
@@ -80,9 +84,9 @@ begin
         return query select v_doc.id, false, v_doc.status, v_doc.error_code;
         return;
       end if;
-      -- Another member's (or a deleted user's) pending upload, untouched for an hour and
-      -- with no object yet: take it over. updated_at restarts the hour (Q-PR10-8).
-      if v_doc.updated_at <= pg_catalog.now() - interval '1 hour'
+      -- Another member's (or a deleted user's) pending upload, untouched for 3 hours or more
+      -- with no object yet: take it over. updated_at restarts the clock (Q-PR10-8; 3 h, sec M1).
+      if v_doc.updated_at <= pg_catalog.now() - interval '3 hours'
          and not exists (
            select 1 from storage.objects o
            where o.bucket_id = 'documents' and o.name = v_doc.storage_path
@@ -113,10 +117,10 @@ begin
   insert into public.documents as d
     (id, org_id, source, storage_path, mime, sha256, size_bytes, original_filename, uploaded_by, status)
   values
-    (v_id, p_org_id, 'upload', p_org_id::text || '/' || v_id::text || '/original', p_mime,
+    (v_id, p_org_id, 'upload', p_org_id::pg_catalog.text || '/' || v_id::pg_catalog.text || '/original', p_mime,
      p_sha256, p_size_bytes, p_original_filename, v_user_id, 'awaiting_upload');
 
-  return query select v_id, false, 'awaiting_upload'::text, null::text;
+  return query select v_id, false, 'awaiting_upload'::pg_catalog.text, null::pg_catalog.text;
 end;
 $$;
 
@@ -133,16 +137,20 @@ set search_path = ''
 as $$
 #variable_conflict use_column
 declare
-  v_user_id uuid := (select auth.uid());
+  v_user_id pg_catalog.uuid := (select auth.uid());
   v_doc public.documents%rowtype;
-  v_owner_id text;
-  v_metadata jsonb;
-  v_size text;
-  v_mimetype text;
+  v_owner_id pg_catalog.text;
+  v_metadata pg_catalog.jsonb;
+  v_size pg_catalog.text;
+  v_mimetype pg_catalog.text;
   v_mismatch boolean;
 begin
   -- 1. Caller, as in register_document.
+  -- The uid must come from the verified claims (request.jwt.claims), not from the legacy
+  -- request.jwt.claim.sub setting alone, and both must name the same user (sec L2).
   if v_user_id is null
+     or (select auth.jwt()) is null
+     or (select auth.jwt()) ->> 'sub' is distinct from v_user_id::pg_catalog.text
      or coalesce((select auth.jwt()) ->> 'is_anonymous', 'false') <> 'false' then
     raise exception 'not authorized' using errcode = 'P0403';
   end if;
@@ -186,7 +194,7 @@ begin
   v_size := v_metadata ->> 'size';
   v_mimetype := v_metadata ->> 'mimetype';
   if not found
-     or v_owner_id is distinct from v_doc.uploaded_by::text
+     or v_owner_id is distinct from v_doc.uploaded_by::pg_catalog.text
      or v_size is null
      or v_mimetype is null then
     raise exception 'upload missing' using errcode = 'P0409';
@@ -211,7 +219,7 @@ begin
     update public.documents d
     set status = 'failed', error_code = 'upload_mismatch', updated_at = pg_catalog.now()
     where d.id = v_doc.id;
-    return query select v_doc.id, 'failed'::text, 'upload_mismatch'::text;
+    return query select v_doc.id, 'failed'::pg_catalog.text, 'upload_mismatch'::pg_catalog.text;
     return;
   end if;
 
@@ -221,7 +229,7 @@ begin
   where d.id = v_doc.id;
   insert into public.jobs as j (org_id, document_id) values (v_doc.org_id, v_doc.id);
 
-  return query select v_doc.id, 'received'::text, null::text;
+  return query select v_doc.id, 'received'::pg_catalog.text, null::pg_catalog.text;
 end;
 $$;
 

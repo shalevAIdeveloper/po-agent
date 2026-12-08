@@ -16,7 +16,7 @@ as $$
 #variable_conflict use_column
 declare
   v_doc public.documents%rowtype;
-  v_job_id uuid;
+  v_job_id pg_catalog.uuid;
 begin
   -- 1. The audit table's own bounds (actor 1-200, reason 3-500 after trimming).
   if not coalesce(
