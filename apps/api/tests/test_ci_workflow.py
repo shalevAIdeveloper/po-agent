@@ -54,6 +54,47 @@ def test_db_job_runs_pgtap_and_integration_tests_with_a_database(workflow: str) 
     assert re.search(r"pytest -m integration\b.*-rs", db_job)
 
 
+def _started_without(job: str) -> set[str]:
+    excludes = re.search(r"supabase start\s+-x\s+([\w,-]+)", job)
+    assert excludes, "the job must use `supabase start -x ...`"
+    return set(excludes.group(1).split(","))
+
+
+def test_db_job_starts_storage_and_nothing_else_new(workflow: str) -> None:
+    # M1 PR 10 (explicit CI change): storage-api runs for the bucket and policy migrations,
+    # pgTAP 09 and the storage upload integration test. Nothing else was added.
+    db_job = workflow.split("\n  db:\n", 1)[1].split("\n  images:\n", 1)[0]
+
+    assert _started_without(db_job) == {
+        "realtime",
+        "imgproxy",
+        "mailpit",
+        "postgres-meta",
+        "studio",
+        "edge-runtime",
+        "logflare",
+        "vector",
+        "supavisor",
+    }
+
+
+def test_e2e_auth_job_starts_the_stack_it_needs(workflow: str) -> None:
+    # Mailpit stays for the invite/reset e2e.
+    e2e_job = workflow.split("\n  e2e-auth:\n", 1)[1].split("\n  db:\n", 1)[0]
+
+    assert _started_without(e2e_job) == {
+        "realtime",
+        "storage-api",
+        "imgproxy",
+        "postgres-meta",
+        "studio",
+        "edge-runtime",
+        "logflare",
+        "vector",
+        "supavisor",
+    }
+
+
 def test_every_job_is_covered_by_ci_ok(workflow: str) -> None:
     jobs_section = workflow.split("\njobs:\n", 1)[1]
     # A job header may carry trailing spaces or a comment (`  deploy:  # prod`).
