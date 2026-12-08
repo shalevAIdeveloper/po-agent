@@ -4,7 +4,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(99);
+select plan(101);
 
 -- ---------------------------------------------------------------------------
 -- D4 helper (M1 PR 10 plan): a temporary po_worker inside this transaction, until PR 11
@@ -414,6 +414,10 @@ select throws_ok(
   $$ update public.documents set status = 'received' where id = 'feed0000-0000-4000-8000-00000d070025' $$,
   '23514', 'status transition not allowed', 'po_worker: document awaiting_upload -> received is refused (confirm_upload only)'
 );
+select lives_ok(
+  $$ update public.documents set status = 'extracting', page_count = 3 where id = 'feed0000-0000-4000-8000-00000d070015' $$,
+  'po_worker: status set to its own value (extracting) along with page_count passes'
+);
 reset role;
 
 -- ===== jobs, as postgres =====
@@ -552,6 +556,10 @@ select throws_ok(
 select lives_ok(
   $$ update public.jobs set attempts = 1 where id = 'feed0000-0000-4000-8000-0000000b0707' $$,
   'po_worker: a column other than status/last_error passes the guard'
+);
+select throws_ok(
+  $$ update public.jobs set last_error = 'upload_mismatch' where id = 'feed0000-0000-4000-8000-0000000b0707' $$,
+  '42501', 'status change not allowed for this role', 'po_worker: last_error upload_mismatch is refused'
 );
 reset role;
 

@@ -7,7 +7,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(36);
+select plan(37);
 
 insert into auth.users (id, email, aud, role) values
   ('feed0000-0000-4000-8000-000000000901', 'uploader901@pgtap.test', 'authenticated', 'authenticated'),
@@ -86,6 +86,17 @@ select is_empty(
   $$ select 1 from pg_policies
      where schemaname = 'storage' and ('anon' = any (roles) or 'public' = any (roles)) $$,
   'no storage policy for anon or public'
+);
+-- The `::uuid` casts sit only in the THEN branch of `CASE WHEN (name ~ <regex>)`: AND
+-- doesn't fix the evaluation order, so a bare `regex AND exists(... ::uuid ...)` could
+-- raise 22P02 instead of refusing (plan D5; qa M16).
+select ok(
+  (select strpos(w, 'CASE') between 1 and strpos(w, 'WHEN (name ~ ''^[0-9a-f]{8}-[0-9a-f]{4}-') - 1
+          and strpos(w, 'WHEN (name ~ ''^[0-9a-f]{8}-[0-9a-f]{4}-') < strpos(w, 'THEN (EXISTS')
+          and strpos(w, 'THEN (EXISTS') < strpos(w, '::uuid')
+   from (select with_check as w from pg_policies
+         where schemaname = 'storage' and policyname = 'documents_insert_own_pending') as p),
+  'the policy casts path segments to uuid only inside CASE WHEN (name ~ <path regex>) THEN'
 );
 select is_empty(
   $$ select 1 from pg_policies where schemaname = 'storage' and tablename = 'buckets' $$,

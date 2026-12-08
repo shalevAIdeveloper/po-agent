@@ -5,7 +5,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(66);
+select plan(71);
 
 -- D4 helper (M1 PR 10 plan): temporary po_worker, rolled back with the test. PR 11
 -- replaces it with the real role and its real grants.
@@ -363,6 +363,36 @@ select throws_ok(
   '42501', 'insert not allowed for this role', 'postgres cannot insert an llm_call (worker only)'
 );
 
+-- ===== child FKs: (org_id, ...) composite, NO ACTION (Q-PR10-12, sec M2) =====
+select results_eq(
+  $$ select c.conrelid::regclass::text collate "default", c.confrelid::regclass::text collate "default",
+            c.confdeltype::text collate "default", array_agg(a.attname::text collate "default" order by k.ord)
+     from pg_constraint c
+     cross join lateral unnest(c.conkey) with ordinality as k (attnum, ord)
+     join pg_attribute a on a.attrelid = c.conrelid and a.attnum = k.attnum
+     where c.contype = 'f' and c.conrelid in ('public.extractions'::regclass, 'public.llm_calls'::regclass)
+     group by c.oid, c.conrelid, c.confrelid, c.confdeltype
+     order by 1, 2 $$,
+  $$ values ('extractions', 'documents', 'a', array['org_id', 'document_id']),
+            ('extractions', 'jobs', 'a', array['org_id', 'job_id']),
+            ('extractions', 'organizations', 'c', array['org_id']),
+            ('llm_calls', 'extractions', 'a', array['org_id', 'extraction_id']),
+            ('llm_calls', 'organizations', 'c', array['org_id']) $$,
+  'extractions and llm_calls reference their parents by (org_id, id), NO ACTION; the org on delete cascade'
+);
+select throws_ok(
+  $$ delete from public.documents where id = 'feed0000-0000-4000-8000-00000d080001' $$,
+  '23503', null, 'a document with an extraction can''t be deleted on its own'
+);
+select throws_ok(
+  $$ delete from public.jobs where id = 'feed0000-0000-4000-8000-00000b080002' $$,
+  '23503', null, 'a job with an extraction can''t be deleted on its own'
+);
+select throws_ok(
+  $$ delete from public.extractions where id = 'feed0000-0000-4000-8000-00000e080001' $$,
+  '23503', null, 'an extraction with llm_calls can''t be deleted on its own (billing rows stay)'
+);
+
 -- ===== grants (OD23) =====
 select results_eq(
   $$ select a.attname::text collate "default"
@@ -461,6 +491,17 @@ select results_eq(
   $$ select id from public.extractions $$,
   $$ values ('feed0000-0000-4000-8000-00000e080007'::uuid) $$,
   'org B''s admin sees only org B''s extraction'
+);
+reset role;
+
+-- ===== the guard doesn't depend on grants: a client with a temporary UPDATE grant =====
+grant update on public.extractions to authenticated;
+create policy pgtap_tmp_client on public.extractions for update to authenticated using (true) with check (true);
+set local role authenticated;
+select set_config('request.jwt.claims', '{"sub":"feed0000-0000-4000-8000-000000000801","role":"authenticated"}', true);
+select throws_ok(
+  $$ update public.extractions set status = 'succeeded' where id = 'feed0000-0000-4000-8000-00000e080002' $$,
+  '42501', 'status change not allowed for this role', 'authenticated with an UPDATE grant still cannot change an extraction status'
 );
 reset role;
 
