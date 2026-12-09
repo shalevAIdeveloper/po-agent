@@ -124,9 +124,13 @@ def test_api_role_url_for_a_local_postgres_user() -> None:
 class _Applied:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str]] = []
+        self.roles: list[str] = []
 
-    async def __call__(self, admin_url: str, _context: object, verifier: str) -> None:
+    async def __call__(
+        self, admin_url: str, _context: object, verifier: str, role: str = "po_api"
+    ) -> None:
         self.calls.append((admin_url, verifier))
+        self.roles.append(role)
 
 
 def test_generate_sets_a_new_password_and_prints_it_once(
@@ -196,3 +200,174 @@ def test_cli_never_prints_secrets(capsys: pytest.CaptureFixture[str]) -> None:
     assert code == 1
     assert "don't match" in out.err
     assert "hunter2" not in out.out + out.err and GOOD not in out.out + out.err
+
+
+# --- --role po_worker (M1 PR 11) -------------------------------------------------------
+
+
+def test_default_role_stays_po_api(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    applied = _Applied()
+    monkeypatch.setattr(tool, "apply_verifier", applied)
+
+    assert tool.main(["--generate"], prompt=lambda _msg: ADMIN) == 0
+
+    out = capsys.readouterr().out
+    assert applied.roles == ["po_api"]
+    assert "po_api password set" in out
+    assert "Next: uv run python -m tools.check_api_role --ca-file <certificate>" in out
+
+
+def test_cli_refuses_an_unknown_role_as_a_usage_error(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    applied = _Applied()
+    monkeypatch.setattr(tool, "apply_verifier", applied)
+
+    with pytest.raises(SystemExit) as exited:
+        tool.main(["--generate", "--role", "postgres"], prompt=lambda _msg: ADMIN)
+
+    assert exited.value.code == 2
+    assert "invalid choice" in capsys.readouterr().err
+    assert applied.calls == []
+
+
+def test_generate_for_po_worker_prints_its_own_connection_string_once(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    applied = _Applied()
+    monkeypatch.setattr(tool, "apply_verifier", applied)
+    generated = "W" * 20 + "9" * 20
+    monkeypatch.setattr(tool, "generate_password", lambda: generated)
+    asked: list[str] = []
+
+    def prompt(message: str) -> str:
+        asked.append(message)
+        return ADMIN
+
+    code = tool.main(["--generate", "--role", "po_worker"], prompt=prompt)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert asked == ["postgres connection string (input hidden): "]
+    assert applied.roles == ["po_worker"]
+    assert "po_worker password set (only a SCRAM verifier was sent)." in out
+    assert out.count(generated) == 2
+    assert f"  po_worker password:          {generated}\n" in out
+    assert f"po_worker.abcdefghijklmnopqrst:{generated}@" in out
+    assert "po_api" not in out
+    assert "Adm1n-Secret" not in out
+    assert "Next: uv run python -m tools.check_api_role --role po_worker" in out
+
+
+def test_po_worker_prompts_name_the_role_and_never_echo(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    applied = _Applied()
+    monkeypatch.setattr(tool, "apply_verifier", applied)
+    answers = iter([ADMIN, GOOD, GOOD])
+    asked: list[str] = []
+
+    def prompt(message: str) -> str:
+        asked.append(message)
+        return next(answers)
+
+    assert tool.main(["--role", "po_worker"], prompt=prompt) == 0
+
+    out = capsys.readouterr()
+    assert asked[1:] == [
+        "new po_worker password (input hidden): ",
+        "repeat the po_worker password: ",
+    ]
+    assert GOOD not in out.out + out.err and "Adm1n-Secret" not in out.out + out.err
+    assert applied.roles == ["po_worker"]
+
+
+@pytest.mark.parametrize("local", ["po_api_local_only", "po_worker_local_only"])
+def test_the_local_passwords_are_refused(local: str) -> None:
+    with pytest.raises(tool.ToolError):
+        tool.validate_password(local, local)
+
+
+def test_role_url_for_po_worker() -> None:
+    assert tool.api_role_url(f"{ADMIN}?sslmode=require", "Abc123", "po_worker") == (
+        "postgresql://po_worker.abcdefghijklmnopqrst:Abc123@aws-0-us-east-1.pooler.supabase.com"
+        ":5432/postgres?sslmode=require"
+    )
+    assert tool.api_role_url(
+        "postgresql://postgres:x@127.0.0.1:54322/postgres", "P1", "po_worker"
+    ) == ("postgresql://po_worker:P1@127.0.0.1:54322/postgres")
+
+
+def test_role_url_refuses_an_unknown_role() -> None:
+    with pytest.raises(tool.ToolError, match="Unknown role"):
+        tool.api_role_url(ADMIN, "Abc123", "postgres")
+
+
+def test_each_role_has_one_fixed_alter_statement() -> None:
+    assert set(tool._ALTER_ROLE) == set(tool.ROLES)
+    for role, statement in tool._ALTER_ROLE.items():
+        assert statement == f"alter role {role} password '{{verifier}}'"
+
+
+class _AdminConn:
+    def __init__(self, exists: bool = True) -> None:
+        self.exists = exists
+        self.fetched: list[tuple[str, tuple[object, ...]]] = []
+        self.executed: list[str] = []
+
+    async def fetchval(self, query: str, *args: object) -> object:
+        self.fetched.append((query, args))
+        return 1 if self.exists else None
+
+    async def execute(self, query: str) -> None:
+        self.executed.append(query)
+
+    async def close(self) -> None:
+        return None
+
+
+@pytest.mark.parametrize("role", ["po_api", "po_worker"])
+async def test_apply_verifier_alters_exactly_the_chosen_role(
+    monkeypatch: pytest.MonkeyPatch, role: str
+) -> None:
+    conn = _AdminConn()
+
+    async def connect(*_args: object, **_kwargs: object) -> _AdminConn:
+        return conn
+
+    monkeypatch.setattr(tool.asyncpg, "connect", connect)
+    verifier = tool.scram_verifier(GOOD)
+
+    await tool.apply_verifier(ADMIN, None, verifier, role)
+
+    # The existence check binds the role name; ALTER ROLE is the role's fixed statement.
+    assert conn.fetched == [("select 1 from pg_roles where rolname = $1", (role,))]
+    assert conn.executed == [f"alter role {role} password '{verifier}'"]
+
+
+async def test_apply_verifier_reports_a_missing_role(monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = _AdminConn(exists=False)
+
+    async def connect(*_args: object, **_kwargs: object) -> _AdminConn:
+        return conn
+
+    monkeypatch.setattr(tool.asyncpg, "connect", connect)
+
+    with pytest.raises(tool.ToolError, match="Role po_worker doesn't exist yet"):
+        await tool.apply_verifier(ADMIN, None, tool.scram_verifier(GOOD), "po_worker")
+    assert conn.executed == []
+
+
+@pytest.mark.parametrize("role", ["postgres", "po_worker; drop role po_api", "PO_WORKER", ""])
+async def test_apply_verifier_refuses_an_unknown_role_before_connecting(
+    monkeypatch: pytest.MonkeyPatch, role: str
+) -> None:
+    async def connect(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("must not connect")
+
+    monkeypatch.setattr(tool.asyncpg, "connect", connect)
+
+    with pytest.raises(tool.ToolError, match="Unknown role"):
+        await tool.apply_verifier(ADMIN, None, tool.scram_verifier(GOOD), role)

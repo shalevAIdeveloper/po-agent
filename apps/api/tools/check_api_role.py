@@ -1,7 +1,9 @@
-"""Check the API's database role (po_api) on a hosted project after setup (A2, 0.5b).
+"""Check a database role on a hosted project after setup (A2, 0.5b; po_worker: M1 PR 11).
 
-Runs on the operator's machine only; never deployed. Connects with the API's own
-connection string (the one Railway will use) and verifies that po_api:
+Runs on the operator's machine only; never deployed. Connects with the role's own
+connection string (the one Railway will use). `--role` picks the profile (default po_api).
+
+po_api (the API, ADR 0003):
   - logs in over TLS, on PostgreSQL >= 16;
   - can log in but is NOINHERIT, not superuser, no BYPASSRLS / CREATEROLE / CREATEDB /
     REPLICATION, and is a member of `authenticated` only (SET, never INHERIT);
@@ -9,10 +11,21 @@ connection string (the one Railway will use) and verifies that po_api:
   - can switch to `authenticated` per transaction, where RLS shows it nothing;
   - carries its own statement / idle-in-transaction timeouts;
   - rejects the local well-known password (non-local targets only).
-It also reports whether po_api can create temp tables (A4, informational).
+
+po_worker (the worker, ADR 0013; plan Q-PR11-12):
+  - logs in over TLS, on PostgreSQL >= 16, with the same "login only" attributes;
+  - is a member of no role at all, and can't switch to `authenticated`;
+  - is refused `organizations`, `memberships` and documents.original_filename;
+  - starts without the org setting, and then sees 0 rows in jobs, documents,
+    extractions and llm_calls (org-scoped policies fail closed);
+  - can EXECUTE exactly private.claim_job in public and private. It never calls it: on a
+    hosted project that would sweep or claim real jobs;
+  - carries the 8 s / 15 s role timeouts and rejects its local well-known password.
+
+Both report whether the role can create temp tables (A4, informational).
 
 Usage (from apps/api, PowerShell):
-    uv run python -m tools.check_api_role [--ca-file prod-ca-2021.crt]
+    uv run python -m tools.check_api_role [--role po_worker] [--ca-file prod-ca-2021.crt]
 It asks for the connection string with hidden input, e.g. the Supavisor session-mode
 URL postgresql://po_api.<ref>:<password>@<pooler-host>:5432/postgres
 Runbook: docs/runbooks/supabase-project.md
@@ -32,8 +45,24 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit, urlunsplit
 
 import asyncpg
 
-# From supabase/roles.sql (public, local-only); it must never work in the cloud.
-LOCAL_PASSWORD = "po_api_local_only"  # noqa: S105
+Role = Literal["po_api", "po_worker"]
+# The only roles these tools accept (an allow-list: a role name is never free text in SQL).
+ROLES: tuple[Role, ...] = ("po_api", "po_worker")
+# From supabase/roles.sql (public, local-only); they must never work in the cloud.
+LOCAL_PASSWORDS: dict[Role, str] = {
+    "po_api": "po_api_local_only",
+    "po_worker": "po_worker_local_only",
+}
+LOCAL_PASSWORD = LOCAL_PASSWORDS["po_api"]
+# po_worker's tenant tables (ADR 0013): without the org setting it must see none of them.
+# Fixed queries, one per table (no name is ever formatted into SQL).
+WORKER_TABLE_COUNTS = (
+    ("jobs", "select count(*) from public.jobs"),
+    ("documents", "select count(*) from public.documents"),
+    ("extractions", "select count(*) from public.extractions"),
+    ("llm_calls", "select count(*) from public.llm_calls"),
+)
+WORKER_EXECUTE = ["private.claim_job(text,integer)"]
 LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 WEAK_SSLMODES = frozenset({"disable", "allow", "prefer"})
 CONNECT_TIMEOUT_SECONDS = 15.0
@@ -57,6 +86,7 @@ class Target:
     url: str
     host: str
     user: str
+    role: Role = "po_api"
     # None locally; for cloud targets, TLS is always on (verified when a CA file is given).
     ssl_context: ssl.SSLContext | None = field(default=None, compare=False)
 
@@ -78,15 +108,26 @@ def tls_context(ca_file: str | None) -> ssl.SSLContext:
     return context
 
 
-def parse_target(url: str, ca_file: str | None = None) -> Target:
+def check_role(role: str) -> Role:
+    """The role if it is on the allow-list, else a ToolError."""
+    for known in ROLES:
+        if role == known:
+            return known
+    raise ToolError(f"Unknown role (allowed: {', '.join(ROLES)}).")
+
+
+def parse_target(url: str, ca_file: str | None = None, role: str = "po_api") -> Target:
+    checked = check_role(role)
     url = url.strip()
     parts = urlsplit(url)
     if parts.scheme not in ("postgres", "postgresql") or not parts.hostname:
         raise ToolError("Expected a postgresql:// connection string.")
     user = unquote(parts.username or "")
-    # Supavisor addresses a role as `po_api.<project-ref>`.
-    if user.split(".", 1)[0] != "po_api":
-        raise ToolError("This checks the API role: the user must be po_api (or po_api.<ref>).")
+    # Supavisor addresses a role as `<role>.<project-ref>`.
+    if user.split(".", 1)[0] != checked:
+        raise ToolError(
+            f"This checks the role {checked}: the user must be {checked} (or {checked}.<ref>)."
+        )
     if not parts.password:
         raise ToolError("The connection string has no password.")
     sslmode = (parse_qs(parts.query).get("sslmode") or [""])[0].lower()
@@ -94,7 +135,7 @@ def parse_target(url: str, ca_file: str | None = None) -> Target:
         raise ToolError(f"sslmode={sslmode} would allow an unencrypted connection; remove it.")
     host = parts.hostname
     context = None if host in LOCAL_HOSTS else tls_context(ca_file)
-    return Target(url=url, host=host, user=user, ssl_context=context)
+    return Target(url=url, host=host, user=user, role=checked, ssl_context=context)
 
 
 def with_password(url: str, password: str) -> str:
@@ -131,14 +172,13 @@ def _error(name: str, error: BaseException) -> Result:
     return Result(name, "FAIL", f"{type(error).__name__}{suffix}")
 
 
-async def _role_checks(conn: Any) -> list[Result]:
+async def _login_checks(conn: Any, role: Role) -> list[Result]:
+    """Both profiles: who logged in, the server version, and no extra role attributes."""
     results: list[Result] = []
 
     current = await conn.fetchval("select current_user")
     results.append(
-        Result(
-            "current user", "PASS" if current == "po_api" else "FAIL", f"current_user = {current}"
-        )
+        Result("current user", "PASS" if current == role else "FAIL", f"current_user = {current}")
     )
 
     version = int(await conn.fetchval("show server_version_num"))
@@ -163,12 +203,37 @@ async def _role_checks(conn: Any) -> list[Result]:
                 "nothing extra" if not on else "has: " + ", ".join(on),
             )
         )
+    return results
 
-    memberships = await conn.fetch(
-        "select r.rolname, m.inherit_option, m.set_option from pg_auth_members m"
-        " join pg_roles r on r.oid = m.roleid where m.member = current_user::regrole"
-        " order by 1"
+
+_MEMBERSHIPS = (
+    "select r.rolname, m.inherit_option, m.set_option from pg_auth_members m"
+    " join pg_roles r on r.oid = m.roleid where m.member = current_user::regrole"
+    " order by 1"
+)
+
+
+async def _timeouts(conn: Any) -> Result:
+    statement = await conn.fetchval("show statement_timeout")
+    idle = await conn.fetchval("show idle_in_transaction_session_timeout")
+    return Result(
+        "role timeouts",
+        "PASS" if (statement, idle) == ("8s", "15s") else "FAIL",
+        f"statement_timeout={statement} idle_in_transaction={idle}",
     )
+
+
+async def _temp(conn: Any) -> Result:
+    temp = await conn.fetchval(
+        "select has_database_privilege(current_user, current_database(), 'TEMP')"
+    )
+    return Result("TEMP privilege (A4)", "INFO", f"can create temp tables: {temp}")
+
+
+async def _role_checks(conn: Any) -> list[Result]:
+    results = await _login_checks(conn, "po_api")
+
+    memberships = await conn.fetch(_MEMBERSHIPS)
     found = [(m["rolname"], m["inherit_option"], m["set_option"]) for m in memberships]
     results.append(
         Result(
@@ -197,21 +262,102 @@ async def _role_checks(conn: Any) -> list[Result]:
         )
     )
 
-    statement = await conn.fetchval("show statement_timeout")
-    idle = await conn.fetchval("show idle_in_transaction_session_timeout")
+    results.append(await _timeouts(conn))
+    results.append(await _temp(conn))
+    return results
+
+
+async def _refused(conn: Any, name: str, query: str) -> Result:
+    """PASS only when the query is refused with permission denied (42501)."""
+    try:
+        await conn.fetchval(query)
+    except asyncpg.InsufficientPrivilegeError:
+        return Result(name, "PASS", "permission denied")
+    except asyncpg.PostgresError as error:
+        return _error(name, error)
+    return Result(name, "FAIL", "the query was allowed")
+
+
+# Fixed queries only (no input reaches SQL).
+_WORKER_REFUSED = (
+    ("no access to organizations", "select count(*) from public.organizations"),
+    ("no access to memberships", "select count(*) from public.memberships"),
+    (
+        "no access to documents.original_filename",
+        "select d.original_filename from public.documents d where false",
+    ),
+)
+_ORG_SETTING = "select nullif(pg_catalog.current_setting('po.worker_org_id', true), '')"
+_WORKER_EXECUTABLE = (
+    "select p.oid::regprocedure::text from pg_catalog.pg_proc p"
+    " join pg_catalog.pg_namespace n on n.oid = p.pronamespace"
+    " where n.nspname in ('public', 'private')"
+    " and pg_catalog.has_function_privilege(current_user, p.oid, 'EXECUTE')"
+    " order by 1"
+)
+
+
+async def _worker_checks(conn: Any) -> list[Result]:
+    """po_worker's profile (Q-PR11-12). Never calls private.claim_job (it would claim jobs)."""
+    results = await _login_checks(conn, "po_worker")
+
+    memberships = await conn.fetch(_MEMBERSHIPS)
+    names = [m["rolname"] for m in memberships]
     results.append(
         Result(
-            "role timeouts",
-            "PASS" if (statement, idle) == ("8s", "15s") else "FAIL",
-            f"statement_timeout={statement} idle_in_transaction={idle}",
+            "member of no role",
+            "PASS" if not names else "FAIL",
+            "no memberships" if not names else "member of: " + ", ".join(names),
         )
     )
 
-    temp = await conn.fetchval(
-        "select has_database_privilege(current_user, current_database(), 'TEMP')"
+    for name, query in _WORKER_REFUSED:
+        results.append(await _refused(conn, name, query))
+
+    setting = await conn.fetchval(_ORG_SETTING)
+    results.append(
+        Result(
+            "org setting unset at login",
+            "PASS" if setting is None else "FAIL",
+            "po.worker_org_id unset" if setting is None else "po.worker_org_id is set at login",
+        )
     )
-    results.append(Result("TEMP privilege (A4)", "INFO", f"can create temp tables: {temp}"))
+    for table, query in WORKER_TABLE_COUNTS:
+        name = f"{table}: 0 rows without the org setting"
+        try:
+            visible = await conn.fetchval(query)
+        except asyncpg.PostgresError as error:
+            results.append(_error(name, error))
+            continue
+        results.append(Result(name, "PASS" if visible == 0 else "FAIL", f"{visible} rows visible"))
+
+    executable = [row[0] for row in await conn.fetch(_WORKER_EXECUTABLE)]
+    results.append(
+        Result(
+            "EXECUTE in public/private: exactly private.claim_job (not called)",
+            "PASS" if executable == WORKER_EXECUTE else "FAIL",
+            ", ".join(executable) or "none",
+        )
+    )
+
+    try:
+        async with conn.transaction():
+            await conn.execute("set local role authenticated")
+        results.append(Result("cannot switch to authenticated", "FAIL", "set role succeeded"))
+    except asyncpg.InsufficientPrivilegeError:
+        results.append(Result("cannot switch to authenticated", "PASS", "permission denied"))
+    except asyncpg.PostgresError as error:
+        results.append(_error("cannot switch to authenticated", error))
+
+    results.append(await _timeouts(conn))
+    results.append(await _temp(conn))
     return results
+
+
+_PROFILES: dict[Role, Callable[[Any], Awaitable[list[Result]]]] = {
+    "po_api": _role_checks,
+    "po_worker": _worker_checks,
+}
 
 
 async def run_checks(target: Target, connect: Connect = _connect) -> list[Result]:
@@ -223,7 +369,7 @@ async def run_checks(target: Target, connect: Connect = _connect) -> list[Result
     tls = "TLS off (local)" if target.is_local else "TLS on"
     results = [Result("login", "PASS", f"connected to {target.host} as {target.user}, {tls}")]
     try:
-        results += await _role_checks(conn)
+        results += await _PROFILES[target.role](conn)
     except asyncpg.PostgresError as error:
         results.append(_error("role checks stopped", error))
     finally:
@@ -233,7 +379,8 @@ async def run_checks(target: Target, connect: Connect = _connect) -> list[Result
         results.append(Result("local password rejected", "SKIP", "local target uses that password"))
         return results
     try:
-        other = await connect(with_password(target.url, LOCAL_PASSWORD), target.ssl_context)
+        local = LOCAL_PASSWORDS[target.role]
+        other = await connect(with_password(target.url, local), target.ssl_context)
     except Exception as error:  # only an auth refusal proves the password is rejected
         if is_auth_failure(error):
             results.append(Result("local password rejected", "PASS", "login refused (auth error)"))
@@ -252,6 +399,9 @@ def main(argv: list[str] | None = None, prompt: Callable[[str], str] | None = No
     parser.add_argument(
         "--ca-file", help="Supabase CA certificate (Dashboard → Database → SSL) for verify-full"
     )
+    parser.add_argument(
+        "--role", choices=ROLES, default="po_api", help="the role to check (default: po_api)"
+    )
     args = parser.parse_args(argv)
     # Hidden prompt only: no env var or argument, so the password never lands in
     # shell history (owner rule; sec L2, 0.5b).
@@ -261,11 +411,11 @@ def main(argv: list[str] | None = None, prompt: Callable[[str], str] | None = No
             raise ToolError(
                 "Run this in an interactive terminal: it asks for the connection string."
             )
-        raw = ask("po_api connection string (input hidden): ").strip()
+        raw = ask(f"{args.role} connection string (input hidden): ").strip()
         # Hidden prompts are easy to mis-paste: confirm what arrived, never its content.
         starts = "yes" if raw.startswith(("postgresql://", "postgres://")) else "no"
         print(f"received {len(raw)} chars, starts with postgresql://: {starts}")
-        target = parse_target(raw, args.ca_file)
+        target = parse_target(raw, args.ca_file, args.role)
         results = asyncio.run(run_checks(target))
     except ToolError as error:
         print(f"error: {error}", file=sys.stderr)
