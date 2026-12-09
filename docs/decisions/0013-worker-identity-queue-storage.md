@@ -155,6 +155,24 @@ Inputs to this ADR:
 
     The error names the variable, never the value. A test checks that the value appears neither in the exception nor in any log line (tested in PR 11). So a production worker can't start with such a key. Replacing the key is **pilot gate P4** (below).
 
+### PR 10 verification (2026-12-08)
+Checked against local Supabase (CLI 2.117.0, storage-api v1.72.1) by reading storage-api's source and by a live probe (`docs/plans/m1-pr10.md` → F1–F8, T1–T14). Owner decisions Q-PR10-1…19 of the same day.
+- **What the INSERT policy sees.** storage-api checks the policy in a transaction that is always rolled back (`testPermission`), with `metadata = {mimetype, contentLength}` only: the client's Content-Type and the declared length. `size` is not there. The real row (with `size`) is written afterwards as superuser, without RLS. So the `metadata->>'size'` clause above always passes at check time. **As built (Q-PR10-1):** the policy checks `size` **and** `contentLength`, both null-tolerant with the same regex and bound, plus the unchanged `mimetype` clause. `contentLength` is client-declared, so **the real enforcement is the bucket row's limits plus `confirm_upload`'s check of the final `size` and `mimetype`** (ADR 0014).
+- **INSERT only is enough.** Without upsert, storage-api runs a plain `INSERT` (no `RETURNING`, no `ON CONFLICT`). With `x-upsert: true` it runs `INSERT … ON CONFLICT DO UPDATE … RETURNING *`, which needs SELECT and UPDATE: refused here (T6/T7). A second upload to an existing path answers `KeyAlreadyExists` (T5). Storage answers HTTP 400 with the real status in the body's `statusCode` (403, 409, 415).
+- **Owner (Q-PR10-3).** The checked row carries `owner_id` = the JWT `sub` as text (T4), so the policy also requires `owner_id = (select auth.uid())::text`, matching `confirm_upload`'s owner rule.
+- **The bucket row carries the limits** (owner, 2026-12-08): `file_size_limit = 20971520` and `allowed_mime_types` = the six types. They are what still applies to a signed upload, which skips RLS (`uploadFromRequest` reads them as superuser). Pinned by pytest P2 (live row = `limits.py`), P5 (413 / 415 on signed uploads) and a mutation check.
+- A `postgres`-owned `SECURITY DEFINER` with `search_path = ''` reads `storage.objects` when called as `authenticated` (T10); hosted is checked in 16b.
+- A direct `DELETE` on `storage.objects` raises `42501` unless `storage.allow_delete_query = 'true'` (trigger `protect_objects_delete`): M1-ORPHANS must delete through the Storage API or set the flag.
+
+**Q-PR10-4, `sec` ruling (2026-12-08): signed upload URLs and signed TUS are an accepted residual risk.** Any member can sign an upload for their own `awaiting_upload` path directly against storage-api; signing passes the INSERT policy, and the later upload runs as superuser without RLS, so the policy's metadata clauses don't apply. Accepted because the trust equals a direct upload by the same member to the same path, and these controls still hold:
+1. the bucket row's limits (above);
+2. no overwrite: signing checks `x-upsert` against the INSERT-only policy, so every token is `upsert: false`, and a second upload to an existing path is a conflict;
+3. the token's owner is recorded as `owner_id`, and `confirm_upload` requires it to equal `uploaded_by`;
+4. `confirm_upload` re-checks the final `size` and `mimetype`;
+5. **the worker treats the stored object as untrusted and checks its SHA-256 against `documents.sha256` before any parse. Mandatory (PR 14)**, because a member can also put other bytes at their own pending path before the API's upload, which then sees 409 and resumes (`sec` M2; PR 13/14 test).
+
+Known consequence (`sec` M1): a token signed before a takeover could create the object after it, with the old uploader as owner, and the row would be stuck. **Closed by two rules together** (owner, 2026-12-08/09; `sec` delta M-A): (1) the takeover age is 3 hours on `updated_at` (ADR 0014); (2) the INSERT policy accepts the uploader only while `updated_at` is under 45 minutes old, and `register_document` refreshes `updated_at` when the uploader resumes. So any token was signed at most 45 minutes after the row's last refresh and expires 2 hours later (hosted Supabase's signed-upload lifetime), before a takeover is possible. Revisit if `UPLOAD_SIGNED_URL_EXPIRATION_TIME`, the TUS URL expiry or storage-api's signing change.
+
 ### Secrets and variables per service
 | Service | Secret (owner sets, `preserve()`) | Never |
 |---|---|---|
