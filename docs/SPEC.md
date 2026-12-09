@@ -122,6 +122,8 @@ All tenant tables carry `org_id uuid not null` and have **RLS enabled** with pol
 | `audit_events` | id, org_id, actor_id, entity, entity_id, action, diff jsonb, created_at |
 | `jobs` | id, org_id, type, payload jsonb, status, attempts, run_after, locked_at, last_error |
 
+**M1 as built:** `documents`, `extractions`, `jobs` and the new `llm_calls` follow **ADR 0014** (approved deviations, 2026-12-07): `llm_calls` holds model, latency, tokens and cost per provider call; `extractions.raw_output` is `text`; `jobs.payload` is dropped for a typed `document_id`; documents gain the status `awaiting_upload`. ADR 0014 lists every column, check and transition.
+
 **Order status machine:** `received → extracting → needs_review → approved → exported` ; side states `failed`, `rejected`. Transitions are enforced in the API, never in the client.
 
 ## 7. Architecture

@@ -196,12 +196,14 @@ jobs:
       # Same CLI version as local dev; the v3 upgrade is a separate PR.
       - uses: supabase/setup-cli@1dedf2c611547ede7232d26866dd3c56ab903bbb # v1.7.3
         with: { version: "2.117.0" }
-      # Postgres + Auth (GoTrue behind Kong) + PostgREST: applies roles.sql and all
-      # migrations to a fresh database; Auth and the Data API (the admin tool's RPC)
-      # are needed for the API integration tests.
+      # Postgres + Auth (GoTrue behind Kong) + PostgREST + Storage: applies roles.sql and
+      # all migrations to a fresh database; Auth and the Data API (the admin tool's RPC)
+      # are needed for the API integration tests. storage-api (M1 PR 10, explicit CI
+      # change): the bucket and policy migrations need its schema, pgTAP 09 its tables,
+      # and the upload-policy integration test the real service.
       - run: >-
           supabase start
-          -x realtime,storage-api,imgproxy,mailpit,postgres-meta,studio,edge-runtime,logflare,vector,supavisor
+          -x realtime,imgproxy,mailpit,postgres-meta,studio,edge-runtime,logflare,vector,supavisor
       # Local-only, well-known keys of the throwaway stack (not secrets).
       - name: Export local Supabase keys for integration tests
         run: |

@@ -1,9 +1,27 @@
 """Caps for untrusted files (SPEC section 10, Q12, ADR 0012), all in one place."""
 
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Final
 
 MAX_FILE_BYTES: Final = 20 * 1024 * 1024  # SPEC section 10
 MAX_PDF_PAGES: Final = 20  # Q12
+
+# The MIME type stored and uploaded for each detected kind (`detect.DocumentKind`; the
+# keys are pinned to it by a test). The `documents` bucket, `register_document`,
+# `confirm_upload` and the storage policy use exactly these six values and
+# MAX_FILE_BYTES (ADR 0013, 0014); a pytest compares the migrations with them.
+UPLOAD_MIME_BY_KIND: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "pdf": "application/pdf",
+        "png": "image/png",
+        "jpeg": "image/jpeg",
+        "eml": "message/rfc822",
+        "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "csv": "text/csv",
+    }
+)
+ALLOWED_MIME_TYPES: Final = frozenset(UPLOAD_MIME_BY_KIND.values())
 
 # Images sent to the model: long side at most 1568 px (the provider's recommended size;
 # larger is downscaled on its side anyway, at our token cost).
