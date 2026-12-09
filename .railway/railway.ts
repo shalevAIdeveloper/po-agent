@@ -25,13 +25,13 @@ const GITHUB_AUTODEPLOY = true;
 // the Supabase secret key (pilot gate P4, ADR 0013: dev only; never with APP_ENV=prod,
 // where the worker and the API refuse to start with it). Only `dev` exists until pilot
 // gate P1.
-export interface EnvironmentTarget {
+interface EnvironmentTarget {
   supabaseUrl: string;
   appEnv: "dev" | "prod";
   workerSupabaseSecretKey: boolean;
 }
 
-export const ENVIRONMENTS: Record<string, EnvironmentTarget> = {
+const ENVIRONMENTS: Record<string, EnvironmentTarget> = {
   dev: {
     supabaseUrl: "https://ynscpsuhflxyklsfhdei.supabase.co",
     appEnv: "dev",
@@ -42,11 +42,11 @@ export const ENVIRONMENTS: Record<string, EnvironmentTarget> = {
 // The models the committed eval baseline was measured with (apps/api/evals/baseline.json
 // `models`; railway.test.ts keeps them equal). A model change is a prompt/model PR with
 // its own eval run, never a dashboard edit.
-export const LLM_MODELS = { extraction: "claude-sonnet-5-5", mapping: "claude-haiku-5-5" };
+const LLM_MODELS = { extraction: "claude-sonnet-5-5", mapping: "claude-haiku-5-5" };
 
-// The worker's variables (ADR 0013 "Secrets and variables per service"). Exported for the
-// tests, which build it for a `prod` target too (P4: no SUPABASE_SECRET_KEY there).
-export function workerEnv(
+// The worker's variables (ADR 0013 "Secrets and variables per service"). The file exports
+// only the default program (what the Railway CLI evaluates); tests go through it.
+function workerEnv(
   target: EnvironmentTarget,
   shared: { databaseCaCert: VariableValue; webOrigin: string },
 ): Record<string, string | VariableValue> {

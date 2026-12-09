@@ -7,8 +7,8 @@ import { describe, it } from "node:test";
 
 import { createRailwayContext, preserve, project } from "railway/iac";
 
-import program, { ENVIRONMENTS, LLM_MODELS, workerEnv } from "./railway.ts";
-import type { EnvironmentTarget } from "./railway.ts";
+// railway.ts exports only its default program (what the Railway CLI evaluates).
+import program from "./railway.ts";
 
 interface Variable {
   type: string;
@@ -105,7 +105,6 @@ describe("worker", () => {
 
   it("uses exactly the model ids of the committed eval baseline", async () => {
     const models = baselineModels();
-    assert.deepEqual(LLM_MODELS, models);
     const { variables } = await dev("worker");
     assert.deepEqual(variables.LLM_EXTRACTION_MODEL, { type: "literal", value: models.extraction });
     assert.deepEqual(variables.LLM_MAPPING_MODEL, { type: "literal", value: models.mapping });
@@ -131,32 +130,26 @@ describe("worker", () => {
 });
 
 describe("P4: the Supabase secret key is dev only (Q-PR11-10)", () => {
-  const shared = { databaseCaCert: PRESERVE, webOrigin: "https://web.example.test" };
-  const prod: EnvironmentTarget = {
-    supabaseUrl: "https://prod.supabase.co",
-    appEnv: "prod",
-    workerSupabaseSecretKey: false,
-  };
+  // Only `dev` is configured; every other environment (production comes at P1) fails
+  // closed, so no prod-target worker can declare the key. When production is added, add
+  // its case here: evaluate("production") must have no worker SUPABASE_SECRET_KEY.
+  it("the dev worker has it, as preserve(), with APP_ENV=dev", async () => {
+    const { variables } = await dev("worker");
+    assert.deepEqual(variables.SUPABASE_SECRET_KEY, PRESERVE);
+    assert.deepEqual(variables.APP_ENV, { type: "literal", value: "dev" });
+  });
 
-  it("only dev has the flag, and only with APP_ENV=dev", () => {
-    for (const [name, target] of Object.entries(ENVIRONMENTS)) {
-      assert.equal(target.workerSupabaseSecretKey, name === "dev", name);
-      if (target.workerSupabaseSecretKey) assert.equal(target.appEnv, "dev", name);
+  it("no service but the worker declares it", async () => {
+    for (const service of (await evaluate("dev")).values()) {
+      if (service.name === "worker") continue;
+      assert.equal("SUPABASE_SECRET_KEY" in service.variables, false, service.name);
     }
   });
 
-  it("a prod target's worker declares no SUPABASE_SECRET_KEY", () => {
-    const env = workerEnv(prod, shared);
-    assert.equal("SUPABASE_SECRET_KEY" in env, false);
-    assert.deepEqual(env.LLM_API_KEY, PRESERVE);
-    assert.equal(env.APP_ENV, "prod");
-  });
-
-  it("a prod target that asks for the key is refused", () => {
-    assert.throws(
-      () => workerEnv({ ...prod, workerSupabaseSecretKey: true }, shared),
-      /dev worker only/,
-    );
+  it("no environment with APP_ENV=prod evaluates today", async () => {
+    for (const environment of ["production", "prod", "staging"]) {
+      await assert.rejects(evaluate(environment), /No configuration for Railway environment/);
+    }
   });
 });
 
