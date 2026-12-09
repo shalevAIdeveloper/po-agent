@@ -7,7 +7,9 @@
 // never written here: they use preserve() and are set by the owner in the dashboard.
 // Every variable a service has must be declared here (preserve() for secrets): `apply`
 // removes variables that exist only in the dashboard.
+// Tests: railway.test.ts (`pnpm test`, CI `images` job) evaluate this program.
 import { defineRailway, github, preserve, project, service } from "railway/iac";
+import type { VariableValue } from "railway/iac";
 
 const REPO = "shalevAIdeveloper/po-agent";
 
@@ -18,12 +20,59 @@ const REPO = "shalevAIdeveloper/po-agent";
 // Dockerfiles were on `dev` (0.5c, PR #11). Runbook §6: gate check, emergency stop.
 const GITHUB_AUTODEPLOY = true;
 
-// Per Railway environment: the Supabase project and the API's APP_ENV (apps/api
-// AppEnv: dev | prod; Railway's `production` is APP_ENV=prod). Only `dev` exists until
-// pilot gate P1.
-const ENVIRONMENTS: Record<string, { supabaseUrl: string; appEnv: "dev" | "prod" }> = {
-  dev: { supabaseUrl: "https://ynscpsuhflxyklsfhdei.supabase.co", appEnv: "dev" },
+// Per Railway environment: the Supabase project, the API's APP_ENV (apps/api AppEnv:
+// dev | prod; Railway's `production` is APP_ENV=prod), and whether the worker may hold
+// the Supabase secret key (pilot gate P4, ADR 0013: dev only; never with APP_ENV=prod,
+// where the worker and the API refuse to start with it). Only `dev` exists until pilot
+// gate P1.
+export interface EnvironmentTarget {
+  supabaseUrl: string;
+  appEnv: "dev" | "prod";
+  workerSupabaseSecretKey: boolean;
+}
+
+export const ENVIRONMENTS: Record<string, EnvironmentTarget> = {
+  dev: {
+    supabaseUrl: "https://ynscpsuhflxyklsfhdei.supabase.co",
+    appEnv: "dev",
+    workerSupabaseSecretKey: true,
+  },
 };
+
+// The models the committed eval baseline was measured with (apps/api/evals/baseline.json
+// `models`; railway.test.ts keeps them equal). A model change is a prompt/model PR with
+// its own eval run, never a dashboard edit.
+export const LLM_MODELS = { extraction: "claude-sonnet-5-5", mapping: "claude-haiku-5-5" };
+
+// The worker's variables (ADR 0013 "Secrets and variables per service"). Exported for the
+// tests, which build it for a `prod` target too (P4: no SUPABASE_SECRET_KEY there).
+export function workerEnv(
+  target: EnvironmentTarget,
+  shared: { databaseCaCert: VariableValue; webOrigin: string },
+): Record<string, string | VariableValue> {
+  if (target.workerSupabaseSecretKey && target.appEnv !== "dev") {
+    throw new Error("P4: the Supabase secret key is allowed on the dev worker only.");
+  }
+  return {
+    APP_ENV: target.appEnv,
+    LOG_LEVEL: "INFO",
+    // po_worker (ADR 0013) through the Supavisor session pooler (TLS): the worker's own
+    // role, never the api's po_api. Set by the owner only (M1 PR 16b).
+    DATABASE_URL: preserve(),
+    DATABASE_CA_CERT: shared.databaseCaCert,
+    SUPABASE_URL: target.supabaseUrl,
+    WEB_ORIGIN: shared.webOrigin,
+    // Storage access until P4 closes (ADR 0013): dev only.
+    ...(target.workerSupabaseSecretKey ? { SUPABASE_SECRET_KEY: preserve() } : {}),
+    // A dedicated key with a workspace spend cap (ADR 0011); the worker only.
+    LLM_API_KEY: preserve(),
+    LLM_PROVIDER: "anthropic",
+    LLM_EXTRACTION_MODEL: LLM_MODELS.extraction,
+    LLM_MAPPING_MODEL: LLM_MODELS.mapping,
+    // Off until the owner turns it on in 16b, after the checklist (M1 plan).
+    EXTRACTION_ENABLED: "false",
+  };
+}
 
 // Same region as Supabase (us-east-1) to keep DB round trips short.
 const REGION = "us-east4-eqdc4a";
@@ -66,24 +115,22 @@ export default defineRailway((ctx) => {
       // Supabase CA (PEM, public): the API verifies the DB certificate + hostname.
       DATABASE_CA_CERT: preserve(),
       SUPABASE_URL: supabaseUrl,
+      // sb_publishable_... (public; preserved for clarity, ADR 0013). Set by the owner.
+      SUPABASE_PUBLISHABLE_KEY: preserve(),
       WEB_ORIGIN: webOrigin,
     },
   });
 
+  // The worker must be exec'ed (ADR 0012). Railway documents that a Dockerfile service's
+  // start command overrides the ENTRYPOINT in exec form (no shell), so Python is PID 1.
+  // The worker refuses a shell parent at startup (plan D6, fail closed); 16b reads the
+  // deploy logs (`worker.process`). Keep this a plain command, never `sh -c ...`.
   const worker = service("worker", {
     ...source("apps/api", apiWatch),
     start: "python -m app.worker",
     replicas: { [REGION]: 1 },
     deploy: { restartPolicyType: "ON_FAILURE", restartPolicyMaxRetries: 5, drainingSeconds: 15 },
-    env: {
-      APP_ENV: appEnv,
-      LOG_LEVEL: "INFO",
-      // Same po_api role as the API until M1 introduces the worker's own role.
-      DATABASE_URL: api.env.DATABASE_URL,
-      DATABASE_CA_CERT: api.env.DATABASE_CA_CERT,
-      SUPABASE_URL: supabaseUrl,
-      WEB_ORIGIN: webOrigin,
-    },
+    env: workerEnv(target, { databaseCaCert: api.env.DATABASE_CA_CERT, webOrigin }),
   });
 
   const web = service("web", {
