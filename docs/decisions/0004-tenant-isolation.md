@@ -19,5 +19,6 @@ SPEC principle 5: every query is scoped by `org_id`, with RLS on every tenant ta
 
 ## Note: superseded in part by ADR 0013 and ADR 0014 (M1, 2026-12-07)
 - **Worker identity:** the last decision bullet ("the worker uses `service_role`, which bypasses RLS") is superseded by ADR 0013. The worker logs in as `po_worker` (no BYPASSRLS, no membership in any role, org-scoped policies through a per-transaction `po.worker_org_id` setting that guards against a forgotten filter; the role is cross-tenant by design). The Supabase secret key is used only for Storage, only on Railway `dev` with synthetic data, until pilot gate P4.
+  - **Built in M1 PR 11 (2026-12-09):** `po_worker` with column grants only, one policy per granted command on `jobs`, `documents`, `extractions` and `llm_calls`, EXECUTE on `private.claim_job` only, no DELETE or TRUNCATE (pgTAP 00, 15, 16). ADR 0013 → "PR 11 as built".
 - **D3:** ADR 0014 adds `private.user_org_ids(p_roles)` and uses it in every M1 tenant table's policies.
 - **API writes:** besides `create_organization`, tenant rows written for a user go through `SECURITY DEFINER` functions in the unexposed `private` schema (first: `private.register_document` and `private.confirm_upload`, ADR 0014), with the same hardening rules as here.

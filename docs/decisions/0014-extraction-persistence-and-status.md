@@ -92,11 +92,11 @@ A refusal in step 2 means nothing was uploaded, so no orphan object.
 
 | SQLSTATE | Message (fixed) | Raised by | API / tool |
 |---|---|---|---|
-| `P0400` | `invalid input` | `register_document`, `admin_rerun_document` (bounds of actor/reason) | 422 |
+| `P0400` | `invalid input` | `register_document`, `admin_rerun_document` (bounds of actor/reason), `claim_job` (worker id, null lease; PR 11) | 422 (`claim_job`: the worker's bug) |
 | `P0403` | `not authorized` | `register_document`, `confirm_upload` | 404 |
 | `P0409` | `upload missing` | `confirm_upload` | 409, retryable |
 | `P0422` | `not rerunnable` | `admin_rerun_document` | operator tool message |
-| `P0425` | `requires READ COMMITTED` | all three | 500 (our bug) |
+| `P0425` | `requires READ COMMITTED` | all three, and `claim_job` (PR 11) | 500 (our bug) |
 | `P0429` | `daily limit reached` | `register_document` | 429 |
 
 "Upload in progress" is not an error: `register_document` returns it as a result, and the API answers 409 (below). **Any native SQLSTATE** (`42501` from a revoked grant, `22023`, `53400`, `55000`, …) is unmapped and gives 500, never a 404 or 4xx that would hide a bug. A pytest per mapped code checks that a native error with the "same" meaning gives 500.
