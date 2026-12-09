@@ -84,12 +84,12 @@ select is_empty(
     select c.relname || ' -> ' || r.rolname
     from pg_class c
     join pg_namespace n on n.oid = c.relnamespace
-    cross join (values ('anon'), ('authenticated'), ('service_role')) as r (rolname)
+    cross join (values ('anon'), ('authenticated'), ('service_role'), ('po_worker')) as r (rolname)
     where n.nspname = 'public'
       and c.relkind in ('r', 'p')
       and has_table_privilege(r.rolname, c.oid, 'TRUNCATE')
   $$,
-  'no API role can TRUNCATE a public table'
+  'no API role and not the worker (po_worker) can TRUNCATE a public table'
 );
 
 select * from finish();

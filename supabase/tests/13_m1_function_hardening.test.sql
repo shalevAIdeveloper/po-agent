@@ -1,10 +1,11 @@
 -- M1 PR 10 function hardening (ADR 0014 "Hardening of both functions", "pgTAP pins the
--- owner"): the four definer functions and the seven trigger functions, table-driven.
+-- owner"): the definer functions and the seven trigger functions, table-driven.
+-- PR 11 adds private.claim_job (ADR 0013), EXECUTE for po_worker only.
 -- Fixture convention (ADR 0005): feed0000- ids, pgtap- slugs, @pgtap.test emails.
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(18);
+select plan(19);
 
 create temporary table pgtap_m1_functions (sig text primary key, definer boolean not null) on commit drop;
 insert into pgtap_m1_functions (sig, definer) values
@@ -12,6 +13,7 @@ insert into pgtap_m1_functions (sig, definer) values
   ('private.register_document(uuid,text,text,bigint,text,integer)', true),
   ('private.confirm_upload(uuid,uuid)', true),
   ('private.admin_rerun_document(uuid,text,text)', true),
+  ('private.claim_job(text,integer)', true),
   ('private.documents_status_guard()', false),
   ('private.jobs_status_guard()', false),
   ('private.extractions_status_guard()', false),
@@ -23,7 +25,7 @@ insert into pgtap_m1_functions (sig, definer) values
 -- to_regprocedure gives null for a missing function, so a missing one fails every check below.
 select is_empty(
   $$ select sig from pgtap_m1_functions where to_regprocedure(sig) is null $$,
-  'all eleven M1 functions exist'
+  'all twelve M1 functions exist'
 );
 
 -- ===== signatures (ADR 0014) =====
@@ -37,6 +39,9 @@ select results_eq(
      ('private.admin_rerun_document(uuid,text,text)',
       'p_document_id uuid, p_actor text, p_reason text',
       'TABLE(document_id uuid, job_id uuid)'),
+     ('private.claim_job(text,integer)',
+      'p_worker text, p_lease_seconds integer',
+      'TABLE(job_id uuid, org_id uuid, document_id uuid, type text, lock_token uuid)'),
      ('private.confirm_upload(uuid,uuid)',
       'p_org_id uuid, p_document_id uuid',
       'TABLE(document_id uuid, status text, error_code text)'),
@@ -46,7 +51,7 @@ select results_eq(
      ('private.user_org_ids(text[])',
       'p_roles text[]',
       'SETOF uuid') $$,
-  'the four definer functions have ADR 0014''s signatures'
+  'the five definer functions have ADR 0013/0014''s signatures'
 );
 select is(
   (select pg_get_expr(p.proargdefaults, 0) || '/' || p.provolatile::text || '/' || l.lanname
@@ -67,7 +72,7 @@ select is_empty(
   $$ select f.sig from pgtap_m1_functions f
      join pg_proc p on p.oid = to_regprocedure(f.sig)
      where p.prosecdef is distinct from f.definer $$,
-  'SECURITY DEFINER exactly for the four functions; the triggers are SECURITY INVOKER'
+  'SECURITY DEFINER exactly for the five functions; the triggers are SECURITY INVOKER'
 );
 select is_empty(
   $$ select f.sig from pgtap_m1_functions f
@@ -124,6 +129,7 @@ select results_eq(
      order by f.sig collate "C" $$,
   $$ values
      ('private.admin_rerun_document(uuid,text,text)', array['postgres']),
+     ('private.claim_job(text,integer)', array['po_worker', 'postgres']),
      ('private.confirm_upload(uuid,uuid)', array['authenticated', 'postgres']),
      ('private.documents_insert_guard()', array['postgres']),
      ('private.documents_status_guard()', array['postgres']),
@@ -134,7 +140,7 @@ select results_eq(
      ('private.llm_calls_insert_guard()', array['postgres']),
      ('private.register_document(uuid,text,text,bigint,text,integer)', array['authenticated', 'postgres']),
      ('private.user_org_ids(text[])', array['authenticated', 'postgres']) $$,
-  'EXECUTE grants: authenticated on user_org_ids, register_document, confirm_upload only; nobody else but the owner'
+  'EXECUTE grants: authenticated on user_org_ids, register_document, confirm_upload; po_worker on claim_job; nobody else but the owner'
 );
 select is_empty(
   $$ select f.sig || ' -> ' || r.rolname
@@ -150,7 +156,14 @@ select results_eq(
   $$ values ('private.confirm_upload(uuid,uuid)'),
             ('private.register_document(uuid,text,text,bigint,text,integer)'),
             ('private.user_org_ids(text[])') $$,
-  'authenticated can execute exactly user_org_ids, register_document and confirm_upload'
+  'authenticated can execute exactly user_org_ids, register_document and confirm_upload (not claim_job)'
+);
+select results_eq(
+  $$ select f.sig from pgtap_m1_functions f
+     where has_function_privilege('po_worker', to_regprocedure(f.sig), 'EXECUTE')
+     order by f.sig collate "C" $$,
+  $$ values ('private.claim_job(text,integer)') $$,
+  'po_worker can execute exactly claim_job of the M1 functions'
 );
 
 -- `private` is not in the Data API's schemas (pytest P4); its USAGE stays as in M0.
