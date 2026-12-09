@@ -1,3 +1,4 @@
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -12,6 +13,7 @@ from app.config import AppEnv, Settings, get_settings
 from app.db import DatabaseBusyError, dispose_engine
 from app.logging import configure_logging
 from app.middleware import REQUEST_ID_HEADER, request_context
+from app.secret_guard import enforce_no_admin_secrets
 from app.services.orgs import OrgServiceError
 
 
@@ -39,6 +41,8 @@ async def handle_database_busy(_request: Request, _error: Exception) -> JSONResp
 
 
 def create_app(settings: Settings | None = None, *, jwks: KeySource | None = None) -> FastAPI:
+    # P4 (ADR 0013, Q-PR11-6): the API never holds an admin key; checked before Settings.
+    enforce_no_admin_secrets(os.environ)
     settings = settings or get_settings()
     configure_logging(settings.log_level)
 
