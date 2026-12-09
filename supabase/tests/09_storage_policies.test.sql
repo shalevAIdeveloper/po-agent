@@ -136,8 +136,9 @@ select throws_ok(
 );
 
 -- the row must have been registered or resumed in the last 45 minutes: a signed upload
--- URL lives 2 h and skips RLS on upload, so 45 min + 2 h + upload stays under the 3 h
--- takeover age (sec M-A)
+-- URL lives 2 h and skips RLS on upload, so 45 min + 2 h narrows the gap to the 3 h
+-- takeover age (sec M-A); a transfer started before the token expired can still finish
+-- after a takeover (residual, M1-ORPHANS; L-2)
 select throws_ok(
   $$ select pg_temp.pgtap_put(pg_temp.pgtap_path(13)) $$,
   '42501', null, 'the own pending path is refused once the row is idle over 45 minutes'

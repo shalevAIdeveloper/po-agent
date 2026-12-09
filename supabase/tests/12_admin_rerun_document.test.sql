@@ -6,18 +6,10 @@ create extension if not exists pgtap with schema extensions;
 
 select plan(19);
 
--- D4 helper (M1 PR 10 plan): temporary po_worker to create the old extraction.
-do $$
-begin
-  if not exists (select 1 from pg_catalog.pg_roles where rolname = 'po_worker') then
-    create role po_worker nologin;
-  end if;
-end;
-$$;
+-- The old extraction is created by the real po_worker (M1 PR 11, plan D3), with its org
+-- setting. postgres has ADMIN on po_worker (probe W1); this membership rolls back.
 grant po_worker to postgres with inherit false, set true;
 grant usage on schema extensions to po_worker;
-grant select, insert, update on public.extractions to po_worker;
-create policy pgtap_tmp_worker on public.extractions to po_worker using (true) with check (true);
 
 insert into auth.users (id, email, aud, role) values
   ('feed0000-0000-4000-8000-000000001201', 'owner1201@pgtap.test', 'authenticated', 'authenticated');
@@ -42,12 +34,13 @@ insert into public.jobs (id, org_id, document_id) values
   ('feed0000-0000-4000-8000-00000b120104', 'feed0000-0000-4000-8000-0000000012a0', 'feed0000-0000-4000-8000-00000d120104');
 update public.jobs set status = 'running' where id = 'feed0000-0000-4000-8000-00000b120101';
 update public.documents set status = 'extracting' where id = 'feed0000-0000-4000-8000-00000d120101';
+select set_config('po.worker_org_id', 'feed0000-0000-4000-8000-0000000012a0', true);
 set local role po_worker;
-insert into public.extractions (id, org_id, document_id, job_id, parse_path) values
-  ('feed0000-0000-4000-8000-00000e120101', 'feed0000-0000-4000-8000-0000000012a0',
-   'feed0000-0000-4000-8000-00000d120101', 'feed0000-0000-4000-8000-00000b120101', 'p');
+insert into public.extractions (org_id, document_id, job_id, parse_path) values
+  ('feed0000-0000-4000-8000-0000000012a0', 'feed0000-0000-4000-8000-00000d120101',
+   'feed0000-0000-4000-8000-00000b120101', 'p');
 update public.extractions set status = 'failed', error_code = 'llm_refusal'
-where id = 'feed0000-0000-4000-8000-00000e120101';
+where job_id = 'feed0000-0000-4000-8000-00000b120101';
 reset role;
 update public.jobs set status = 'failed', last_error = 'llm_refusal' where id = 'feed0000-0000-4000-8000-00000b120101';
 update public.documents set status = 'failed', error_code = 'llm_refusal' where id = 'feed0000-0000-4000-8000-00000d120101';
@@ -59,8 +52,9 @@ select ok(
   not has_function_privilege('authenticated', 'private.admin_rerun_document(uuid,text,text)', 'EXECUTE')
   and not has_function_privilege('service_role', 'private.admin_rerun_document(uuid,text,text)', 'EXECUTE')
   and not has_function_privilege('anon', 'private.admin_rerun_document(uuid,text,text)', 'EXECUTE')
-  and not has_function_privilege('po_api', 'private.admin_rerun_document(uuid,text,text)', 'EXECUTE'),
-  'no client role has EXECUTE'
+  and not has_function_privilege('po_api', 'private.admin_rerun_document(uuid,text,text)', 'EXECUTE')
+  and not has_function_privilege('po_worker', 'private.admin_rerun_document(uuid,text,text)', 'EXECUTE'),
+  'no client role and not po_worker has EXECUTE (ADR 0014, PR 11)'
 );
 set local role authenticated;
 select set_config('request.jwt.claims', '{"sub":"feed0000-0000-4000-8000-000000001201","role":"authenticated"}', true);
@@ -138,7 +132,7 @@ select results_eq(
   'the document is received again, its error_code cleared'
 );
 select results_eq(
-  $$ select status, error_code from public.extractions where id = 'feed0000-0000-4000-8000-00000e120101' $$,
+  $$ select status, error_code from public.extractions where job_id = 'feed0000-0000-4000-8000-00000b120101' $$,
   $$ values ('failed'::text, 'llm_refusal'::text) $$,
   'the old extraction stays failed'
 );
