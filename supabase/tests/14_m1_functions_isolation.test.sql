@@ -1,12 +1,12 @@
--- M1 PR 10: register_document, confirm_upload and admin_rerun_document refuse to run outside
--- READ COMMITTED (P0425, ADR 0014): their lock-then-read steps (org row, document row) see
--- rows committed while they waited only under READ COMMITTED. Separate file because the
+-- M1 PR 10: register_document, confirm_upload and admin_rerun_document (and PR 11's claim_job)
+-- refuse to run outside READ COMMITTED (P0425, ADR 0014): their lock-then-read steps (org
+-- row, document row, job rows) see rows committed while they waited only under READ COMMITTED. Separate file because the
 -- isolation level is set at BEGIN. Each P0425 comes after the checks that precede it.
 -- Fixture convention (ADR 0005): feed0000- ids, pgtap- slugs, @pgtap.test emails.
 begin isolation level repeatable read;
 create extension if not exists pgtap with schema extensions;
 
-select plan(10);
+select plan(12);
 
 insert into auth.users (id, email, aud, role) values
   ('feed0000-0000-4000-8000-000000001401', 'reviewer1401@pgtap.test', 'authenticated', 'authenticated'),
@@ -70,6 +70,16 @@ select throws_ok(
 select throws_ok(
   $$ select * from private.admin_rerun_document('feed0000-0000-4000-8000-00000d140001', 'ops@po-agent.test', 'retry after outage') $$,
   'P0425', 'requires READ COMMITTED', 'admin_rerun_document is refused under REPEATABLE READ'
+);
+
+-- ===== claim_job (PR 11, Q-PR11-3): inputs, then isolation; called as its owner =====
+select throws_ok(
+  $$ select * from private.claim_job('Bad Worker', 1500) $$,
+  'P0400', 'invalid input', 'claim_job: invalid input gets P0400 before the isolation check'
+);
+select throws_ok(
+  $$ select * from private.claim_job('worker-1', 1500) $$,
+  'P0425', 'requires READ COMMITTED', 'claim_job is refused under REPEATABLE READ'
 );
 
 select results_eq(

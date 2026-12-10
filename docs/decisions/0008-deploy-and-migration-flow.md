@@ -26,3 +26,4 @@ Railway's `railway.json` / `railway.toml` ("Config as Code") is deprecated: new 
 - The worker also gets `LLM_API_KEY` and, on `dev` only, `SUPABASE_SECRET_KEY` (pilot gate P4). The api gets `SUPABASE_PUBLISHABLE_KEY`. The full list is in ADR 0013.
 - `EXTRACTION_ENABLED` defaults to false, so a deploy that lands before its migrations and variables does nothing.
 - The worker must be `exec`ed (ADR 0012). Its start command is made explicit or checked on Railway (ADR 0013).
+- **Built in M1 PR 11 (2026-12-09):** `railway.ts` declares these variables (secrets `preserve()`, the secret key for `dev` only), pinned by `.railway/railway.test.ts` in CI's `images` job; the start command stays `python -m app.worker` and the worker refuses a shell parent at startup (`worker.not_exec`). Values are set only in 16b (`railway.md` §4a). ADR 0013 → "PR 11 as built".

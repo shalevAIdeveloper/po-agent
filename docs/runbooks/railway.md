@@ -40,7 +40,21 @@ Then generate the Railway domains (not in source): `railway domain --service api
 | `api` | `DATABASE_CA_CERT` | The Supabase CA certificate (Dashboard → Database Settings → SSL Configuration → Download certificate), pasted as text including the `BEGIN/END CERTIFICATE` lines. Public, not a secret; never committed (certificates stay out of the repo and the upload). The API refuses to start without it outside local and connects with TLS verify-full (chain + hostname) |
 | `web` | `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | `sb_publishable_…` of the same project (public, but set here so it is never mistaken for the secret key) |
 
-`worker.DATABASE_URL` and `worker.DATABASE_CA_CERT` are references to the `api` variables; nothing to set. Before the first deploy, check the pooler with the same CA: `uv run python -m tools.check_api_role --ca-file <downloaded .crt>` (verify-full). If that fails, stop: the API would fail the same way. `SUPABASE_SECRET_KEY` and LLM keys are not set until a service needs them.
+`worker.DATABASE_CA_CERT` is a reference to the `api` variable; nothing to set. Before the first deploy, check the pooler with the same CA: `uv run python -m tools.check_api_role --ca-file <downloaded .crt>` (verify-full). If that fails, stop: the API would fail the same way.
+
+### 4a. M1 variables (declared by M1 PR 11; values set only in PR 16b)
+PR 11 declares these in `.railway/railway.ts`; `.railway/railway.test.ts` pins them. Nothing is set before 16b (after the final `m1/engine → dev` merge, `migrate` applied, `po_worker` password set: `supabase-project.md` §4b).
+
+| Service | Variable | Kind | Value |
+|---|---|---|---|
+| `worker` | `DATABASE_URL` | `preserve()`, owner | **Its own**: `po_worker` via the session pooler, `postgresql://po_worker.<project-ref>:<password>@<pooler-host>:5432/postgres?sslmode=require`. No longer a reference to the api's |
+| `worker` | `SUPABASE_SECRET_KEY` | `preserve()`, owner, **`dev` only** | `sb_secret_…` of `po-agent-dev` (Storage reads, pilot gate P4). Declared only for `dev`; under `APP_ENV=prod` the worker and the API refuse to start with it |
+| `worker` | `LLM_API_KEY` | `preserve()`, owner, **worker only** | A dedicated key from the dev workspace (spend cap). Never on `api` or `web` |
+| `worker` | `LLM_PROVIDER`, `LLM_EXTRACTION_MODEL`, `LLM_MAPPING_MODEL` | literals | `anthropic` and the model ids of `apps/api/evals/baseline.json` (a test fails if they differ) |
+| `worker` | `EXTRACTION_ENABLED` | literal | `"false"`: the worker makes no query and no call. Turned on only at the end of 16b |
+| `api` | `SUPABASE_PUBLISHABLE_KEY` | `preserve()`, owner | `sb_publishable_…` of the same project (public; preserved so it is never confused with the secret key) |
+
+**`preserve()` keeps whatever is there.** After 16b's `config apply`, the worker's `DATABASE_URL` still holds the old reference to the api's `po_api` URL (plan Q-PR11-11). So in 16b, **right after `config apply` and before anything else**, set the worker's `DATABASE_URL` to the `po_worker` string; then read the worker's deploy logs (`worker.process` with a non-shell parent, no `worker.not_exec`, no restart loop; m1.md PR 16b); then the other three secrets; then `check_api_role --role po_worker`. A `preserve()` variable that doesn't exist yet: read what the plan shows for it before apply (plan R4).
 
 ## 5. First deploy by upload, before the merge (Claude, after approval)
 Upload from a **clean worktree of the PR's commit**: it contains only tracked files, so a local `.env`, key or `node_modules` cannot be uploaded even if an ignore rule were missed. The `.railwayignore` files (repo root and `apps/*/`) are a second layer.
@@ -151,5 +165,6 @@ $env:DEPLOYED_WEB_URL="https://web-dev-3fce.up.railway.app"; pnpm test:deployed
 - Railway project membership: owner only, at least until A18 is checked.
 - Migrations are not run by Railway; `migrate.yml` owns them (expand/contract, ADR 0008).
 - Rollback: Railway → service → Deployments → the last good one → Redeploy (never `railway up` once §6 is on). Schema changes are not rolled back by this.
-- `.railway/railway.ts` refuses any environment except `dev` until P1.
+- `.railway/railway.ts` refuses any environment except `dev` until P1. IaC tests: `cd .railway; pnpm test` (`node --test`, CI step "Railway IaC tests" in the `images` job).
+- The worker must stay at **one replica** (ADR 0013, tested in `.railway/railway.test.ts`).
 - Local integration tests (A6): GoTrue allows 30 sign-ins / 5 min / IP, so repeated runs can fail with 429 — wait 5 minutes. After laptop sleep, Docker's clock can drift > 30 s and tokens look expired: `supabase stop; supabase start`.

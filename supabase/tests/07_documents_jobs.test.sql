@@ -7,25 +7,13 @@ create extension if not exists pgtap with schema extensions;
 select plan(101);
 
 -- ---------------------------------------------------------------------------
--- D4 helper (M1 PR 10 plan): a temporary po_worker inside this transaction, until PR 11
--- creates the real role. Everything here rolls back. The guards compare
--- current_user as text, so they see this role exactly as the real one.
+-- The worker cases run as the real po_worker (M1 PR 11, plan D3): its real grants and
+-- org-scoped policies, with po.worker_org_id set as the worker sets it. postgres has ADMIN
+-- on po_worker (probe W1); this membership rolls back with the test.
 -- ---------------------------------------------------------------------------
-do $$
-begin
-  if not exists (select 1 from pg_catalog.pg_roles where rolname = 'po_worker') then
-    create role po_worker nologin;
-  end if;
-end;
-$$;
 grant po_worker to postgres with inherit false, set true;
 -- pgTAP lives in `extensions`; the test calls its functions as po_worker.
 grant usage on schema extensions to po_worker;
-grant select, insert, update on public.documents, public.jobs, public.extractions, public.llm_calls to po_worker;
-create policy pgtap_tmp_worker on public.documents to po_worker using (true) with check (true);
-create policy pgtap_tmp_worker on public.jobs to po_worker using (true) with check (true);
-create policy pgtap_tmp_worker on public.extractions to po_worker using (true) with check (true);
-create policy pgtap_tmp_worker on public.llm_calls to po_worker using (true) with check (true);
 
 -- ---------------------------------------------------------------------------
 -- Fixtures: org A (owner, admin, two reviewers), org B (one reviewer), org C (the
@@ -76,6 +64,9 @@ where id in ('feed0000-0000-4000-8000-00000d070001', 'feed0000-0000-4000-8000-00
 select pg_temp.pgtap_doc(('feed0000-0000-4000-8000-00000d0700' || n)::uuid,
                          'feed0000-0000-4000-8000-0000000007a0', n, 'feed0000-0000-4000-8000-000000000701')
 from unnest(array[11, 12, 13, 14, 15, 21, 22, 23, 24, 25, 31, 32]) as n;
+
+-- The worker's cases are in org A (the deletion chain below switches to org C).
+select set_config('po.worker_org_id', 'feed0000-0000-4000-8000-0000000007a0', true);
 
 -- ===== columns and keys =====
 select results_eq(
@@ -303,10 +294,10 @@ select ok(
 select results_eq(
   $$ select policyname::text collate "default", cmd::text collate "default", roles::text collate "default" from pg_policies
      where schemaname = 'public' and tablename in ('documents', 'jobs')
-       and policyname <> 'pgtap_tmp_worker'
+       and roles <> array['po_worker']::name[]
      order by 1 $$,
   $$ values ('documents_select_member', 'SELECT', '{authenticated}') $$,
-  'documents has one SELECT policy for authenticated; jobs has none'
+  'documents has one SELECT policy for authenticated; jobs has none (po_worker''s: pgTAP 15)'
 );
 
 -- ===== document status guard, as postgres (the definer functions and the operator) =====
@@ -367,7 +358,7 @@ select throws_ok(
   '23514', null, 'an extracting document carries no other code'
 );
 
--- ===== document status guard, as the D4 po_worker =====
+-- ===== document status guard, as po_worker (org A) =====
 update public.documents set status = 'received'
 where id in ('feed0000-0000-4000-8000-00000d070021', 'feed0000-0000-4000-8000-00000d070022',
              'feed0000-0000-4000-8000-00000d070023', 'feed0000-0000-4000-8000-00000d070024');
@@ -521,7 +512,7 @@ select throws_ok(
   '23514', null, 'type is extract_document'
 );
 
--- ===== jobs, as the D4 po_worker =====
+-- ===== jobs, as po_worker (org A) =====
 update public.jobs set status = 'running'
 where id in ('feed0000-0000-4000-8000-0000000b0704', 'feed0000-0000-4000-8000-0000000b0705',
              'feed0000-0000-4000-8000-0000000b0707');
@@ -592,12 +583,12 @@ select throws_ok(
 set local role po_worker;
 select throws_ok(
   $$ select pg_temp.pgtap_doc('feed0000-0000-4000-8000-00000d070099', 'feed0000-0000-4000-8000-0000000007a0', 99, null) $$,
-  '42501', 'insert not allowed for this role', 'po_worker cannot insert a document'
+  '42501', 'permission denied for table documents', 'po_worker cannot insert a document (no INSERT grant; the guard backs it up)'
 );
 select throws_ok(
   $$ insert into public.jobs (org_id, document_id)
      values ('feed0000-0000-4000-8000-0000000007a0', 'feed0000-0000-4000-8000-00000d070014') $$,
-  '42501', 'insert not allowed for this role', 'po_worker cannot insert a job'
+  '42501', 'permission denied for table jobs', 'po_worker cannot insert a job (no INSERT grant; the guard backs it up)'
 );
 reset role;
 
@@ -635,14 +626,17 @@ update public.documents set status = 'received' where id = 'feed0000-0000-4000-8
 insert into public.jobs (id, org_id, document_id) values
   ('feed0000-0000-4000-8000-0000000b07c1', 'feed0000-0000-4000-8000-0000000007c0', 'feed0000-0000-4000-8000-00000d0700c1');
 update public.jobs set status = 'running' where id = 'feed0000-0000-4000-8000-0000000b07c1';
+-- The worker can't choose an extraction's id (ADR 0013): the call finds it by job.
+select set_config('po.worker_org_id', 'feed0000-0000-4000-8000-0000000007c0', true);
 set local role po_worker;
-insert into public.extractions (id, org_id, document_id, job_id, parse_path) values
-  ('feed0000-0000-4000-8000-0000000e07c1', 'feed0000-0000-4000-8000-0000000007c0',
-   'feed0000-0000-4000-8000-00000d0700c1', 'feed0000-0000-4000-8000-0000000b07c1',
+insert into public.extractions (org_id, document_id, job_id, parse_path) values
+  ('feed0000-0000-4000-8000-0000000007c0', 'feed0000-0000-4000-8000-00000d0700c1',
+   'feed0000-0000-4000-8000-0000000b07c1',
    'feed0000-0000-4000-8000-0000000007c0/feed0000-0000-4000-8000-00000d0700c1/parse.v1.json');
 insert into public.llm_calls (org_id, extraction_id, purpose, attempt, provider, model, prompt_version, outcome, latency_ms, reserve_usd)
-values ('feed0000-0000-4000-8000-0000000007c0', 'feed0000-0000-4000-8000-0000000e07c1', 'extract', 1,
-        'anthropic', 'model-x', 'extract_po/v2', 'ok', 10, 0.01);
+select 'feed0000-0000-4000-8000-0000000007c0', e.id, 'extract', 1,
+       'anthropic', 'model-x', 'extract_po/v2', 'ok', 10, 0.01
+from public.extractions e where e.job_id = 'feed0000-0000-4000-8000-0000000b07c1';
 reset role;
 select throws_ok(
   $$ delete from public.documents where id = 'feed0000-0000-4000-8000-00000d0700c1' $$,

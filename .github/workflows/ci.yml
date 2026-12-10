@@ -226,12 +226,14 @@ jobs:
           INTEGRATION_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:54322/postgres
           # po_api password comes from supabase/roles.sql (local-only value).
           INTEGRATION_API_DATABASE_URL: postgresql://po_api:po_api_local_only@127.0.0.1:54322/postgres
+          # po_worker (M1 PR 11, explicit CI change): same, local-only value from roles.sql.
+          INTEGRATION_WORKER_DATABASE_URL: postgresql://po_worker:po_worker_local_only@127.0.0.1:54322/postgres
         run: |
           uv sync --frozen
           uv run pytest -m integration -q -rs
 
   # Deploy images (0.5c, ADR 0008): Railway builds the same Dockerfiles after merge, so
-  # a broken image must fail here first. Also typechecks the Railway IaC file.
+  # a broken image must fail here first. Also typechecks and tests the Railway IaC file.
   images:
     needs: changes
     if: needs.changes.outputs.images == 'true'
@@ -253,6 +255,11 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm typecheck
+      # M1 PR 11 (explicit CI change): node --test over the evaluated railway.ts (worker
+      # replicas, preserve() secrets, P4 dev-only secret key, model ids = the eval baseline).
+      - name: Railway IaC tests
+        working-directory: .railway
+        run: pnpm test
 
   evals:
     needs: changes
