@@ -10,7 +10,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(49);
+select plan(51);
 
 insert into public.organizations (id, name, slug) values
   ('feed0000-0000-4000-8000-0000000016a0', 'Claim A', 'pgtap-claim-a'),
@@ -293,6 +293,20 @@ select is(
    where id between pg_temp.pgtap_jid(51) and pg_temp.pgtap_jid(61) and status = 'failed' and last_error = 'lease_expired'),
   11::bigint,
   'all 11 exhausted jobs are failed / lease_expired after two calls'
+);
+select pg_temp.pgtap_retire();
+
+-- ===== the reclaim needs an attempt left too =====
+-- The sweep runs first, so only an exhausted job it left behind (the 11th) reaches the
+-- reclaim branch. Nothing is queued here, so the claim has no other candidate.
+select pg_temp.pgtap_job(n, 'feed0000-0000-4000-8000-0000000016a0') from generate_series(81, 91) as n;
+select pg_temp.pgtap_running(n, 2000 + (n - 80) * 10, 3) from generate_series(81, 91) as n;
+select is_empty($$ select * from private.claim_job('worker-r', 1500) $$, 'an exhausted job the bounded sweep left behind is not reclaimed');
+select results_eq(
+  $$ select id, attempts, locked_by from public.jobs
+     where id between pg_temp.pgtap_jid(81) and pg_temp.pgtap_jid(91) and status = 'running' $$,
+  $$ values (pg_temp.pgtap_jid(81), 3, 'old-worker'::text) $$,
+  'it keeps its attempts and its old lock until the next sweep'
 );
 select pg_temp.pgtap_retire();
 

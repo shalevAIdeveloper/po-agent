@@ -163,21 +163,22 @@ select results_eq(
   'one policy to po_worker per granted command on the four tables, and no other'
 );
 -- Every clause the command has is present and is exactly the org match (fail closed), as
--- PG 17 deparses it.
+-- PG 17 deparses it. `is not true`, not `not (...)`: a missing clause is null, and `not null`
+-- would drop the row and pass.
 create temporary table pgtap_org_match (expr text) on commit drop;
 insert into pgtap_org_match values
   ($q$(org_id = (NULLIF(( SELECT current_setting('po.worker_org_id'::text, true) AS current_setting), ''::text))::uuid)$q$);
 select is_empty(
   $$ select policyname from pg_policies, pgtap_org_match m
      where roles = array['po_worker']::name[]
-       and not (
+       and (
          case cmd
            when 'SELECT' then with_check is null and qual = m.expr
            when 'INSERT' then qual is null and with_check = m.expr
            when 'UPDATE' then qual = m.expr and with_check = m.expr
            else false
          end
-       ) $$,
+       ) is not true $$,
   'every po_worker policy states org_id = nullif((select current_setting(po.worker_org_id)), '''')::uuid in each clause its command has'
 );
 select is_empty(
