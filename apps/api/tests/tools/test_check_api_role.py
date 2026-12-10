@@ -353,6 +353,8 @@ class _WorkerConn:
             return [(name,) for name in self.o.get("reachable", _WORKER_FUNCTIONS)]
         if query == tool._WORKER_OTHER_RELATIONS:
             return [(name,) for name in self.o.get("relations", [])]
+        if query == tool._WORKER_CREATE:
+            return [(name,) for name in self.o.get("creatable", [])]
         if query == tool._WORKER_EXECUTABLE:
             return [(name,) for name in self.o.get("functions", _WORKER_FUNCTIONS)]
         raise AssertionError(f"unexpected query: {query}")
@@ -412,6 +414,7 @@ _WORKER_CHECKS = [
     "USAGE on schemas: exactly private, public",
     "EXECUTE in every usable schema: exactly private.claim_job (not called)",
     "no privilege on other tables or views",
+    "no CREATE on the database or any schema",
     "cannot switch to authenticated",
     "role timeouts",
     "TEMP privilege (A4)",
@@ -492,6 +495,8 @@ async def test_the_worker_profile_never_calls_claim_job_or_sets_the_org() -> Non
             "EXECUTE in every usable schema: exactly private.claim_job (not called)",
         ),
         ({"relations": ["extensions.pg_stat_statements"]}, "no privilege on other tables or views"),
+        ({"creatable": ["public"]}, "no CREATE on the database or any schema"),
+        ({"creatable": ["the database"]}, "no CREATE on the database or any schema"),
         ({"can_switch": True}, "cannot switch to authenticated"),
         ({"statement_timeout": "0"}, "role timeouts"),
     ],

@@ -55,6 +55,7 @@ async def test_local_po_worker_passes_every_check_of_its_profile() -> None:
         "USAGE on schemas: exactly private, public": "PASS",
         "EXECUTE in every usable schema: exactly private.claim_job (not called)": "PASS",
         "no privilege on other tables or views": "PASS",
+        "no CREATE on the database or any schema": "PASS",
         "cannot switch to authenticated": "PASS",
         "role timeouts": "PASS",
         "TEMP privilege (A4)": "INFO",
@@ -63,7 +64,8 @@ async def test_local_po_worker_passes_every_check_of_its_profile() -> None:
 
 
 async def test_anything_granted_to_public_fails_the_worker_surface_checks() -> None:
-    """The three catalog queries really see a PUBLIC grant (hosted defaults may have one)."""
+    """The catalog queries really see a PUBLIC grant (hosted defaults may have one)."""
+    # DELETE on by_table: no column form exists, so only has_table_privilege sees it.
     worker = tool.parse_target(require_env("INTEGRATION_WORKER_DATABASE_URL"), role="po_worker")
     admin = await asyncpg.connect(require_env("INTEGRATION_DATABASE_URL"))
     try:
@@ -75,13 +77,15 @@ async def test_anything_granted_to_public_fails_the_worker_surface_checks() -> N
             create table it_worker_surface.by_column (a integer, b integer);
             create table it_worker_surface.ungranted (a integer);
             create view it_worker_surface.by_view as select 1 as a;
+            create materialized view it_worker_surface.by_matview as select 1 as a;
             create function it_worker_surface.f(integer, text) returns integer
               language sql as 'select 1';
-            grant usage on schema it_worker_surface to public;
+            grant usage, create on schema it_worker_surface to public;
             grant execute on function it_worker_surface.f(integer, text) to public;
-            grant insert on it_worker_surface.by_table to public;
+            grant delete on it_worker_surface.by_table to public;
             grant select (b) on it_worker_surface.by_column to public;
             grant select on it_worker_surface.by_view to public;
+            grant select on it_worker_surface.by_matview to public;
             """
         )
         results = {r.name: r for r in await tool.run_checks(worker)}
@@ -95,6 +99,8 @@ async def test_anything_granted_to_public_fails_the_worker_surface_checks() -> N
             "it_worker_surface.f(integer,text), private.claim_job(text,integer)"
         ),
         "no privilege on other tables or views": (
-            "it_worker_surface.by_column, it_worker_surface.by_table, it_worker_surface.by_view"
+            "it_worker_surface.by_column, it_worker_surface.by_matview,"
+            " it_worker_surface.by_table, it_worker_surface.by_view"
         ),
+        "no CREATE on the database or any schema": "it_worker_surface",
     }

@@ -305,7 +305,7 @@ _WORKER_EXECUTABLE = (
     " order by 1"
 )
 # The whole surface, whatever PUBLIC grants on the hosted project (`sec` L-2): schemas the
-# role can use, except the system catalogs and this session's own temporary schemas. Three
+# role can use, except the system catalogs and this session's own temporary schemas. Four
 # plain literals that repeat the schema rule, so no SQL is ever assembled.
 _WORKER_SCHEMAS = """
 select n.nspname::text
@@ -359,6 +359,23 @@ where n.nspname not in ('pg_catalog', 'information_schema')
   )
 order by 1
 """
+# CREATE doesn't need USAGE, so it is asked of every schema (`sec` D-1).
+_WORKER_CREATE = """
+select 'the database'
+where pg_catalog.has_database_privilege(current_user, pg_catalog.current_database(), 'CREATE')
+union all
+select n.nspname::text
+from pg_catalog.pg_namespace n
+where n.nspname not in ('pg_catalog', 'information_schema')
+  and n.oid <> pg_catalog.pg_my_temp_schema()
+  and not exists (
+    select 1 from pg_catalog.pg_namespace t
+    where t.oid = pg_catalog.pg_my_temp_schema()
+      and n.nspname::text = pg_catalog.replace(t.nspname::text, 'pg_temp_', 'pg_toast_temp_')
+  )
+  and pg_catalog.has_schema_privilege(current_user, n.oid, 'CREATE')
+order by 1
+"""
 # (check, fixed query, exactly the names it must return)
 _WORKER_SURFACE: tuple[tuple[str, str, list[str]], ...] = (
     ("USAGE on schemas: exactly private, public", _WORKER_SCHEMAS, WORKER_SCHEMAS),
@@ -368,6 +385,7 @@ _WORKER_SURFACE: tuple[tuple[str, str, list[str]], ...] = (
         WORKER_EXECUTE,
     ),
     ("no privilege on other tables or views", _WORKER_OTHER_RELATIONS, []),
+    ("no CREATE on the database or any schema", _WORKER_CREATE, []),
 )
 
 
