@@ -4,6 +4,8 @@ The Supabase secret key bypasses storage RLS for every org and is the `service_r
 It may sit on the dev worker only, until pilot gate P4 closes. Under APP_ENV=prod, the
 worker and the API refuse to start when the environment has:
   - a SUPABASE_SECRET_KEY variable (even empty);
+  - a variable named JWT_SECRET or ..._JWT_SECRET (even empty): the legacy signing secret
+    can mint a service_role token, and its value has no shape to match;
   - `sb_secret_` anywhere in any value (a key inside a URL or a `Bearer` value counts);
   - a JWT anywhere in any value whose payload `role` is service_role or supabase_admin
     (legacy keys). The payload is only decoded, never verified; what doesn't parse is
@@ -31,6 +33,7 @@ log = structlog.get_logger(__name__)
 # A variable name and a key prefix, not secrets.
 SECRET_KEY_VARIABLE = "SUPABASE_SECRET_KEY"  # noqa: S105
 SECRET_KEY_MARKER = "sb_secret_"  # noqa: S105
+JWT_SECRET_NAME = re.compile(r"(^|_)JWT_SECRET$", re.IGNORECASE)
 ADMIN_ROLES = frozenset({"service_role", "supabase_admin"})
 # A Supabase key's payload is a few hundred characters; anything far larger isn't one.
 MAX_JWT_PAYLOAD_CHARS = 16_384
@@ -50,16 +53,16 @@ class StartupRefusedError(RuntimeError):
 
 
 def app_env_from_environ(environ: Mapping[str, str]) -> AppEnv:
-    """APP_ENV as Settings will read it (name case-insensitive); unknown values: LOCAL.
+    """The strictest APP_ENV among all spellings of the name; unset, empty or unknown: LOCAL.
 
-    An unknown value makes Settings refuse to start anyway, right after this scan.
+    Settings matches names case-insensitively, and on Linux `APP_ENV` and `app_env` can both
+    exist: whichever Settings picks, `prod` in any of them turns the scan on. Empty counts as
+    unset, as in Settings; an unknown value makes Settings refuse to start right after.
     """
-    for name, value in environ.items():
-        if name.upper() == "APP_ENV":
-            try:
-                return AppEnv(value.strip().lower())
-            except ValueError:
-                return AppEnv.LOCAL
+    values = {value.strip().lower() for name, value in environ.items() if name.upper() == "APP_ENV"}
+    for app_env in (AppEnv.PROD, AppEnv.DEV):
+        if app_env.value in values:
+            return app_env
     return AppEnv.LOCAL
 
 
@@ -90,7 +93,7 @@ def _has_admin_jwt(value: str) -> bool:
 
 
 def _is_admin_secret(name: str, value: str) -> bool:
-    if name.upper() == SECRET_KEY_VARIABLE:
+    if name.upper() == SECRET_KEY_VARIABLE or JWT_SECRET_NAME.search(name):
         return True
     if SECRET_KEY_MARKER in value.lower():
         return True

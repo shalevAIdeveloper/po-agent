@@ -316,6 +316,9 @@ class _WorkerConn:
         if "original_filename" in query:
             self._denied("original_filename_readable")
             return None
+        if "sender_email" in query:
+            self._denied("sender_email_readable")
+            return None
         table = query.removeprefix("select count(*) from public.")
         if table in ("jobs", "documents", "extractions", "llm_calls"):
             error = self.o.get(f"{table}_error")
@@ -344,7 +347,13 @@ class _WorkerConn:
                 {"rolname": name, "inherit_option": False, "set_option": True}
                 for name in self.o.get("memberships", [])
             ]
-        if "has_function_privilege" in query:
+        if query == tool._WORKER_SCHEMAS:
+            return [(name,) for name in self.o.get("schemas", ["private", "public"])]
+        if query == tool._WORKER_REACHABLE_FUNCTIONS:
+            return [(name,) for name in self.o.get("reachable", _WORKER_FUNCTIONS)]
+        if query == tool._WORKER_OTHER_RELATIONS:
+            return [(name,) for name in self.o.get("relations", [])]
+        if query == tool._WORKER_EXECUTABLE:
             return [(name,) for name in self.o.get("functions", _WORKER_FUNCTIONS)]
         raise AssertionError(f"unexpected query: {query}")
 
@@ -393,12 +402,16 @@ _WORKER_CHECKS = [
     "no access to organizations",
     "no access to memberships",
     "no access to documents.original_filename",
+    "no access to documents.sender_email",
     "org setting unset at login",
     "jobs: 0 rows without the org setting",
     "documents: 0 rows without the org setting",
     "extractions: 0 rows without the org setting",
     "llm_calls: 0 rows without the org setting",
     "EXECUTE in public/private: exactly private.claim_job (not called)",
+    "USAGE on schemas: exactly private, public",
+    "EXECUTE in every usable schema: exactly private.claim_job (not called)",
+    "no privilege on other tables or views",
     "cannot switch to authenticated",
     "role timeouts",
     "TEMP privilege (A4)",
@@ -450,6 +463,7 @@ async def test_the_worker_profile_never_calls_claim_job_or_sets_the_org() -> Non
         ({"organizations_readable": True}, "no access to organizations"),
         ({"memberships_readable": True}, "no access to memberships"),
         ({"original_filename_readable": True}, "no access to documents.original_filename"),
+        ({"sender_email_readable": True}, "no access to documents.sender_email"),
         ({"org_setting": "00000000-0000-0000-0000-000000000001"}, "org setting unset at login"),
         ({"jobs_rows": 1}, "jobs: 0 rows without the org setting"),
         ({"documents_rows": 2}, "documents: 0 rows without the org setting"),
@@ -464,6 +478,20 @@ async def test_the_worker_profile_never_calls_claim_job_or_sets_the_org() -> Non
             "EXECUTE in public/private: exactly private.claim_job (not called)",
         ),
         ({"functions": []}, "EXECUTE in public/private: exactly private.claim_job (not called)"),
+        (
+            {"schemas": ["extensions", "private", "public"]},
+            "USAGE on schemas: exactly private, public",
+        ),
+        ({"schemas": ["private"]}, "USAGE on schemas: exactly private, public"),
+        (
+            {"reachable": ["extensions.http_get(text)", *_WORKER_FUNCTIONS]},
+            "EXECUTE in every usable schema: exactly private.claim_job (not called)",
+        ),
+        (
+            {"reachable": []},
+            "EXECUTE in every usable schema: exactly private.claim_job (not called)",
+        ),
+        ({"relations": ["extensions.pg_stat_statements"]}, "no privilege on other tables or views"),
         ({"can_switch": True}, "cannot switch to authenticated"),
         ({"statement_timeout": "0"}, "role timeouts"),
     ],
@@ -472,6 +500,26 @@ async def test_each_worker_check_fails_on_its_own(overrides: dict[str, Any], fai
     results = await _worker_results(_WorkerConn(**overrides))
 
     assert {n for n, r in results.items() if r.status == "FAIL"} == {failing}
+
+
+async def test_the_surface_checks_name_the_unexpected_objects() -> None:
+    results = await _worker_results(
+        _WorkerConn(
+            schemas=["extensions", "private", "public"],
+            reachable=["extensions.http_get(text)", *_WORKER_FUNCTIONS],
+            relations=["extensions.pg_stat_statements"],
+        )
+    )
+
+    assert (
+        results["USAGE on schemas: exactly private, public"].detail == "extensions, private, public"
+    )
+    assert "extensions.http_get(text)" in (
+        results["EXECUTE in every usable schema: exactly private.claim_job (not called)"].detail
+    )
+    assert (
+        results["no privilege on other tables or views"].detail == "extensions.pg_stat_statements"
+    )
 
 
 async def test_the_worker_profile_reports_a_setting_value_by_presence_only() -> None:

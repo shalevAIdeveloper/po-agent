@@ -89,6 +89,24 @@ def test_every_offending_variable_is_named_sorted() -> None:
     assert names == ("A_VAR", "B_VAR", "SUPABASE_SECRET_KEY")
 
 
+@pytest.mark.parametrize(
+    "name", ["JWT_SECRET", "SUPABASE_JWT_SECRET", "supabase_jwt_secret", "GOTRUE_Jwt_Secret"]
+)
+@pytest.mark.parametrize("value", ["", "a-legacy-signing-value"])
+def test_a_jwt_signing_secret_variable_is_refused_by_name(name: str, value: str) -> None:
+    # The legacy signing secret can mint a service_role token; its value has no shape.
+    with pytest.raises(StartupRefusedError) as info:
+        refuse_admin_secrets({name: value}, AppEnv.PROD)
+    assert info.value.variables == (name,)
+    if value:
+        assert value not in str(info.value) + repr(info.value)
+
+
+@pytest.mark.parametrize("name", ["MYJWT_SECRET", "JWT_SECRET_NAME", "JWT_SECRETS", "JWT"])
+def test_names_that_only_resemble_a_jwt_secret_pass(name: str) -> None:
+    refuse_admin_secrets({name: "x"}, AppEnv.PROD)
+
+
 # ===== not refused =====
 @pytest.mark.parametrize(
     "value",
@@ -153,6 +171,14 @@ def test_no_op_outside_prod(app_env: AppEnv) -> None:
         ({"APP_ENV": "local"}, AppEnv.LOCAL),
         ({}, AppEnv.LOCAL),
         ({"APP_ENV": "staging"}, AppEnv.LOCAL),
+        # Empty counts as unset, as in Settings (env_ignore_empty).
+        ({"APP_ENV": ""}, AppEnv.LOCAL),
+        # Several spellings (possible on Linux): prod in any of them wins, in any order.
+        ({"APP_ENV": "dev", "app_env": "prod"}, AppEnv.PROD),
+        ({"app_env": "prod", "APP_ENV": "dev"}, AppEnv.PROD),
+        ({"APP_ENV": "", "App_Env": "prod"}, AppEnv.PROD),
+        ({"APP_ENV": "staging", "app_env": "prod"}, AppEnv.PROD),
+        ({"APP_ENV": "local", "app_env": "dev"}, AppEnv.DEV),
     ],
 )
 def test_app_env_from_environ(environ: dict[str, str], expected: AppEnv) -> None:

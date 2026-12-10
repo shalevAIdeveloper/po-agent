@@ -82,9 +82,10 @@ Migrations create `po_api` **without a password**, so it can't log in until you 
    Every line must be PASS:
    - login (over TLS), PG ≥ 16; login only, with no extra powers;
    - **member of no role**, and the switch to `authenticated` is refused;
-   - `organizations`, `memberships` and `documents.original_filename` → permission denied;
+   - `organizations`, `memberships`, `documents.original_filename` and `documents.sender_email` → permission denied;
    - the org setting is unset at login, and `jobs`, `documents`, `extractions`, `llm_calls` show 0 rows;
    - EXECUTE in `public` / `private` is exactly `private.claim_job`;
+   - the whole surface, hosted PUBLIC defaults included: USAGE on exactly `private` and `public`, no other function in any schema it can use, no privilege on any other table or view. A FAIL names the objects: stop and have them reviewed, don't widen the tool's list;
    - the 8 s / 15 s timeouts;
    - the local password `po_worker_local_only` is **rejected**.
 

@@ -15,11 +15,15 @@ po_api (the API, ADR 0003):
 po_worker (the worker, ADR 0013; plan Q-PR11-12):
   - logs in over TLS, on PostgreSQL >= 16, with the same "login only" attributes;
   - is a member of no role at all, and can't switch to `authenticated`;
-  - is refused `organizations`, `memberships` and documents.original_filename;
+  - is refused `organizations`, `memberships`, documents.original_filename and
+    documents.sender_email;
   - starts without the org setting, and then sees 0 rows in jobs, documents,
     extractions and llm_calls (org-scoped policies fail closed);
   - can EXECUTE exactly private.claim_job in public and private. It never calls it: on a
     hosted project that would sweep or claim real jobs;
+  - has nothing more through PUBLIC, whose hosted defaults may differ from the local stack
+    pgTAP checks: USAGE on exactly public and private, no other function in any schema it
+    can use, no privilege on any other table or view (catalog reads only);
   - carries the 8 s / 15 s role timeouts and rejects its local well-known password.
 
 Both report whether the role can create temp tables (A4, informational).
@@ -63,6 +67,7 @@ WORKER_TABLE_COUNTS = (
     ("llm_calls", "select count(*) from public.llm_calls"),
 )
 WORKER_EXECUTE = ["private.claim_job(text,integer)"]
+WORKER_SCHEMAS = ["private", "public"]
 LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 WEAK_SSLMODES = frozenset({"disable", "allow", "prefer"})
 CONNECT_TIMEOUT_SECONDS = 15.0
@@ -286,6 +291,10 @@ _WORKER_REFUSED = (
         "no access to documents.original_filename",
         "select d.original_filename from public.documents d where false",
     ),
+    (
+        "no access to documents.sender_email",
+        "select d.sender_email from public.documents d where false",
+    ),
 )
 _ORG_SETTING = "select nullif(pg_catalog.current_setting('po.worker_org_id', true), '')"
 _WORKER_EXECUTABLE = (
@@ -294,6 +303,71 @@ _WORKER_EXECUTABLE = (
     " where n.nspname in ('public', 'private')"
     " and pg_catalog.has_function_privilege(current_user, p.oid, 'EXECUTE')"
     " order by 1"
+)
+# The whole surface, whatever PUBLIC grants on the hosted project (`sec` L-2): schemas the
+# role can use, except the system catalogs and this session's own temporary schemas. Three
+# plain literals that repeat the schema rule, so no SQL is ever assembled.
+_WORKER_SCHEMAS = """
+select n.nspname::text
+from pg_catalog.pg_namespace n
+where n.nspname not in ('pg_catalog', 'information_schema')
+  and n.oid <> pg_catalog.pg_my_temp_schema()
+  and not exists (
+    select 1 from pg_catalog.pg_namespace t
+    where t.oid = pg_catalog.pg_my_temp_schema()
+      and n.nspname::text = pg_catalog.replace(t.nspname::text, 'pg_temp_', 'pg_toast_temp_')
+  )
+  and pg_catalog.has_schema_privilege(current_user, n.oid, 'USAGE')
+order by 1
+"""
+# Names built from the catalog, not regprocedure: that drops a schema on the search_path.
+_WORKER_REACHABLE_FUNCTIONS = """
+select n.nspname || '.' || p.proname || '('
+       || pg_catalog.replace(pg_catalog.oidvectortypes(p.proargtypes), ', ', ',') || ')'
+from pg_catalog.pg_proc p
+join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+where n.nspname not in ('pg_catalog', 'information_schema')
+  and n.oid <> pg_catalog.pg_my_temp_schema()
+  and not exists (
+    select 1 from pg_catalog.pg_namespace t
+    where t.oid = pg_catalog.pg_my_temp_schema()
+      and n.nspname::text = pg_catalog.replace(t.nspname::text, 'pg_temp_', 'pg_toast_temp_')
+  )
+  and pg_catalog.has_schema_privilege(current_user, n.oid, 'USAGE')
+  and pg_catalog.has_function_privilege(current_user, p.oid, 'EXECUTE')
+order by 1
+"""
+_WORKER_OTHER_RELATIONS = """
+select n.nspname || '.' || c.relname
+from pg_catalog.pg_class c
+join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+where n.nspname not in ('pg_catalog', 'information_schema')
+  and n.oid <> pg_catalog.pg_my_temp_schema()
+  and not exists (
+    select 1 from pg_catalog.pg_namespace t
+    where t.oid = pg_catalog.pg_my_temp_schema()
+      and n.nspname::text = pg_catalog.replace(t.nspname::text, 'pg_temp_', 'pg_toast_temp_')
+  )
+  and pg_catalog.has_schema_privilege(current_user, n.oid, 'USAGE')
+  and c.relkind in ('r', 'p', 'v', 'm', 'f')
+  and not (n.nspname = 'public' and c.relname in ('jobs', 'documents', 'extractions', 'llm_calls'))
+  and (
+    pg_catalog.has_table_privilege(
+      current_user, c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+    or pg_catalog.has_any_column_privilege(
+      current_user, c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')
+  )
+order by 1
+"""
+# (check, fixed query, exactly the names it must return)
+_WORKER_SURFACE: tuple[tuple[str, str, list[str]], ...] = (
+    ("USAGE on schemas: exactly private, public", _WORKER_SCHEMAS, WORKER_SCHEMAS),
+    (
+        "EXECUTE in every usable schema: exactly private.claim_job (not called)",
+        _WORKER_REACHABLE_FUNCTIONS,
+        WORKER_EXECUTE,
+    ),
+    ("no privilege on other tables or views", _WORKER_OTHER_RELATIONS, []),
 )
 
 
@@ -339,6 +413,11 @@ async def _worker_checks(conn: Any) -> list[Result]:
             ", ".join(executable) or "none",
         )
     )
+    for name, query, expected in _WORKER_SURFACE:
+        found = [row[0] for row in await conn.fetch(query)]
+        results.append(
+            Result(name, "PASS" if found == expected else "FAIL", ", ".join(found) or "none")
+        )
 
     try:
         async with conn.transaction():

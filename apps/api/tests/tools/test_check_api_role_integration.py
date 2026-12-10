@@ -1,8 +1,10 @@
 """check_api_role against the local stack's po_api and po_worker.
 
-INTEGRATION_API_DATABASE_URL and INTEGRATION_WORKER_DATABASE_URL (ci.yml `db` job).
+INTEGRATION_API_DATABASE_URL and INTEGRATION_WORKER_DATABASE_URL (ci.yml `db` job);
+INTEGRATION_DATABASE_URL (postgres) only to add and drop the PUBLIC grants of one test.
 """
 
+import asyncpg
 import pytest
 
 from tests.integration_support import require_env
@@ -43,14 +45,56 @@ async def test_local_po_worker_passes_every_check_of_its_profile() -> None:
         "no access to organizations": "PASS",
         "no access to memberships": "PASS",
         "no access to documents.original_filename": "PASS",
+        "no access to documents.sender_email": "PASS",
         "org setting unset at login": "PASS",
         "jobs: 0 rows without the org setting": "PASS",
         "documents: 0 rows without the org setting": "PASS",
         "extractions: 0 rows without the org setting": "PASS",
         "llm_calls: 0 rows without the org setting": "PASS",
         "EXECUTE in public/private: exactly private.claim_job (not called)": "PASS",
+        "USAGE on schemas: exactly private, public": "PASS",
+        "EXECUTE in every usable schema: exactly private.claim_job (not called)": "PASS",
+        "no privilege on other tables or views": "PASS",
         "cannot switch to authenticated": "PASS",
         "role timeouts": "PASS",
         "TEMP privilege (A4)": "INFO",
         "local password rejected": "SKIP",
+    }
+
+
+async def test_anything_granted_to_public_fails_the_worker_surface_checks() -> None:
+    """The three catalog queries really see a PUBLIC grant (hosted defaults may have one)."""
+    worker = tool.parse_target(require_env("INTEGRATION_WORKER_DATABASE_URL"), role="po_worker")
+    admin = await asyncpg.connect(require_env("INTEGRATION_DATABASE_URL"))
+    try:
+        await admin.execute(
+            """
+            drop schema if exists it_worker_surface cascade;
+            create schema it_worker_surface;
+            create table it_worker_surface.by_table (a integer);
+            create table it_worker_surface.by_column (a integer, b integer);
+            create table it_worker_surface.ungranted (a integer);
+            create view it_worker_surface.by_view as select 1 as a;
+            create function it_worker_surface.f(integer, text) returns integer
+              language sql as 'select 1';
+            grant usage on schema it_worker_surface to public;
+            grant execute on function it_worker_surface.f(integer, text) to public;
+            grant insert on it_worker_surface.by_table to public;
+            grant select (b) on it_worker_surface.by_column to public;
+            grant select on it_worker_surface.by_view to public;
+            """
+        )
+        results = {r.name: r for r in await tool.run_checks(worker)}
+    finally:
+        await admin.execute("drop schema if exists it_worker_surface cascade")
+        await admin.close()
+
+    assert {name: r.detail for name, r in results.items() if r.status == "FAIL"} == {
+        "USAGE on schemas: exactly private, public": "it_worker_surface, private, public",
+        "EXECUTE in every usable schema: exactly private.claim_job (not called)": (
+            "it_worker_surface.f(integer,text), private.claim_job(text,integer)"
+        ),
+        "no privilege on other tables or views": (
+            "it_worker_surface.by_column, it_worker_surface.by_table, it_worker_surface.by_view"
+        ),
     }

@@ -7,8 +7,11 @@ Dockerfile service's start command in exec form, so `python -m app.worker` shoul
 worker checks it at startup, on Linux and only when deployed:
   - it always logs `worker.process` with its pid and its parent's name (no environment);
   - a shell parent (sh, dash, bash, ash), or a parent it can't name, is refused:
-    `worker.not_exec` (pid, ppid, parent) and exit EXIT_NOT_EXEC (fail closed, Q-PR11-7).
-PPID 0 or any other parent passes.
+    `worker.not_exec` (pid, ppid, parent, reason) and exit EXIT_NOT_EXEC (fail closed,
+    Q-PR11-7; `sec`).
+PPID 0 or any other parent passes. A parent may exit between the two reads, so an unreadable
+one is read once more, PPID included. The new parent gets the same rule: PPID 1 is no free
+pass, because PID 1 can itself be a shell.
 """
 
 import sys
@@ -64,15 +67,22 @@ def check_exec(
     deployed: bool | None = None,
     read: Callable[[], ProcessInfo] = read_process_info,
 ) -> None:
-    """Exits with EXIT_NOT_EXEC under a shell parent (Linux, deployed); else returns."""
+    """Exits with EXIT_NOT_EXEC under a shell or unreadable parent (Linux, deployed)."""
     platform = sys.platform if platform is None else platform
     deployed = is_deployed() if deployed is None else deployed
     if platform != "linux" or not deployed:
         return
     info = read()
+    if info.ppid != 0 and info.parent is None:
+        info = read()
     log.info("worker.process", pid=info.pid, parent=info.parent)
     if info.ppid == 0:
         return
-    if info.parent is None or info.parent in SHELLS:
-        log.error("worker.not_exec", pid=info.pid, ppid=info.ppid, parent=info.parent)
-        raise SystemExit(EXIT_NOT_EXEC)
+    if info.parent is None:
+        reason = "parent_unreadable"
+    elif info.parent in SHELLS:
+        reason = "shell_parent"
+    else:
+        return
+    log.error("worker.not_exec", pid=info.pid, ppid=info.ppid, parent=info.parent, reason=reason)
+    raise SystemExit(EXIT_NOT_EXEC)
