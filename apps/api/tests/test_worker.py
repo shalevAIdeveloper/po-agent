@@ -62,6 +62,9 @@ async def test_failing_tick_does_not_kill_worker() -> None:
     assert lines[1]["error"] == "RuntimeError"
     assert "exception" not in lines[1]
     assert "exc_info" not in lines[1]
+    # log.exception would add the sanitised traceback (exc_type, exc_frames): not wanted either.
+    assert "exc_type" not in lines[1]
+    assert "exc_frames" not in lines[1]
     assert "ACME" not in stream.getvalue()
 
 

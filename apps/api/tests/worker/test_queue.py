@@ -166,6 +166,18 @@ def test_only_configuration_and_deferred_give_the_attempt_back() -> None:
     }
 
 
+def test_requeue_times_are_15_minutes_and_the_next_utc_midnight() -> None:
+    # The DB clock decides both (ADR 0013); the midnight is UTC whatever the session's
+    # TimeZone, so a non-UTC po_worker setting can't move it.
+    configuration = queue._JOB_REQUEUE_CONFIGURATION.text
+    deferred = queue._JOB_REQUEUE_DEFERRED.text
+    assert " run_after = pg_catalog.now() + interval '15 minutes'," in configuration
+    assert (
+        " run_after = (pg_catalog.date_trunc('day', pg_catalog.now() at time zone 'UTC')"
+        " + interval '1 day') at time zone 'UTC',"
+    ) in deferred
+
+
 def test_max_requeues_is_the_migrations_check() -> None:
     sql = (MIGRATIONS / "20261213092651_jobs_attempts_guard.sql").read_text(encoding="utf-8")
 
@@ -471,6 +483,25 @@ async def test_fenced_at_start_stops_the_run_without_a_write(world: TickWorld) -
 
     assert await _tick(step)() is True
     assert [c[0] for c in world.calls] == ["claim", "start"]
+
+
+@pytest.mark.parametrize("code", [None, "llm_auth"], ids=["succeed", "finish"])
+async def test_fenced_at_the_final_write_ends_the_tick_quietly(
+    world: TickWorld, code: str | None
+) -> None:
+    stream = io.StringIO()
+    configure_logging(stream=stream)
+    world.finish_error = FencedError()
+
+    async def step(*_: Any) -> Outcome:
+        return Outcome(code=code)
+
+    assert await _tick(step)() is True
+    assert [c[0] for c in world.calls][-1] == ("succeed" if code is None else "finish")
+    # The fence already logged `worker.fenced`; the tick adds nothing (no tick_failed).
+    assert stream.getvalue() == "" or all(
+        "error" not in json.loads(line) for line in stream.getvalue().splitlines()
+    )
 
 
 async def test_a_failed_final_write_is_logged_by_class_and_left_to_the_lease(
