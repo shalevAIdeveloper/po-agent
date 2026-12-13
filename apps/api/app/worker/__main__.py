@@ -59,6 +59,7 @@ async def _main() -> None:
             # The kill switch: no engine is ever created (ADR 0013).
             log.info("worker.disabled")
             await stop.wait()
+            log.info("worker.stopped", ticks=0)
             return
         await _run_queue(settings, stop)
     finally:

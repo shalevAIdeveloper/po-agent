@@ -274,7 +274,7 @@ def test_disabled_opens_no_connection_and_waits_for_stop(monkeypatch: pytest.Mon
     recorder.entry.main()
 
     assert recorder.calls == ["scan", "settings", "logging", "exec", "dispose"]
-    assert [e["event"] for e in _events(stream)] == ["worker.disabled"]
+    assert [e["event"] for e in _events(stream)] == ["worker.disabled", "worker.stopped"]
 
 
 def test_disabled_idles_until_stop(monkeypatch: pytest.MonkeyPatch) -> None:
