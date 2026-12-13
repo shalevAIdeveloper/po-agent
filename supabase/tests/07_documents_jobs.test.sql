@@ -97,8 +97,9 @@ select results_eq(
      ('locked_at', 'timestamp with time zone', 'YES'), ('locked_by', 'text', 'YES'),
      ('lock_token', 'uuid', 'YES'), ('last_error', 'text', 'YES'),
      ('created_at', 'timestamp with time zone', 'NO'),
-     ('updated_at', 'timestamp with time zone', 'NO') $$,
-  'jobs has exactly ADR 0014''s columns (no payload, sec L8)'
+     ('updated_at', 'timestamp with time zone', 'NO'),
+     ('requeues', 'integer', 'NO') $$,
+  'jobs has exactly ADR 0014''s columns plus requeues (M1 PR 12; no payload, sec L8)'
 );
 select results_eq(
   $$ select c.conrelid::regclass::text collate "default",
@@ -545,8 +546,8 @@ select throws_ok(
   '42501', 'status change not allowed for this role', 'po_worker: last_error lease_expired is refused without a status change (Q-PR10-9)'
 );
 select lives_ok(
-  $$ update public.jobs set attempts = 1 where id = 'feed0000-0000-4000-8000-0000000b0707' $$,
-  'po_worker: a column other than status/last_error passes the guard'
+  $$ update public.jobs set run_after = now() where id = 'feed0000-0000-4000-8000-0000000b0707' $$,
+  'po_worker: a column other than status/last_error passes the guard (attempts: 17, M1 PR 12)'
 );
 select throws_ok(
   $$ update public.jobs set last_error = 'upload_mismatch' where id = 'feed0000-0000-4000-8000-0000000b0707' $$,

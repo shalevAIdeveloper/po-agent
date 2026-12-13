@@ -1,6 +1,7 @@
 -- M1 PR 10 function hardening (ADR 0014 "Hardening of both functions", "pgTAP pins the
 -- owner"): the definer functions and the seven trigger functions, table-driven.
 -- PR 11 adds private.claim_job (ADR 0013), EXECUTE for po_worker only.
+-- PR 12 adds the trigger function private.jobs_attempts_guard (M1-ATTEMPTS), EXECUTE for nobody.
 -- Fixture convention (ADR 0005): feed0000- ids, pgtap- slugs, @pgtap.test emails.
 begin;
 create extension if not exists pgtap with schema extensions;
@@ -16,6 +17,7 @@ insert into pgtap_m1_functions (sig, definer) values
   ('private.claim_job(text,integer)', true),
   ('private.documents_status_guard()', false),
   ('private.jobs_status_guard()', false),
+  ('private.jobs_attempts_guard()', false),
   ('private.extractions_status_guard()', false),
   ('private.documents_insert_guard()', false),
   ('private.jobs_insert_guard()', false),
@@ -25,7 +27,7 @@ insert into pgtap_m1_functions (sig, definer) values
 -- to_regprocedure gives null for a missing function, so a missing one fails every check below.
 select is_empty(
   $$ select sig from pgtap_m1_functions where to_regprocedure(sig) is null $$,
-  'all twelve M1 functions exist'
+  'all thirteen M1 functions exist'
 );
 
 -- ===== signatures (ADR 0014) =====
@@ -135,6 +137,7 @@ select results_eq(
      ('private.documents_status_guard()', array['postgres']),
      ('private.extractions_insert_guard()', array['postgres']),
      ('private.extractions_status_guard()', array['postgres']),
+     ('private.jobs_attempts_guard()', array['postgres']),
      ('private.jobs_insert_guard()', array['postgres']),
      ('private.jobs_status_guard()', array['postgres']),
      ('private.llm_calls_insert_guard()', array['postgres']),

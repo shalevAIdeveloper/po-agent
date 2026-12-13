@@ -46,9 +46,9 @@ create temporary table pgtap_worker_grants (tbl text, priv text, col text) on co
 insert into pgtap_worker_grants (tbl, priv, col)
 select 'jobs', 'SELECT', c from unnest(array[
   'id', 'org_id', 'document_id', 'type', 'status', 'attempts', 'max_attempts', 'run_after',
-  'locked_at', 'locked_by', 'lock_token', 'last_error']) as c
+  'locked_at', 'locked_by', 'lock_token', 'last_error', 'requeues']) as c
 union all
-select 'jobs', 'UPDATE', c from unnest(array['status', 'attempts', 'run_after', 'last_error', 'updated_at']) as c
+select 'jobs', 'UPDATE', c from unnest(array['status', 'attempts', 'requeues', 'run_after', 'last_error', 'updated_at']) as c
 union all
 select 'documents', 'SELECT', c from unnest(array[
   'id', 'org_id', 'source', 'storage_path', 'mime', 'sha256', 'size_bytes', 'page_count',
