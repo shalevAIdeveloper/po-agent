@@ -288,3 +288,87 @@ def test_database_tls_is_off_locally() -> None:
 def test_poll_interval_must_be_positive() -> None:
     with pytest.raises(ValidationError):
         Settings(_env_file=None, worker_poll_interval_seconds=0)
+
+
+# ===== worker: kill switch and lease (ADR 0013, M1 PR 12) =====
+def test_extraction_is_off_and_the_lease_is_25_minutes_by_default() -> None:
+    settings = Settings(_env_file=None)
+
+    assert settings.extraction_enabled is False
+    assert settings.worker_lease_seconds == 1500
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("false", False),
+        ("False", False),
+        ("0", False),
+        ("no", False),
+        ("off", False),
+        ("", False),  # env_ignore_empty: the default
+        ("true", True),
+        ("1", True),
+        ("yes", True),
+        ("on", True),
+    ],
+)
+def test_extraction_enabled_reads_booleans(
+    monkeypatch: pytest.MonkeyPatch, value: str, expected: bool
+) -> None:
+    monkeypatch.setenv("EXTRACTION_ENABLED", value)
+
+    assert Settings(_env_file=None).extraction_enabled is expected
+
+
+def test_extraction_enabled_refuses_a_non_boolean_without_echoing_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("EXTRACTION_ENABLED", "flase-canary")
+
+    with pytest.raises(ValidationError, match="extraction_enabled") as excinfo:
+        Settings(_env_file=None)
+
+    assert "canary" not in str(excinfo.value)
+
+
+def test_the_lease_floor_is_adr_0013s_formula() -> None:
+    # PARSE_TIMEOUT_SECONDS + 15 + 2 x (LLM_TIMEOUT_SECONDS + 60) + 60
+    assert config.PARSE_TIMEOUT_SECONDS == 60
+    assert config.worker_lease_floor(600) == 60 + 15 + 2 * (600 + 60) + 60 == 1455
+    assert config.worker_lease_floor(900) == 2055
+
+
+@pytest.mark.parametrize("lease", [1500, 7200])
+def test_the_lease_accepts_claim_jobs_bounds(lease: int) -> None:
+    assert Settings(_env_file=None, worker_lease_seconds=lease).worker_lease_seconds == lease
+
+
+@pytest.mark.parametrize("lease", [1499, 7201, 0, -1])
+def test_the_lease_refuses_what_claim_job_would_clamp(lease: int) -> None:
+    with pytest.raises(ValidationError, match="WORKER_LEASE_SECONDS must be between 1500 and 7200"):
+        Settings(_env_file=None, worker_lease_seconds=lease)
+
+
+def test_the_lease_must_cover_one_full_run() -> None:
+    # LLM_TIMEOUT_SECONDS 900: the floor is 2055, above claim_job's minimum.
+    with pytest.raises(ValidationError, match="WORKER_LEASE_SECONDS must be at least 2055"):
+        Settings(_env_file=None, llm_timeout_seconds=900, worker_lease_seconds=2054)
+
+    assert (
+        Settings(
+            _env_file=None, llm_timeout_seconds=900, worker_lease_seconds=2055
+        ).worker_lease_seconds
+        == 2055
+    )
+
+
+def test_a_bad_lease_from_the_environment_is_named_not_echoed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("WORKER_LEASE_SECONDS", "123456789")
+
+    with pytest.raises(ValidationError, match="WORKER_LEASE_SECONDS") as excinfo:
+        Settings(_env_file=None)
+
+    assert "123456789" not in str(excinfo.value)

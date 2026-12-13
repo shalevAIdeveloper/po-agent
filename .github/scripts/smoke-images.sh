@@ -97,15 +97,18 @@ curl -s -o /dev/null "http://127.0.0.1:18080/me?token_hash=SECRET-QUERY"
 wait_log po-smoke-api '"path": "/me"' || fail "no request log"
 docker logs po-smoke-api 2>&1 | grep -E "$LEAK|SECRET-QUERY" && fail "secret in api logs"
 
-echo "--- worker: starts, stops cleanly on SIGTERM"
+echo "--- worker: starts with extraction off (the default), stops cleanly on SIGTERM"
 docker run -d --name po-smoke-worker "${CLOUD_ENV[@]}" "$API_IMAGE" python -m app.worker >/dev/null
 # Stop only once it runs (signal handlers installed), and give the log driver a moment
 # to flush after the stop: a fixed sleep + one read was flaky (0.5c `qa`).
-wait_log po-smoke-worker '"worker.started"' || fail "no worker.started"
+# EXTRACTION_ENABLED is unset, so the kill switch holds (M1 PR 12): `worker.disabled`, no
+# DB connection (the smoke has no database), never the queue loop.
+wait_log po-smoke-worker '"worker.disabled"' || fail "no worker.disabled"
 docker stop -t 10 po-smoke-worker >/dev/null
 test "$(docker inspect -f '{{.State.ExitCode}}' po-smoke-worker)" = 0 || fail "worker exit code"
 wait_log po-smoke-worker '"worker.stopped"' || fail "no worker.stopped"
 docker logs po-smoke-worker 2>&1 | grep -q "$LEAK" && fail "secret in worker logs"
+docker logs po-smoke-worker 2>&1 | grep -q '"worker.started"' && fail "queue loop ran with extraction off"
 # Started like Railway starts it (exec form, no shell): PID 1, and the exec check passes
 # (ADR 0012, plan D6; PO_DEPLOYED=1 comes from the image).
 docker logs po-smoke-worker 2>&1 | grep '"worker.process"' | grep -q '"pid": 1[,}]' \
@@ -121,7 +124,7 @@ code=$?
 set -e
 test "$code" = 3 || fail "worker under a shell exited $code, expected 3"
 grep -q '"worker.not_exec"' /tmp/worker-shell.log || fail "no worker.not_exec"
-grep -q '"worker.started"' /tmp/worker-shell.log && fail "worker started under a shell"
+grep -qE '"worker\.(started|disabled)"' /tmp/worker-shell.log && fail "worker started under a shell"
 grep -q "$LEAK" /tmp/worker-shell.log && fail "secret in worker logs (shell parent)"
 
 # P4 (ADR 0013, plan D5): with APP_ENV=prod, an admin Supabase key in the environment stops
@@ -153,7 +156,7 @@ expect_refused_start() { # name log expected_exit_code("" = any non-zero) -- doc
 echo "--- worker: APP_ENV=prod refuses SUPABASE_SECRET_KEY (exit 2), names only"
 # Exec form, as on Railway (no shell parent): the refusal, not the exec check, stops it.
 expect_refused_start worker /tmp/worker-p4.log 2 -- "${PROD_ENV[@]}" "$API_IMAGE" python -m app.worker
-grep -q '"worker.started"' /tmp/worker-p4.log && fail "worker started despite the refusal"
+grep -qE '"worker\.(started|disabled)"' /tmp/worker-p4.log && fail "worker started despite the refusal"
 
 echo "--- api: APP_ENV=prod refuses SUPABASE_SECRET_KEY, names only"
 expect_refused_start api /tmp/api-p4.log "" -- "${PROD_ENV[@]}" "$API_IMAGE"

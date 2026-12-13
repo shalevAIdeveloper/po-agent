@@ -2,9 +2,11 @@ import asyncio
 import io
 import json
 import os
+import re
 from collections.abc import Mapping
 
 import pytest
+from pydantic import SecretStr
 
 from app.config import AppEnv, Settings
 from app.logging import configure_logging
@@ -56,8 +58,52 @@ async def test_failing_tick_does_not_kill_worker() -> None:
         "worker.tick_failed",
         "worker.stopped",
     ]
-    assert lines[1]["exc_type"] == "builtins.RuntimeError"
+    # The class name only, no traceback: it can carry document text (Q-PR12-7).
+    assert lines[1]["error"] == "RuntimeError"
+    assert "exception" not in lines[1]
+    assert "exc_info" not in lines[1]
+    # log.exception would add the sanitised traceback (exc_type, exc_frames): not wanted either.
+    assert "exc_type" not in lines[1]
+    assert "exc_frames" not in lines[1]
     assert "ACME" not in stream.getvalue()
+
+
+async def test_a_busy_tick_looks_for_the_next_job_without_waiting() -> None:
+    stop = asyncio.Event()
+    calls = 0
+
+    async def tick() -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            stop.set()
+        return True
+
+    # A 60 s poll interval would time out if a busy tick still waited.
+    ticks = await asyncio.wait_for(run_worker(stop, tick=tick, poll_interval=60), timeout=2)
+
+    assert ticks == 3
+
+
+async def test_ticks_never_overlap() -> None:
+    # One job at a time per process (ADR 0013, M1-PARSE-LOAD).
+    stop = asyncio.Event()
+    running = peak = calls = 0
+
+    async def tick() -> bool:
+        nonlocal running, peak, calls
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(0.01)
+        running -= 1
+        calls += 1
+        if calls == 5:
+            stop.set()
+        return True
+
+    await run_worker(stop, tick=tick, poll_interval=0.01)
+
+    assert peak == 1
 
 
 async def test_stop_interrupts_poll_wait() -> None:
@@ -72,11 +118,19 @@ async def test_stop_interrupts_poll_wait() -> None:
 
 # ===== entry point: the P4 scan, then the exec check, then the loop (plan D5, D6) =====
 class _Recorder:
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, enabled: bool = True) -> None:
         from app.worker import __main__ as entry
 
         self.calls: list[str] = []
         self.entry = entry
+        self.enabled = enabled
+        self.url = "postgresql://po_worker:pw@127.0.0.1:54322/postgres"
+        self.session_is_worker = True
+        self.login_error: BaseException | None = None
+        monkeypatch.setattr(entry, "get_engine", self._engine)
+        monkeypatch.setattr(entry, "db_user_is_worker", self._db_user)
+        monkeypatch.setattr(entry, "STEPS", {"extract_document": self._step})
+        monkeypatch.setattr(entry, "make_queue_tick", self._make_tick)
         monkeypatch.setattr(entry, "enforce_no_admin_secrets", self._scan)
         monkeypatch.setattr(entry, "get_settings", self._settings)
         monkeypatch.setattr(entry, "configure_logging", lambda _level: self.calls.append("logging"))
@@ -91,9 +145,33 @@ class _Recorder:
 
     def _settings(self) -> Settings:
         self.calls.append("settings")
-        return Settings(_env_file=None, app_env=AppEnv.LOCAL)
+        return Settings(
+            _env_file=None,
+            app_env=AppEnv.LOCAL,
+            extraction_enabled=self.enabled,
+            database_url=SecretStr(self.url),
+        )
 
-    async def _run(self, _stop: asyncio.Event, *, poll_interval: float) -> int:
+    def _engine(self) -> object:
+        self.calls.append("engine")
+        return object()
+
+    async def _db_user(self, _engine: object) -> bool:
+        self.calls.append("identity")
+        if self.login_error is not None:
+            raise self.login_error
+        return self.session_is_worker
+
+    async def _step(self, _engine: object, _claim: object) -> object:
+        raise AssertionError("no step runs in these tests")
+
+    def _make_tick(self, _engine: object, worker: str, lease: int, steps: object) -> object:
+        self.calls.append("tick")
+        assert re.fullmatch(r"[a-z0-9-]{1,64}", worker)
+        assert lease == 1500
+        return lambda: None
+
+    async def _run(self, _stop: asyncio.Event, *, tick: object, poll_interval: float) -> int:
         self.calls.append("run")
         return 0
 
@@ -106,7 +184,17 @@ def test_main_scans_first_then_checks_exec_then_runs(monkeypatch: pytest.MonkeyP
 
     recorder.entry.main()
 
-    assert recorder.calls == ["scan", "settings", "logging", "exec", "run", "dispose"]
+    assert recorder.calls == [
+        "scan",
+        "settings",
+        "logging",
+        "exec",
+        "engine",
+        "identity",
+        "tick",
+        "run",
+        "dispose",
+    ]
 
 
 def test_a_refused_scan_exits_before_settings_with_names_only(
@@ -152,3 +240,143 @@ def test_a_failed_exec_check_stops_before_the_loop(monkeypatch: pytest.MonkeyPat
 
     assert exited.value.code == 3
     assert recorder.calls == ["scan", "settings", "logging", "exec", "dispose"]
+
+
+# ===== kill switch and identity (PR 12 plan D5, Q-PR12-4/5) =====
+def _log_stream() -> io.StringIO:
+    stream = io.StringIO()
+    configure_logging(stream=stream)
+    return stream
+
+
+def _events(stream: io.StringIO) -> list[dict[str, object]]:
+    return [json.loads(line) for line in stream.getvalue().splitlines()]
+
+
+def test_disabled_opens_no_connection_and_waits_for_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncpg
+    from sqlalchemy.ext import asyncio as sa_asyncio
+
+    from app import db
+
+    recorder = _Recorder(monkeypatch, enabled=False)
+
+    def no_database(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("the kill switch must not touch the database")
+
+    monkeypatch.setattr(recorder.entry, "get_engine", no_database)
+    monkeypatch.setattr(db, "create_async_engine", no_database)
+    monkeypatch.setattr(sa_asyncio, "create_async_engine", no_database)
+    monkeypatch.setattr(asyncpg, "connect", no_database)
+    monkeypatch.setattr(recorder.entry, "install_stop_handlers", lambda stop: stop.set())
+    stream = _log_stream()
+
+    recorder.entry.main()
+
+    assert recorder.calls == ["scan", "settings", "logging", "exec", "dispose"]
+    assert [e["event"] for e in _events(stream)] == ["worker.disabled", "worker.stopped"]
+
+
+def test_disabled_idles_until_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorder = _Recorder(monkeypatch, enabled=False)
+    stopped: list[asyncio.Event] = []
+
+    def later(stop: asyncio.Event) -> None:
+        stopped.append(stop)
+        asyncio.get_running_loop().call_later(0.05, stop.set)
+
+    monkeypatch.setattr(recorder.entry, "install_stop_handlers", later)
+
+    recorder.entry.main()
+
+    assert stopped and stopped[0].is_set()
+    assert "run" not in recorder.calls
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql://po_api:pw-canary@127.0.0.1:54322/postgres",
+        "postgresql://postgres:pw-canary@127.0.0.1:54322/postgres",
+        "postgresql://po_worker_x:pw-canary@127.0.0.1:54322/postgres",
+    ],
+)
+def test_a_url_user_other_than_po_worker_exits_4_before_connecting(
+    monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    recorder = _Recorder(monkeypatch)
+    recorder.url = url
+    stream = _log_stream()
+
+    with pytest.raises(SystemExit) as exited:
+        recorder.entry.main()
+
+    assert exited.value.code == recorder.entry.EXIT_WRONG_DB_USER == 4
+    assert recorder.calls == ["scan", "settings", "logging", "exec", "dispose"]
+    events = _events(stream)
+    assert [(e["event"], e["check"]) for e in events] == [("worker.wrong_db_user", "url")]
+    assert "canary" not in stream.getvalue()
+    assert "po_api" not in stream.getvalue()
+
+
+def test_a_session_that_is_not_po_worker_exits_4(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorder = _Recorder(monkeypatch)
+    recorder.session_is_worker = False
+    stream = _log_stream()
+
+    with pytest.raises(SystemExit) as exited:
+        recorder.entry.main()
+
+    assert exited.value.code == 4
+    assert recorder.calls == [
+        "scan",
+        "settings",
+        "logging",
+        "exec",
+        "engine",
+        "identity",
+        "dispose",
+    ]
+    assert [(e["event"], e["check"]) for e in _events(stream)] == [
+        ("worker.wrong_db_user", "session")
+    ]
+
+
+def test_no_registered_step_exits_5_before_any_claim(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorder = _Recorder(monkeypatch)
+    monkeypatch.setattr(recorder.entry, "STEPS", {})
+    stream = _log_stream()
+
+    with pytest.raises(SystemExit) as exited:
+        recorder.entry.main()
+
+    assert exited.value.code == recorder.entry.EXIT_NO_STEP == 5
+    assert "tick" not in recorder.calls
+    assert [e["event"] for e in _events(stream)] == ["worker.no_step"]
+
+
+def test_no_step_is_registered_until_pr_14() -> None:
+    from app.worker.steps import STEPS
+
+    assert dict(STEPS) == {}
+
+
+def test_a_failed_login_exits_6_with_the_class_name_only(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # `sec` PR 12 L-1: the driver's message names the role and the host.
+    recorder = _Recorder(monkeypatch)
+    recorder.login_error = OSError('password authentication failed for user "po_worker.canaryref"')
+    stream = _log_stream()
+
+    with pytest.raises(SystemExit) as exited:
+        recorder.entry.main()
+
+    assert exited.value.code == recorder.entry.EXIT_DB_UNREACHABLE == 6
+    assert exited.value.__cause__ is None
+    assert exited.value.__suppress_context__
+    assert [(e["event"], e["error"]) for e in _events(stream)] == [
+        ("worker.db_unreachable", "OSError")
+    ]
+    out, err = capsys.readouterr()
+    assert "canaryref" not in stream.getvalue() + out + err

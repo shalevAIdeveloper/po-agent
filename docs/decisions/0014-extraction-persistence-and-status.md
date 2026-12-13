@@ -260,3 +260,7 @@ Owner decisions Q-PR10-1…19 (`docs/plans/m1-pr10.md`) and the owner's choices 
 - A failed document can't be fixed by uploading the same file again. An operator can re-run it (audited) until M3-RERUN gives members a way. That is the price of Q10's "no second charge".
 - `parse.v1.json` is document content in Storage. It follows the original's access rules and retention (SPEC §10, M7).
 - Orders, retention and audit rows are not created by M1 (M2, M7, M5).
+
+### PR 12 addition (2026-12-13)
+- **A fourth guard, on `jobs.attempts` and the new `jobs.requeues`** (M1-ATTEMPTS, ADR 0013 "PR 12 as built"): as `po_worker` only `attempts − 1` with `requeues + 1` and `running → queued`; `postgres` unrestricted; any other role `42501` "attempts change not allowed for this role". `jobs_insert_guard` also requires `requeues = 0`. A 21st requeue is `23514` (`jobs_requeues_range`).
+- **New worker code `requeue_limit_reached`** (final): job and document `failed` when a configuration or deferred outcome finds `requeues = 20`.

@@ -14,6 +14,8 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 
+from app.extraction.inputs.limits import PARSE_TIMEOUT_SECONDS
+
 
 class AppEnv(StrEnum):
     LOCAL = "local"
@@ -86,6 +88,26 @@ def reads_env_files() -> bool:
     return os.environ.get("APP_ENV", AppEnv.LOCAL).strip().lower() == AppEnv.LOCAL
 
 
+# claim_job clamps the lease to these bounds (supabase/migrations/*_claim_job.sql).
+LEASE_MIN_SECONDS = 1500
+LEASE_MAX_SECONDS = 7200
+# The parse child's CPU backstop over its timeout (ADR 0012), and each LLM call's slack over
+# LLM_TIMEOUT_SECONDS (ADR 0011).
+PARSE_BACKSTOP_SECONDS = 15
+LLM_CALL_SLACK_SECONDS = 60
+LEASE_MARGIN_SECONDS = 60
+
+
+def worker_lease_floor(llm_timeout_seconds: float) -> float:
+    """The shortest lease that covers one run (ADR 0013): parse + 2 LLM calls + margin."""
+    return (
+        PARSE_TIMEOUT_SECONDS
+        + PARSE_BACKSTOP_SECONDS
+        + 2 * (llm_timeout_seconds + LLM_CALL_SLACK_SECONDS)
+        + LEASE_MARGIN_SECONDS
+    )
+
+
 def expected_reply_seconds(max_output_tokens: int) -> float:
     """The anthropic SDK's own estimate of how long a non-streaming reply of this size
     may take (3600 s per 128k tokens); a shorter timeout would cut long, billed replies."""
@@ -124,6 +146,11 @@ class Settings(BaseSettings):
     web_origin: str | None = Field(default=None, pattern=_ORIGIN_PATTERN)
 
     worker_poll_interval_seconds: float = Field(default=1.0, gt=0)
+    # The kill switch (ADR 0013): false means the worker never opens a DB connection.
+    extraction_enabled: bool = False
+    # The job lease (ADR 0013); claim_job clamps it to 1500-7200, so Settings refuses any
+    # value it would change, and one shorter than a full run (_lease_covers_a_run).
+    worker_lease_seconds: int = 1500
 
     # LLM (ADR 0011). The key and models are required only where an LLM client is built
     # (worker, evals --live): app.llm.factory checks them, so the API process never needs
@@ -179,6 +206,24 @@ class Settings(BaseSettings):
             raise ValueError(
                 f"LLM_TIMEOUT_SECONDS must be at least {needed:g} for "
                 f"LLM_MAX_OUTPUT_TOKENS={self.llm_max_output_tokens} (non-streaming reply time)"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _lease_covers_a_run(self) -> Self:
+        # A run is one parse, the parse child's CPU backstop, two LLM calls (the retry
+        # with the validation error), each up to its timeout + 60 s (ADR 0011), and 60 s of
+        # margin. A shorter lease would let another worker reclaim a live run and pay again.
+        needed = worker_lease_floor(self.llm_timeout_seconds)
+        if not LEASE_MIN_SECONDS <= self.worker_lease_seconds <= LEASE_MAX_SECONDS:
+            raise ValueError(
+                f"WORKER_LEASE_SECONDS must be between {LEASE_MIN_SECONDS} and "
+                f"{LEASE_MAX_SECONDS} (claim_job's clamp)"
+            )
+        if self.worker_lease_seconds < needed:
+            raise ValueError(
+                f"WORKER_LEASE_SECONDS must be at least {needed:g} for "
+                f"LLM_TIMEOUT_SECONDS={self.llm_timeout_seconds:g} (one full run)"
             )
         return self
 
