@@ -156,6 +156,16 @@ def test_a_parent_gone_at_the_first_read_is_read_once_more(
     ]
 
 
+def test_ppid_0_with_an_unreadable_parent_passes_after_one_read(stream: io.StringIO) -> None:
+    # PPID 0 passes without naming a parent: no second read (T0 mutant P2, M1 PR 12).
+    read = Reads(ProcessInfo(pid=42, ppid=0, parent=None))
+
+    check_exec(platform="linux", deployed=True, read=read)
+
+    assert read.left == []
+    assert [line["event"] for line in log_lines(stream)] == ["worker.process"]
+
+
 def test_reparented_to_a_shell_as_pid_1_is_refused(stream: io.StringIO) -> None:
     # PID 1 can itself be a shell (`sh -c 'python -m app.worker; ...'`): 1 is no free pass.
     read = Reads(UNREADABLE, ProcessInfo(pid=42, ppid=1, parent="sh"))

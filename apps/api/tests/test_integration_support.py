@@ -24,6 +24,8 @@ def test_a_local_database_url_is_returned(monkeypatch: pytest.MonkeyPatch, host:
         "postgresql://127.0.0.1:canary@db.example.com/postgres",
         "postgresql://postgres:canary@127.0.0.1/postgres?host=db.example.com",
         "postgresql:///postgres?host=db.example.com&password=canary",
+        # urlsplit raises ValueError on an unclosed IPv6 bracket (T0 mutant I3, M1 PR 12).
+        "postgresql://postgres:canary@[::1/postgres",
         "canary",
     ],
 )
