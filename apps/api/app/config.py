@@ -113,7 +113,7 @@ class Settings(BaseSettings):
     app_env: AppEnv = AppEnv.LOCAL
     log_level: LogLevel = "INFO"
 
-    # The API connects as `po_api` (ADR 0003); the worker as a bypass role.
+    # The API connects as `po_api` (ADR 0003); the worker as `po_worker` (ADR 0013).
     database_url: SecretStr | None = None
     # PEM of the Supabase CA (Dashboard → Database → SSL). Public, not a secret. Outside
     # local the DB connection always uses TLS and verifies chain + hostname against it.

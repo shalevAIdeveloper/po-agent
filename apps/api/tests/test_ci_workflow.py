@@ -306,6 +306,35 @@ def test_images_job_builds_and_smoke_tests_the_deploy_images(workflow: str) -> N
     assert re.search(r"images: \[.*'apps/api/\*\*'.*'apps/web/\*\*'.*'\.railway/\*\*'", workflow)
 
 
+def test_db_job_gives_the_worker_role_its_own_local_url(workflow: str) -> None:
+    # M1 PR 11 (explicit CI change): tests/worker/test_org_scope_integration.py and the
+    # tools' po_worker integration tests log in as the real po_worker (roles.sql value).
+    db_job = workflow.split("\n  db:\n", 1)[1].split("\n  images:\n", 1)[0]
+
+    assert (
+        "          INTEGRATION_WORKER_DATABASE_URL: "
+        "postgresql://po_worker:po_worker_local_only@127.0.0.1:54322/postgres\n"
+    ) in db_job
+    assert db_job.count("INTEGRATION_WORKER_DATABASE_URL") == 1
+
+
+def test_images_job_runs_the_railway_iac_tests_after_the_typecheck(workflow: str) -> None:
+    # M1 PR 11 (explicit CI change, Q-PR11-8): node --test over the evaluated railway.ts.
+    images_job = workflow.split("\n  images:\n", 1)[1].split("\n  evals:\n", 1)[0]
+    step = (
+        "      - name: Railway IaC tests\n"
+        "        working-directory: .railway\n"
+        "        run: pnpm test\n"
+    )
+
+    assert step in images_job
+    assert images_job.index("pnpm typecheck") < images_job.index(step)
+    assert "continue-on-error" not in images_job
+    assert "|| true" not in images_job
+    package = json.loads((CI_WORKFLOW.parents[2] / ".railway" / "package.json").read_text("utf-8"))
+    assert package["scripts"]["test"] == "node --test railway.test.ts"
+
+
 def test_runs_on_deploy_branches_are_never_cancelled(workflow: str) -> None:
     # Railway deploys a dev push only after its CI passed (checkSuites); a cancelled
     # run would skip that commit's deploy for good (sec, PR #12).

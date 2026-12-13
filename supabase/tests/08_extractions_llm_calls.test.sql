@@ -7,23 +7,12 @@ create extension if not exists pgtap with schema extensions;
 
 select plan(71);
 
--- D4 helper (M1 PR 10 plan): temporary po_worker, rolled back with the test. PR 11
--- replaces it with the real role and its real grants.
-do $$
-begin
-  if not exists (select 1 from pg_catalog.pg_roles where rolname = 'po_worker') then
-    create role po_worker nologin;
-  end if;
-end;
-$$;
+-- The worker cases run as the real po_worker (M1 PR 11, plan D3): its real grants and
+-- org-scoped policies, with po.worker_org_id set per org as the worker sets it. postgres
+-- has ADMIN on po_worker (probe W1); this membership rolls back with the test.
 grant po_worker to postgres with inherit false, set true;
 -- pgTAP lives in `extensions`; the test calls its functions as po_worker.
 grant usage on schema extensions to po_worker;
-grant select, insert, update on public.documents, public.jobs, public.extractions, public.llm_calls to po_worker;
-create policy pgtap_tmp_worker on public.documents to po_worker using (true) with check (true);
-create policy pgtap_tmp_worker on public.jobs to po_worker using (true) with check (true);
-create policy pgtap_tmp_worker on public.extractions to po_worker using (true) with check (true);
-create policy pgtap_tmp_worker on public.llm_calls to po_worker using (true) with check (true);
 
 insert into auth.users (id, email, aud, role) values
   ('feed0000-0000-4000-8000-000000000801', 'owner801@pgtap.test', 'authenticated', 'authenticated'),
@@ -54,14 +43,23 @@ select ('feed0000-0000-4000-8000-00000b08000' || substr(d.id::text, 36, 1))::uui
 from public.documents d where d.id::text like 'feed0000-0000-4000-8000-00000d08000_';
 update public.jobs set status = 'running' where id::text like 'feed0000-0000-4000-8000-00000b08000_';
 
--- A run's extraction row, as the worker inserts it.
+-- A run's extraction row, as the worker inserts it: without id, which po_worker can't
+-- insert (ADR 0013). The fixtures still name their rows: inside this transaction only, the
+-- id default takes pgtap.extraction_id when the helper sets it (grants and policies untouched).
+alter table public.extractions
+  alter column id set default coalesce(nullif(current_setting('pgtap.extraction_id', true), '')::uuid, gen_random_uuid());
 create function pg_temp.pgtap_extraction(p_id uuid, p_org uuid, p_doc uuid, p_job uuid)
 returns void
 language sql
 as $$
-  insert into public.extractions (id, org_id, document_id, job_id, parse_path)
-  values (p_id, p_org, p_doc, p_job, p_org::text || '/' || p_doc::text || '/parse.v1.json');
+  select set_config('pgtap.extraction_id', p_id::text, true);
+  insert into public.extractions (org_id, document_id, job_id, parse_path)
+  values (p_org, p_doc, p_job, p_org::text || '/' || p_doc::text || '/parse.v1.json');
+  select set_config('pgtap.extraction_id', '', true);
 $$;
+
+-- The worker's cases are in org A unless switched to B below.
+select set_config('po.worker_org_id', 'feed0000-0000-4000-8000-0000000008a0', true);
 
 -- ===== columns =====
 select results_eq(
@@ -149,19 +147,21 @@ select throws_ok(
   '23503', null, 'an extraction in org A with org B''s job is refused'
 );
 -- After the FK checks: org B's document must have no running extraction for them.
+select set_config('po.worker_org_id', 'feed0000-0000-4000-8000-0000000008b0', true);
 select lives_ok(
   $$ select pg_temp.pgtap_extraction('feed0000-0000-4000-8000-00000e080007', 'feed0000-0000-4000-8000-0000000008b0',
        'feed0000-0000-4000-8000-00000d080007', 'feed0000-0000-4000-8000-00000b080007') $$,
   'po_worker inserts org B''s extraction'
 );
+select set_config('po.worker_org_id', 'feed0000-0000-4000-8000-0000000008a0', true);
 
 -- ===== llm_calls inserts and checks (as the worker) =====
 select lives_ok(
   $$ insert into public.llm_calls
-       (id, org_id, extraction_id, purpose, attempt, provider, model, prompt_version, prompt_sha256,
+       (org_id, extraction_id, purpose, attempt, provider, model, prompt_version, prompt_sha256,
         outcome, latency_ms, input_tokens, output_tokens, cost_usd, reserve_usd, raw_output)
      values
-       ('feed0000-0000-4000-8000-00000c080001', 'feed0000-0000-4000-8000-0000000008a0',
+       ('feed0000-0000-4000-8000-0000000008a0',
         'feed0000-0000-4000-8000-00000e080001', 'extract', 1, 'anthropic', 'model-x', 'extract_po/v2',
         repeat('a', 64), 'ok', 1200, 1000, 200, 0.012, 0.05, '{"not": "json"') $$,
   'po_worker inserts an llm_call (raw_output may be invalid JSON)'
@@ -174,6 +174,7 @@ select lives_ok(
         'anthropic', 'model-x', 'extract_po/v2', 'transport_error', 'llm_timeout', 0.05) $$,
   'a transport_error row with its code and no usage'
 );
+select set_config('po.worker_org_id', 'feed0000-0000-4000-8000-0000000008b0', true);
 select lives_ok(
   $$ insert into public.llm_calls
        (org_id, extraction_id, purpose, attempt, provider, model, prompt_version, outcome, reserve_usd)
@@ -182,8 +183,9 @@ select lives_ok(
         'anthropic', 'model-x', 'map_columns/v1', 'ok', 0.01) $$,
   'org B''s llm_call'
 );
+select set_config('po.worker_org_id', 'feed0000-0000-4000-8000-0000000008a0', true);
 select is(
-  (select fenced from public.llm_calls where id = 'feed0000-0000-4000-8000-00000c080001'),
+  (select fenced from public.llm_calls where latency_ms = 1200 and raw_output = '{"not": "json"'),
   false,
   'fenced defaults to false'
 );
@@ -424,11 +426,11 @@ select results_eq(
   $$ select tablename::text collate "default", policyname::text collate "default", cmd::text collate "default", roles::text collate "default", qual is not null, with_check is null
      from pg_policies
      where schemaname = 'public' and tablename in ('extractions', 'llm_calls')
-       and policyname <> 'pgtap_tmp_worker'
+       and roles <> array['po_worker']::name[]
      order by 1 $$,
   $$ values ('extractions', 'extractions_select_member', 'SELECT', '{authenticated}', true, true),
             ('llm_calls', 'llm_calls_select_admin', 'SELECT', '{authenticated}', true, true) $$,
-  'one SELECT policy each, for authenticated'
+  'one SELECT policy each, for authenticated (po_worker''s: pgTAP 15)'
 );
 
 -- ===== reads as members =====

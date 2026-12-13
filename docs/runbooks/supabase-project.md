@@ -67,6 +67,31 @@ Migrations create `po_api` **without a password**, so it can't log in until you 
    "TEMP privilege" is informational (A4).
 5. The rejection check makes one deliberate failed login. Running it many times in a row can get your IP banned by Supabase: Dashboard → Database → Network bans (or `supabase network-bans`) to lift it.
 
+## 4b. The worker role `po_worker` (ADR 0013; M1 PR 11)
+**When:** in PR 16b, after the final `m1/engine → dev` merge and after `migrate` applied PR 11's migrations (they create `po_worker` **without a password**). **Who:** the owner, in his own terminal; nothing of it goes into chat.
+1. From `apps/api`, generate and set the password (same rules as §4: only a SCRAM verifier is sent, the password and connection string are printed once):
+   ```powershell
+   uv run python -m tools.set_api_role_password --role po_worker --generate --ca-file <path to prod-ca-2021.crt>
+   ```
+   It asks (hidden) for the `postgres` session-pooler string and prints the `po_worker.<ref>` connection string. Save both in the password manager, then `cls`.
+2. That string is the worker's `DATABASE_URL` in Railway (`railway.md` §4a), set right after 16b's `config apply`. Never on `api`.
+3. Check it:
+   ```powershell
+   uv run python -m tools.check_api_role --role po_worker --ca-file <path to prod-ca-2021.crt>
+   ```
+   Every line must be PASS:
+   - login (over TLS), PG ≥ 16; login only, with no extra powers;
+   - **member of no role**, and the switch to `authenticated` is refused;
+   - `organizations`, `memberships`, `documents.original_filename` and `documents.sender_email` → permission denied;
+   - the org setting is unset at login, and `jobs`, `documents`, `extractions`, `llm_calls` show 0 rows;
+   - EXECUTE in `public` / `private` is exactly `private.claim_job`;
+   - the whole surface, hosted PUBLIC defaults included: USAGE on exactly `private` and `public`, no other function in any schema it can use, no privilege on any other table or view, no CREATE on the database or any schema. A FAIL names the objects: stop and have them reviewed, don't widen the tool's list;
+   - the 8 s / 15 s timeouts;
+   - the local password `po_worker_local_only` is **rejected**.
+
+   "TEMP privilege" is informational. The same IP-ban note as §4 item 5 applies.
+4. **Never run `private.claim_job` by hand** on a hosted project (the tool doesn't either): it sweeps and claims real jobs.
+
 ## 5. Auth settings (A14, D6)
 `supabase/config.toml` holds the Auth settings: sign-up off, confirmations on, minimum 12, `secure_password_change`, `otp_length = 8`, TOTP enabled, the invite / recovery / magic-link templates. **`supabase config push` only for a project that has a `[remotes.<env>]` block** (`sec` M4):
 - `config push` sends every property the file declares, local values included, and doesn't ask when run non-interactively.
@@ -125,7 +150,7 @@ The ref must be one that has a `[remotes.*]` block: for any other ref the base v
 
 ## 6. Verify
 - `migrate` run green: histories match, advisors show no errors.
-- `check_api_role`: all PASS.
+- `check_api_role`: all PASS (and `--role po_worker` after 16b, §4b).
 - After 0.5c: `supabase config diff` shows only the accepted differences of §5; invite yourself (dashboard → Users → Invite) → the email arrives → the link opens `/auth/confirm` on the deployed web.
 
 ## Notes

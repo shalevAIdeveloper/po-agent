@@ -1,18 +1,19 @@
-"""Set the po_api password on a hosted project without sending it in plain text (A2, 0.5b).
+"""Set a role's password on a hosted project without sending it in plain text (A2, 0.5b).
 
-Runs on the operator's machine only; never deployed. It asks (hidden input) for:
+The role is po_api (default) or po_worker (`--role po_worker`, M1 PR 11); nothing else is
+accepted. Runs on the operator's machine only; never deployed. It asks (hidden input) for:
   1. the `postgres` session-pooler connection string of the project (Dashboard → Connect);
-  2. the new po_api password, twice — or, with --generate, creates one itself (40 letters
-     and digits) and prints it once at the end, together with the po_api connection string.
+  2. the role's new password, twice — or, with --generate, creates one itself (40 letters
+     and digits) and prints it once at the end, together with the role's connection string.
 After each hidden input it prints only what arrived (length, expected prefix), never content.
 It computes the SCRAM-SHA-256 verifier locally and runs
-`ALTER ROLE po_api PASSWORD '<verifier>'`, so neither the SQL editor's saved snippets
+`ALTER ROLE <role> PASSWORD '<verifier>'`, so neither the SQL editor's saved snippets
 nor database logs ever see the password itself (sec M2, 0.5b). Postgres stores a
 pre-hashed SCRAM verifier as is.
 
 Usage (from apps/api, PowerShell):
-    uv run python -m tools.set_api_role_password --generate [--ca-file prod-ca-2021.crt]
-Then check: uv run python -m tools.check_api_role
+    uv run python -m tools.set_api_role_password --generate [--role po_worker] [--ca-file <ca.crt>]
+Then check: uv run python -m tools.check_api_role [--role po_worker]
 Runbook: docs/runbooks/supabase-project.md
 """
 
@@ -34,7 +35,16 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit, urlunsplit
 
 import asyncpg
 
-from tools.check_api_role import LOCAL_HOSTS, LOCAL_PASSWORD, WEAK_SSLMODES, ToolError, tls_context
+from tools.check_api_role import (
+    LOCAL_HOSTS,
+    LOCAL_PASSWORDS,
+    ROLES,
+    WEAK_SSLMODES,
+    Role,
+    ToolError,
+    check_role,
+    tls_context,
+)
 
 SCRAM_ITERATIONS = 4096  # Postgres' default (scram_iterations)
 MIN_LENGTH = 24
@@ -74,8 +84,8 @@ def validate_password(password: str, confirm: str) -> None:
         raise ToolError(
             "Use printable ASCII characters only (letters, digits, symbols; no spaces)."
         )
-    if password == LOCAL_PASSWORD:
-        raise ToolError("That is the public local password; generate a new one.")
+    if password in LOCAL_PASSWORDS.values():
+        raise ToolError("That is a public local password; generate a new one.")
 
 
 def parse_admin_url(url: str, ca_file: str | None) -> tuple[str, ssl.SSLContext | None]:
@@ -94,7 +104,17 @@ def parse_admin_url(url: str, ca_file: str | None) -> tuple[str, ssl.SSLContext 
     return url, context
 
 
-async def apply_verifier(admin_url: str, ssl_context: ssl.SSLContext | None, verifier: str) -> None:
+# One fixed statement per role: the role name is never formatted from input.
+_ALTER_ROLE: dict[Role, str] = {
+    "po_api": "alter role po_api password '{verifier}'",
+    "po_worker": "alter role po_worker password '{verifier}'",
+}
+
+
+async def apply_verifier(
+    admin_url: str, ssl_context: ssl.SSLContext | None, verifier: str, role: str = "po_api"
+) -> None:
+    checked = check_role(role)
     if not VERIFIER.fullmatch(verifier):
         raise ToolError("Internal error: unexpected verifier format.")
     try:
@@ -107,12 +127,12 @@ async def apply_verifier(admin_url: str, ssl_context: ssl.SSLContext | None, ver
     except Exception as error:  # reported by type only, never with details
         raise ToolError(f"Could not connect ({type(error).__name__}).") from None
     try:
-        exists = await conn.fetchval("select 1 from pg_roles where rolname = 'po_api'")
+        exists = await conn.fetchval("select 1 from pg_roles where rolname = $1", checked)
         if not exists:
-            raise ToolError("Role po_api doesn't exist yet: apply the migrations first.")
+            raise ToolError(f"Role {checked} doesn't exist yet: apply the migrations first.")
         # ALTER ROLE takes no bind parameters; the verifier is checked against VERIFIER
         # above (base64, digits and `$:` only), so it can't break out of the literal.
-        await conn.execute(f"alter role po_api password '{verifier}'")
+        await conn.execute(_ALTER_ROLE[checked].format(verifier=verifier))
     except asyncpg.PostgresError as error:
         raise ToolError(f"ALTER ROLE failed ({type(error).__name__}).") from None
     finally:
@@ -138,14 +158,15 @@ def describe_secret_input(value: str) -> str:
     return f"received {len(value)} chars"
 
 
-def api_role_url(admin_url: str, password: str) -> str:
-    """The po_api connection string on the same pooler: user postgres.<ref> → po_api.<ref>."""
+def api_role_url(admin_url: str, password: str, role: str = "po_api") -> str:
+    """The role's connection string on the same pooler: user postgres.<ref> → <role>.<ref>."""
+    checked = check_role(role)
     parts = urlsplit(admin_url)
     user = unquote(parts.username or "")
     suffix = user.split(".", 1)[1] if "." in user else ""
-    api_user = f"po_api.{suffix}" if suffix else "po_api"
+    role_user = f"{checked}.{suffix}" if suffix else checked
     hostport = parts.netloc.rsplit("@", 1)[1]
-    netloc = f"{api_user}:{quote(password, safe='')}@{hostport}"
+    netloc = f"{role_user}:{quote(password, safe='')}@{hostport}"
     return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
 
 
@@ -157,7 +178,11 @@ def main(argv: list[str] | None = None, prompt: Callable[[str], str] | None = No
         action="store_true",
         help=f"generate a {GENERATED_LENGTH}-character password and print it once at the end",
     )
+    parser.add_argument(
+        "--role", choices=ROLES, default="po_api", help="the role to set (default: po_api)"
+    )
     args = parser.parse_args(argv)
+    role: Role = check_role(args.role)
     ask = prompt if prompt is not None else (getpass.getpass if sys.stdin.isatty() else None)
     try:
         if ask is None:
@@ -171,26 +196,28 @@ def main(argv: list[str] | None = None, prompt: Callable[[str], str] | None = No
         if args.generate:
             password = generate_password()
         else:
-            password = ask("new po_api password (input hidden): ").strip()
+            password = ask(f"new {role} password (input hidden): ").strip()
             print(describe_secret_input(password))
-            confirm = ask("repeat the po_api password: ").strip()
+            confirm = ask(f"repeat the {role} password: ").strip()
             print(describe_secret_input(confirm))
         validate_password(password, password if args.generate else confirm)
-        asyncio.run(apply_verifier(admin_url, context, scram_verifier(password)))
+        asyncio.run(apply_verifier(admin_url, context, scram_verifier(password), role))
     except ToolError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
 
-    print("po_api password set (only a SCRAM verifier was sent).")
+    print(f"{role} password set (only a SCRAM verifier was sent).")
     if args.generate:
         # Shown once, at the very end, so it's the last thing on screen to copy.
+        label = f"{role} connection string:"
         print()
         print("Save these in your password manager NOW; they are not stored anywhere else:")
-        print(f"  po_api password:          {password}")
-        print(f"  po_api connection string: {api_role_url(admin_url, password)}")
+        print(f"  {role + ' password:':<{len(label)}} {password}")
+        print(f"  {label} {api_role_url(admin_url, password, role)}")
         print()
         print("Then clear the screen and scrollback: cls (PowerShell: Clear-Host).")
-    print("Next: uv run python -m tools.check_api_role --ca-file <certificate>")
+    role_arg = "" if role == "po_api" else f" --role {role}"
+    print(f"Next: uv run python -m tools.check_api_role{role_arg} --ca-file <certificate>")
     return 0
 
 

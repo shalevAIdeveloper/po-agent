@@ -106,6 +106,57 @@ docker stop -t 10 po-smoke-worker >/dev/null
 test "$(docker inspect -f '{{.State.ExitCode}}' po-smoke-worker)" = 0 || fail "worker exit code"
 wait_log po-smoke-worker '"worker.stopped"' || fail "no worker.stopped"
 docker logs po-smoke-worker 2>&1 | grep -q "$LEAK" && fail "secret in worker logs"
+# Started like Railway starts it (exec form, no shell): PID 1, and the exec check passes
+# (ADR 0012, plan D6; PO_DEPLOYED=1 comes from the image).
+docker logs po-smoke-worker 2>&1 | grep '"worker.process"' | grep -q '"pid": 1[,}]' \
+  || fail "worker.process must show the worker as PID 1"
+docker logs po-smoke-worker 2>&1 | grep -q '"worker.not_exec"' && fail "worker refused its exec start"
+
+echo "--- worker: refuses to run under a shell parent (exit 3, worker.not_exec)"
+# `; exit $?` keeps sh as the parent (a lone command would be exec'ed by dash).
+set +e
+docker run --rm "${CLOUD_ENV[@]}" --entrypoint sh "$API_IMAGE" -c 'python -m app.worker; exit $?' \
+  >/tmp/worker-shell.log 2>&1
+code=$?
+set -e
+test "$code" = 3 || fail "worker under a shell exited $code, expected 3"
+grep -q '"worker.not_exec"' /tmp/worker-shell.log || fail "no worker.not_exec"
+grep -q '"worker.started"' /tmp/worker-shell.log && fail "worker started under a shell"
+grep -q "$LEAK" /tmp/worker-shell.log && fail "secret in worker logs (shell parent)"
+
+# P4 (ADR 0013, plan D5): with APP_ENV=prod, an admin Supabase key in the environment stops
+# both processes before Settings load. The log names the variable, never the value.
+ADMIN_DUMMY=sb_secret_SMOKE-DUMMY-must-not-leak
+PROD_ENV=(
+  -e APP_ENV=prod
+  -e "DATABASE_URL=postgresql://u:${LEAK}@db.invalid:5432/postgres?sslmode=require"
+  -e "DATABASE_CA_CERT=${CA_PEM}"
+  -e SUPABASE_URL=https://example.supabase.co
+  -e WEB_ORIGIN=https://web.example.com
+  -e "SUPABASE_SECRET_KEY=${ADMIN_DUMMY}"
+)
+expect_refused_start() { # name log expected_exit_code("" = any non-zero) -- docker run args...
+  local name=$1 log=$2 expected=$3
+  shift 4
+  set +e
+  docker run --rm "$@" >"$log" 2>&1
+  local code=$?
+  set -e
+  test "$code" != 0 || fail "$name started with APP_ENV=prod and SUPABASE_SECRET_KEY"
+  test -z "$expected" || test "$code" = "$expected" || fail "$name exited $code, expected $expected"
+  grep '"startup.refused"' "$log" | grep -q 'SUPABASE_SECRET_KEY' \
+    || fail "$name: no startup.refused line naming SUPABASE_SECRET_KEY"
+  grep -qE "$ADMIN_DUMMY|$LEAK" "$log" && fail "$name: a secret value is in the output"
+  return 0
+}
+
+echo "--- worker: APP_ENV=prod refuses SUPABASE_SECRET_KEY (exit 2), names only"
+# Exec form, as on Railway (no shell parent): the refusal, not the exec check, stops it.
+expect_refused_start worker /tmp/worker-p4.log 2 -- "${PROD_ENV[@]}" "$API_IMAGE" python -m app.worker
+grep -q '"worker.started"' /tmp/worker-p4.log && fail "worker started despite the refusal"
+
+echo "--- api: APP_ENV=prod refuses SUPABASE_SECRET_KEY, names only"
+expect_refused_start api /tmp/api-p4.log "" -- "${PROD_ENV[@]}" "$API_IMAGE"
 
 echo "::group::build web"
 docker build -t "$WEB_IMAGE" \
