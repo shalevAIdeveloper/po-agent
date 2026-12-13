@@ -1,7 +1,11 @@
 """Entry point: `python -m app.worker`.
 
-Order (plan D5, D6): the P4 secret scan first, before Settings and before anything logs a
-value; then Settings and logging; then the exec check (ADR 0012); then the loop.
+Order (PR 11 plan D5, D6; PR 12 plan D5): the P4 secret scan first, before Settings and
+before anything logs a value; then Settings and logging; then the exec check (ADR 0012).
+Then, with EXTRACTION_ENABLED=false (the default), `worker.disabled` and nothing more until
+SIGTERM: no engine, no connection, no query. With it true: the DB user must be po_worker
+(the URL user, then the session; exit 4), a step must be registered (exit 5, until PR 14),
+and only then the queue loop.
 """
 
 import asyncio
@@ -9,14 +13,23 @@ import os
 import signal
 from types import FrameType
 
-from app.config import get_settings
-from app.db import dispose_engine
+import structlog
+
+from app.config import Settings, get_settings
+from app.db import dispose_engine, get_engine
 from app.logging import configure_logging
 from app.secret_guard import StartupRefusedError, enforce_no_admin_secrets
-from app.worker import run_worker
+from app.worker import make_queue_tick, run_worker
+from app.worker.identity import db_user_is_worker, url_user_is_worker, worker_id
 from app.worker.process import check_exec
+from app.worker.steps import STEPS
+
+log = structlog.get_logger(__name__)
 
 EXIT_STARTUP_REFUSED = 2
+# EXIT_NOT_EXEC = 3 lives in app.worker.process.
+EXIT_WRONG_DB_USER = 4
+EXIT_NO_STEP = 5
 
 
 def install_stop_handlers(stop: asyncio.Event) -> None:
@@ -40,9 +53,31 @@ async def _main() -> None:
         check_exec()
         stop = asyncio.Event()
         install_stop_handlers(stop)
-        await run_worker(stop, poll_interval=settings.worker_poll_interval_seconds)
+        if not settings.extraction_enabled:
+            # The kill switch: no engine is ever created (ADR 0013).
+            log.info("worker.disabled")
+            await stop.wait()
+            return
+        await _run_queue(settings, stop)
     finally:
         await dispose_engine()
+
+
+async def _run_queue(settings: Settings, stop: asyncio.Event) -> None:
+    url = settings.database_url.get_secret_value() if settings.database_url else None
+    if not url_user_is_worker(url):
+        # A leftover po_api URL never logs in (Q-PR11-11). No user name, no URL.
+        log.error("worker.wrong_db_user", check="url")
+        raise SystemExit(EXIT_WRONG_DB_USER)
+    engine = get_engine()
+    if not await db_user_is_worker(engine):
+        log.error("worker.wrong_db_user", check="session")
+        raise SystemExit(EXIT_WRONG_DB_USER)
+    if not STEPS:
+        log.error("worker.no_step")
+        raise SystemExit(EXIT_NO_STEP)
+    tick = make_queue_tick(engine, worker_id(), settings.worker_lease_seconds, STEPS)
+    await run_worker(stop, tick=tick, poll_interval=settings.worker_poll_interval_seconds)
 
 
 def main() -> None:
