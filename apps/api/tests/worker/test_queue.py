@@ -56,9 +56,10 @@ class FakeConn:
     job_rowcount: int = 1
     doc_rowcount: int = 1
     log: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    open: bool = True
 
     def in_transaction(self) -> bool:
-        return True
+        return self.open
 
     async def execute(self, statement: TextClause, params: dict[str, Any] | None = None) -> Result:
         name = _name(statement)
@@ -367,6 +368,7 @@ class TickWorld:
     calls: list[Any] = field(default_factory=list)
     finish_error: BaseException | None = None
     start_error: BaseException | None = None
+    succeed_error: BaseException | None = None
 
 
 @pytest.fixture
@@ -386,10 +388,14 @@ def world(monkeypatch: pytest.MonkeyPatch) -> TickWorld:
 
     async def succeed(_engine: Any, _claim: Claim, *, extra: Any) -> None:
         world.calls.append(("succeed", extra))
+        if world.succeed_error is not None:
+            raise world.succeed_error
         if world.finish_error is not None:
             raise world.finish_error
 
-    async def finish(_engine: Any, _claim: Claim, code: str, *, rng: Any, extra: Any) -> None:
+    async def finish(
+        _engine: Any, _claim: Claim, code: str, *, rng: Any, extra: Any = None
+    ) -> None:
         world.calls.append(("finish", code))
         if world.finish_error is not None:
             raise world.finish_error
@@ -520,3 +526,115 @@ async def test_a_failed_final_write_is_logged_by_class_and_left_to_the_lease(
         ("worker.finish_failed", "DBAPIError")
     ]
     assert "ACME" not in stream.getvalue()
+
+
+# ===== `sec` PR 12 M-2: the extra hook fails closed =====
+@pytest.mark.parametrize(
+    "raised",
+    [ValueError("ACME 123 Main St"), DBAPIError("insert", {}, Exception("ACME 123 Main St"))],
+    ids=["bug", "db-error"],
+)
+@pytest.mark.parametrize("ending", ["succeed", "finish"])
+async def test_a_failing_extra_rolls_back_and_writes_no_job_update(
+    raised: BaseException, ending: str
+) -> None:
+    stream = io.StringIO()
+    configure_logging(stream=stream)
+    engine = _engine()
+
+    async def extra(_conn: Any) -> None:
+        raise raised
+
+    with pytest.raises(queue.ExtraFailedError) as error:
+        if ending == "succeed":
+            await queue.succeed(engine, _claim(), extra=extra)  # type: ignore[arg-type]
+        else:
+            await _finish(engine, "llm_refusal", extra=extra)
+
+    assert engine.conn.names == ["set_org", "_FENCE"]
+    assert (engine.committed, engine.rolled_back) == (0, 1)
+    assert str(error.value) == type(raised).__name__
+    assert "ACME" not in stream.getvalue()
+    assert "worker.extra_failed" in stream.getvalue()
+
+
+@pytest.mark.parametrize("ending", ["succeed", "finish"])
+async def test_an_extra_that_ends_the_transaction_is_fenced(ending: str) -> None:
+    engine = _engine()
+
+    async def extra(conn: Any) -> None:
+        conn.open = False  # as after conn.commit(): the row lock and the org scope are gone
+
+    with pytest.raises(FencedError):
+        if ending == "succeed":
+            await queue.succeed(engine, _claim(), extra=extra)  # type: ignore[arg-type]
+        else:
+            await _finish(engine, "llm_refusal", extra=extra)
+
+    assert engine.conn.names == ["set_org", "_FENCE"]
+
+
+async def test_a_failed_extra_ends_the_run_internal_error_in_a_new_transaction(
+    world: TickWorld,
+) -> None:
+    world.succeed_error = queue.ExtraFailedError("ValueError")
+
+    async def step(*_: Any) -> Outcome:
+        return Outcome()
+
+    assert await _tick(step)() is True
+    assert [c[0] for c in world.calls] == ["claim", "start", "succeed", "finish"]
+    assert world.calls[-1] == ("finish", "internal_error")
+
+
+async def test_an_unexpected_error_at_the_final_write_is_logged_by_class(
+    world: TickWorld,
+) -> None:
+    stream = io.StringIO()
+    configure_logging(stream=stream)
+    world.finish_error = KeyError("ACME")
+
+    async def step(*_: Any) -> Outcome:
+        return Outcome()
+
+    assert await _tick(step)() is True
+    lines = [json.loads(line) for line in stream.getvalue().splitlines()]
+    assert [(line["event"], line["error"]) for line in lines if "error" in line] == [
+        ("worker.finish_failed", "KeyError")
+    ]
+    assert "ACME" not in stream.getvalue()
+
+
+# ===== `sec` PR 12 L-3: only an unavailable DB is transient =====
+class _DriverError(Exception):
+    def __init__(self, sqlstate: str | None) -> None:
+        super().__init__("ACME detail")
+        self.sqlstate = sqlstate
+
+
+@pytest.mark.parametrize(
+    ("state", "code"),
+    [
+        (None, "db_unavailable"),
+        ("08006", "db_unavailable"),
+        ("57P01", "db_unavailable"),
+        ("53300", "db_unavailable"),
+        ("57014", "db_unavailable"),
+        ("55P03", "db_unavailable"),
+        ("40001", "db_unavailable"),
+        ("40P01", "db_unavailable"),
+        ("42501", "internal_error"),
+        ("23514", "internal_error"),
+        ("P0400", "internal_error"),
+        ("42P01", "internal_error"),
+    ],
+)
+async def test_a_db_error_in_a_step_is_transient_only_when_the_db_is_unavailable(
+    world: TickWorld, state: str | None, code: str
+) -> None:
+    async def step(*_: Any) -> Outcome:
+        raise DBAPIError("select 1", {}, _DriverError(state))
+
+    await _tick(step)()
+
+    assert world.calls[-1] == ("finish", code)

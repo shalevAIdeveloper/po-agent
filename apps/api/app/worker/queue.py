@@ -42,12 +42,20 @@ BACKOFF_BASE_SECONDS: Final = 30.0
 BACKOFF_FACTOR: Final = 4.0
 BACKOFF_JITTER: Final = (0.8, 1.2)
 
-# Inside the extra hook (PR 14): the extraction row, written in the same fenced transaction.
+# The extra hook (PR 14): the extraction row, written in the same fenced transaction, after
+# the fence and before the job update. It must not commit, roll back or do I/O other than
+# this connection's statements (po_worker's 15 s idle-in-transaction limit): a commit would
+# drop the fence's row lock and the org scope. `_run_extra` enforces both ends.
 Extra = Callable[[AsyncConnection], Awaitable[None]]
 
 
 class FencedError(Exception):
     """This run no longer owns its job (reclaimed, requeued or finished): stop writing."""
+
+
+class ExtraFailedError(Exception):
+    """The extra hook raised: its writes were rolled back. The run ends `internal_error`
+    in a fresh fenced transaction (`sec` PR 12 M-2). Carries the class name only."""
 
 
 @dataclass(frozen=True)
@@ -218,11 +226,30 @@ async def start(engine: AsyncEngine, claim: Claim) -> None:
             raise DocumentStateError
 
 
+async def _run_extra(conn: AsyncConnection, claim: Claim, extra: Extra | None) -> None:
+    """Runs the hook fail-closed: any exception rolls the whole transaction back."""
+    if extra is None:
+        return
+    try:
+        await extra(conn)
+    except FencedError:
+        raise
+    except Exception as error:
+        # Every other failure, a DB error included: a re-run after the lease could pay
+        # again, so the run ends final (the caller writes internal_error).
+        log.error("worker.extra_failed", job_id=str(claim.job_id), error=type(error).__name__)
+        raise ExtraFailedError(type(error).__name__) from None
+    if not conn.in_transaction():
+        # The hook committed or rolled back: the row lock and the org scope are gone, so
+        # this run can no longer prove it owns the job. Stop; the lease decides.
+        log.error("worker.extra_ended_transaction", job_id=str(claim.job_id))
+        raise FencedError
+
+
 async def succeed(engine: AsyncEngine, claim: Claim, *, extra: Extra | None = None) -> None:
     """The job is done. PR 14's `extra` writes the extraction and the document's result."""
     async with fenced(engine, claim) as (conn, _state):
-        if extra is not None:
-            await extra(conn)
+        await _run_extra(conn, claim, extra)
         await _update_job(conn, claim, _JOB_SUCCEEDED)
 
 
@@ -243,8 +270,7 @@ async def finish_with_code(
     _check_code(code)
     error_class = classify(code)
     async with fenced(engine, claim) as (conn, state):
-        if extra is not None:
-            await extra(conn)
+        await _run_extra(conn, claim, extra)
         if error_class is ErrorClass.TRANSIENT and state.attempts >= state.max_attempts:
             # The last attempt: final, with the last transient code (ADR 0013).
             error_class = ErrorClass.FINAL

@@ -7,8 +7,17 @@ import structlog
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from app.db import sqlstate
 from app.worker.errors import CLASSES, DB_UNAVAILABLE, INTERNAL_ERROR, JobError
-from app.worker.queue import Claim, FencedError, claim, finish_with_code, start, succeed
+from app.worker.queue import (
+    Claim,
+    ExtraFailedError,
+    FencedError,
+    claim,
+    finish_with_code,
+    start,
+    succeed,
+)
 from app.worker.steps import Outcome, Step
 
 log = structlog.get_logger(__name__)
@@ -64,14 +73,20 @@ def make_queue_tick(
         if outcome is None:
             return True  # fenced: this run writes nothing more
         try:
-            if outcome.code is None:
-                await succeed(engine, claimed, extra=outcome.extra)
-            else:
-                await finish_with_code(engine, claimed, outcome.code, rng=rng, extra=outcome.extra)
+            try:
+                if outcome.code is None:
+                    await succeed(engine, claimed, extra=outcome.extra)
+                else:
+                    await finish_with_code(
+                        engine, claimed, outcome.code, rng=rng, extra=outcome.extra
+                    )
+            except ExtraFailedError:
+                # Rolled back; end the run final in a fresh fenced transaction (`sec` M-2).
+                await finish_with_code(engine, claimed, INTERNAL_ERROR, rng=rng)
         except FencedError:
             pass  # logged by the fence
-        except DBAPIError as error:
-            # The lease (25 min) brings the job back; nothing else to do (OD10, R9).
+        except Exception as error:
+            # The DB is gone or a bug: the lease (25 min) brings the job back (OD10, R9).
             log.error(
                 "worker.finish_failed", job_id=str(claimed.job_id), error=type(error).__name__
             )
@@ -94,8 +109,10 @@ async def _run_step(
         return None
     except JobError as error:
         outcome = Outcome(code=error.code)
-    except DBAPIError:
-        outcome = Outcome(code=DB_UNAVAILABLE)
+    except DBAPIError as error:
+        outcome = Outcome(code=_db_error_code(error))
+        if outcome.code == INTERNAL_ERROR:
+            log.error("worker.db_error", job_id=str(claimed.job_id), sqlstate=sqlstate(error))
     except Exception as error:
         log.error("worker.step_failed", job_id=str(claimed.job_id), error=type(error).__name__)
         return Outcome(code=INTERNAL_ERROR)
@@ -103,3 +120,22 @@ async def _run_step(
         log.error("worker.unknown_code", job_id=str(claimed.job_id))
         return Outcome(code=INTERNAL_ERROR)
     return outcome
+
+
+# Retrying helps only when the DB itself is unavailable: no SQLSTATE (the connection broke),
+# class 08 (connection), 57P0x (shutdown), 53 (resources), timeouts and the two retryable
+# conflicts. Anything else (42501 from a guard, 23xxx, P0xxx) is a bug: final, not hidden
+# behind three retries (`sec` PR 12 L-3).
+_DB_UNAVAILABLE_SQLSTATES = frozenset({"57014", "55P03", "40001", "40P01"})
+_DB_UNAVAILABLE_CLASSES = ("08", "53", "57P")
+
+
+def _db_error_code(error: DBAPIError) -> str:
+    code = sqlstate(error)
+    if (
+        code is None
+        or code in _DB_UNAVAILABLE_SQLSTATES
+        or code.startswith(_DB_UNAVAILABLE_CLASSES)
+    ):
+        return DB_UNAVAILABLE
+    return INTERNAL_ERROR

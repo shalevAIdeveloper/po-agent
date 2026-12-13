@@ -1,5 +1,7 @@
 """Every outcome code has exactly one class (ADR 0013 "Error classes", Q-PR12-10)."""
 
+import re
+from pathlib import Path
 from typing import get_args
 
 import pytest
@@ -10,12 +12,16 @@ from app.llm.errors import TRANSIENT_CODES, LLMErrorCode
 from app.worker.errors import (
     CLASSES,
     CODE_PATTERN,
+    NOT_WORKER_CODES,
     ErrorClass,
     JobError,
     UnknownErrorCodeError,
     classify,
 )
 
+MIGRATIONS = Path(__file__).resolve().parents[4] / "supabase" / "migrations"
+
+# ADR 0013's table, less lease_expired: only claim_job writes it (`sec` PR 12 M-1).
 ADR_0013 = {
     "llm_rate_limited": ErrorClass.TRANSIENT,
     "llm_unavailable": ErrorClass.TRANSIENT,
@@ -29,7 +35,6 @@ ADR_0013 = {
     "llm_provider_error": ErrorClass.FINAL,
     "source_mismatch": ErrorClass.FINAL,
     "source_missing": ErrorClass.FINAL,
-    "lease_expired": ErrorClass.FINAL,
     "internal_error": ErrorClass.FINAL,
     "llm_auth": ErrorClass.CONFIGURATION,
     "llm_config": ErrorClass.CONFIGURATION,
@@ -58,9 +63,15 @@ def test_the_requeue_cap_is_final() -> None:
     assert classify("requeue_limit_reached") is ErrorClass.FINAL
 
 
-def test_upload_mismatch_is_not_a_worker_code() -> None:
-    # confirm_upload sets it before any job exists (ADR 0014); the worker may not write it.
-    assert "upload_mismatch" not in CLASSES
+def test_codes_the_status_guards_refuse_from_po_worker_have_no_class() -> None:
+    # `sec` PR 12 M-1: a final write with one would be 42501, the job would stay running and
+    # be re-run (and billed) after its lease. The guards' own list, read from the migration.
+    sql = (MIGRATIONS / "20261208120404_documents_jobs_extractions.sql").read_text(encoding="utf-8")
+    refused = set(re.findall(r"new\.(?:error_code|last_error) in \(([^)]*)\)", sql))
+    codes = {code.strip(" '") for group in refused for code in group.split(",")}
+
+    assert codes == NOT_WORKER_CODES == {"lease_expired", "upload_mismatch"}
+    assert not NOT_WORKER_CODES & set(CLASSES)
 
 
 def test_every_code_fits_the_columns_format() -> None:

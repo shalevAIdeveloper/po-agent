@@ -76,8 +76,16 @@ async def test_local_po_worker_passes_every_check_of_its_profile() -> None:
 async def test_anything_granted_to_public_fails_the_worker_surface_checks() -> None:
     """The catalog queries really see a PUBLIC grant (hosted defaults may have one)."""
     # DELETE on by_table: no column form exists, so only has_table_privilege sees it.
+    # While it runs, PUBLIC holds CREATE on the database: never run it next to other DB tests.
     worker = tool.parse_target(require_env("INTEGRATION_WORKER_DATABASE_URL"), role="po_worker")
     admin = await asyncpg.connect(require_env("INTEGRATION_DATABASE_URL"))
+    # Revoke afterwards only what this test grants (`sec` PR 12 L-4).
+    public_had_create = await admin.fetchval(
+        "select has_database_privilege('public', current_database(), 'CREATE')"
+    )
+    if public_had_create:
+        await admin.close()
+        pytest.fail("PUBLIC already has CREATE on the database: reset the local stack first")
     try:
         await admin.execute(
             """

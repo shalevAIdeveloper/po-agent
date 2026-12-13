@@ -59,7 +59,10 @@ $$;
 revoke all on function private.jobs_attempts_guard()
   from public, anon, authenticated, service_role, po_api, po_worker;
 
--- No column list: a future trigger that edits NEW.attempts can't slip past it.
+-- No column list: it fires on every UPDATE, whatever columns the statement names. BEFORE
+-- triggers fire in name order, so a trigger sorting after this one that assigned
+-- NEW.attempts or NEW.requeues would get past it: pgTAP 17 checks that no other trigger
+-- function on public.jobs assigns either (`sec` PR 12 L-2).
 create trigger jobs_attempts_guard
   before update on public.jobs
   for each row execute function private.jobs_attempts_guard();

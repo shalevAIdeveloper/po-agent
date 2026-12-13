@@ -10,7 +10,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(38);
+select plan(39);
 
 insert into public.organizations (id, name, slug) values
   ('feed0000-0000-4000-8000-0000000017a0', 'Attempts A', 'pgtap-attempts-a');
@@ -76,6 +76,15 @@ select results_eq(
      where t.tgrelid = 'public.jobs'::regclass and t.tgname = 'jobs_attempts_guard' $$,
   $$ values ('O'::text, true, true, true, ''::text, true) $$,
   'jobs_attempts_guard: enabled, FOR EACH ROW, BEFORE, UPDATE, no column list'
+);
+-- BEFORE triggers fire in name order: one sorting after the guard that assigned these
+-- columns would get past it (`sec` PR 12 L-2). Comparisons inside the guard don't count.
+select is_empty(
+  $$ select p.proname::text from pg_trigger t join pg_proc p on p.oid = t.tgfoid
+     where t.tgrelid = 'public.jobs'::regclass and not t.tgisinternal
+       and p.oid <> 'private.jobs_attempts_guard()'::regprocedure
+       and p.prosrc ~* '\mnew\.(attempts|requeues)\s*:?=' $$,
+  'no other trigger function on public.jobs assigns new.attempts or new.requeues'
 );
 select ok(
   not has_function_privilege('po_worker', 'private.jobs_attempts_guard()', 'EXECUTE')

@@ -126,6 +126,7 @@ class _Recorder:
         self.enabled = enabled
         self.url = "postgresql://po_worker:pw@127.0.0.1:54322/postgres"
         self.session_is_worker = True
+        self.login_error: BaseException | None = None
         monkeypatch.setattr(entry, "get_engine", self._engine)
         monkeypatch.setattr(entry, "db_user_is_worker", self._db_user)
         monkeypatch.setattr(entry, "STEPS", {"extract_document": self._step})
@@ -157,6 +158,8 @@ class _Recorder:
 
     async def _db_user(self, _engine: object) -> bool:
         self.calls.append("identity")
+        if self.login_error is not None:
+            raise self.login_error
         return self.session_is_worker
 
     async def _step(self, _engine: object, _claim: object) -> object:
@@ -356,3 +359,24 @@ def test_no_step_is_registered_until_pr_14() -> None:
     from app.worker.steps import STEPS
 
     assert dict(STEPS) == {}
+
+
+def test_a_failed_login_exits_6_with_the_class_name_only(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # `sec` PR 12 L-1: the driver's message names the role and the host.
+    recorder = _Recorder(monkeypatch)
+    recorder.login_error = OSError('password authentication failed for user "po_worker.canaryref"')
+    stream = _log_stream()
+
+    with pytest.raises(SystemExit) as exited:
+        recorder.entry.main()
+
+    assert exited.value.code == recorder.entry.EXIT_DB_UNREACHABLE == 6
+    assert exited.value.__cause__ is None
+    assert exited.value.__suppress_context__
+    assert [(e["event"], e["error"]) for e in _events(stream)] == [
+        ("worker.db_unreachable", "OSError")
+    ]
+    out, err = capsys.readouterr()
+    assert "canaryref" not in stream.getvalue() + out + err

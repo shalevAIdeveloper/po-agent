@@ -51,12 +51,17 @@ _FINAL: Final = frozenset(
         *get_args(InputErrorCode),  # every parse code (ADR 0012)
         "source_mismatch",
         "source_missing",
-        "lease_expired",
         INTERNAL_ERROR,
         # The requeue cap (jobs.requeues, M1 PR 12 D1a).
         REQUEUE_LIMIT_REACHED,
     }
 )
+
+# Codes the DB's status guards refuse from po_worker: claim_job writes lease_expired,
+# confirm_upload upload_mismatch (ADR 0014). A run ending with one would be refused (42501),
+# stay `running` and be re-run after its lease, paying again (`sec` PR 12 M-1). So they have
+# no class here: a step returning one ends `internal_error`.
+NOT_WORKER_CODES: Final = frozenset({"lease_expired", "upload_mismatch"})
 
 CLASSES: Final[Mapping[str, ErrorClass]] = MappingProxyType(
     {
