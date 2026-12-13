@@ -13,7 +13,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(49);
+select plan(51);
 
 -- U (1801) uploader and V (1802) reviewer in org A; W (1803) reviewer in org B.
 insert into auth.users (id, email, aud, role) values
@@ -213,11 +213,11 @@ select ok(to_regprocedure('private.confirm_upload(uuid,uuid)') is null,
   'the 2-arg confirm_upload(uuid, uuid) no longer exists');
 select results_eq(
   $$ select pg_get_function_identity_arguments(p.oid), pg_get_function_result(p.oid),
-            p.prosecdef, p.proowner::regrole::text, p.proconfig
+            p.prosecdef, p.proowner::regrole::text, array_to_string(p.proconfig, '|') collate "default"
      from pg_proc p where p.oid = to_regprocedure('private.confirm_upload(uuid,uuid,text)') $$,
   $$ values ('p_org_id uuid, p_document_id uuid, p_object_sha256 text',
              'TABLE(document_id uuid, status text, error_code text)',
-             true, 'postgres', array['search_path=""']) $$,
+             true, 'postgres', 'search_path=""') $$,
   'confirm_upload(uuid, uuid, text): signature, SECURITY DEFINER, owner postgres, search_path empty'
 );
 select results_eq(

@@ -6,7 +6,7 @@
 begin isolation level repeatable read;
 create extension if not exists pgtap with schema extensions;
 
-select plan(12);
+select plan(13);
 
 insert into auth.users (id, email, aud, role) values
   ('feed0000-0000-4000-8000-000000001401', 'reviewer1401@pgtap.test', 'authenticated', 'authenticated'),
@@ -49,15 +49,19 @@ select throws_ok(
   'P0425', 'requires READ COMMITTED', 'register_document: an existing sha also gets P0425 (isolation before the duplicate lookup)'
 );
 
--- ===== confirm_upload: caller and uploader, then isolation =====
+-- ===== confirm_upload (PR 13: uuid, uuid, text): caller, input and uploader, then isolation =====
 select set_config('request.jwt.claims', '{"sub":"feed0000-0000-4000-8000-000000001402","role":"authenticated"}', true);
 select throws_ok(
-  $$ select * from private.confirm_upload('feed0000-0000-4000-8000-0000000014a0', 'feed0000-0000-4000-8000-00000d140001') $$,
+  $$ select * from private.confirm_upload('feed0000-0000-4000-8000-0000000014a0', 'feed0000-0000-4000-8000-00000d140001', repeat('1', 64)) $$,
   'P0403', 'not authorized', 'confirm_upload: a non-uploader gets P0403 before the isolation check'
 );
 select set_config('request.jwt.claims', '{"sub":"feed0000-0000-4000-8000-000000001401","role":"authenticated"}', true);
 select throws_ok(
-  $$ select * from private.confirm_upload('feed0000-0000-4000-8000-0000000014a0', 'feed0000-0000-4000-8000-00000d140001') $$,
+  $$ select * from private.confirm_upload('feed0000-0000-4000-8000-0000000014a0', 'feed0000-0000-4000-8000-00000d140001', 'bad') $$,
+  'P0400', 'invalid input', 'confirm_upload: a malformed hash gets P0400 before the isolation check'
+);
+select throws_ok(
+  $$ select * from private.confirm_upload('feed0000-0000-4000-8000-0000000014a0', 'feed0000-0000-4000-8000-00000d140001', repeat('1', 64)) $$,
   'P0425', 'requires READ COMMITTED', 'confirm_upload is refused under REPEATABLE READ'
 );
 reset role;

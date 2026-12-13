@@ -1,6 +1,8 @@
 -- M1 PR 10: private.confirm_upload (ADR 0014, OD20, sec N1/N4/N5): caller and uploader
 -- checks, the object read from storage.objects by the definer, P0409 vs upload_mismatch,
 -- received + one queued job, idempotent retries.
+-- PR 13: confirm_upload(uuid, uuid, text). Every call here passes the document's own
+-- sha256 (lpad(n, 64, '0')), so these cases are unchanged; the hash cases are in pgTAP 18.
 -- Fixture convention (ADR 0005): feed0000- ids, pgtap- slugs, @pgtap.test emails.
 begin;
 create extension if not exists pgtap with schema extensions;
@@ -70,7 +72,8 @@ create function pg_temp.pgtap_confirm(p_n integer, p_org uuid default 'feed0000-
 returns table (document_id uuid, status text, error_code text)
 language sql
 as $$
-  select * from private.confirm_upload(p_org, ('feed0000-0000-4000-8000-00000d1101' || lpad(p_n::text, 2, '0'))::uuid);
+  select * from private.confirm_upload(p_org, ('feed0000-0000-4000-8000-00000d1101' || lpad(p_n::text, 2, '0'))::uuid,
+                                       lpad(p_n::text, 64, '0'));
 $$;
 
 set local role authenticated;

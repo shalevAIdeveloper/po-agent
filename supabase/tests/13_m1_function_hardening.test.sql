@@ -2,17 +2,18 @@
 -- owner"): the definer functions and the seven trigger functions, table-driven.
 -- PR 11 adds private.claim_job (ADR 0013), EXECUTE for po_worker only.
 -- PR 12 adds the trigger function private.jobs_attempts_guard (M1-ATTEMPTS), EXECUTE for nobody.
+-- PR 13 replaces private.confirm_upload(uuid, uuid) with confirm_upload(uuid, uuid, text) (plan D1).
 -- Fixture convention (ADR 0005): feed0000- ids, pgtap- slugs, @pgtap.test emails.
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(19);
+select plan(20);
 
 create temporary table pgtap_m1_functions (sig text primary key, definer boolean not null) on commit drop;
 insert into pgtap_m1_functions (sig, definer) values
   ('private.user_org_ids(text[])', true),
   ('private.register_document(uuid,text,text,bigint,text,integer)', true),
-  ('private.confirm_upload(uuid,uuid)', true),
+  ('private.confirm_upload(uuid,uuid,text)', true),
   ('private.admin_rerun_document(uuid,text,text)', true),
   ('private.claim_job(text,integer)', true),
   ('private.documents_status_guard()', false),
@@ -29,6 +30,10 @@ select is_empty(
   $$ select sig from pgtap_m1_functions where to_regprocedure(sig) is null $$,
   'all thirteen M1 functions exist'
 );
+select ok(
+  to_regprocedure('private.confirm_upload(uuid,uuid)') is null,
+  'the PR 10 confirm_upload(uuid, uuid) is gone (PR 13: only the 3-arg signature confirms)'
+);
 
 -- ===== signatures (ADR 0014) =====
 select results_eq(
@@ -44,8 +49,8 @@ select results_eq(
      ('private.claim_job(text,integer)',
       'p_worker text, p_lease_seconds integer',
       'TABLE(job_id uuid, org_id uuid, document_id uuid, type text, lock_token uuid)'),
-     ('private.confirm_upload(uuid,uuid)',
-      'p_org_id uuid, p_document_id uuid',
+     ('private.confirm_upload(uuid,uuid,text)',
+      'p_org_id uuid, p_document_id uuid, p_object_sha256 text',
       'TABLE(document_id uuid, status text, error_code text)'),
      ('private.register_document(uuid,text,text,bigint,text,integer)',
       'p_org_id uuid, p_sha256 text, p_mime text, p_size_bytes bigint, p_original_filename text, p_daily_limit integer',
@@ -132,7 +137,7 @@ select results_eq(
   $$ values
      ('private.admin_rerun_document(uuid,text,text)', array['postgres']),
      ('private.claim_job(text,integer)', array['po_worker', 'postgres']),
-     ('private.confirm_upload(uuid,uuid)', array['authenticated', 'postgres']),
+     ('private.confirm_upload(uuid,uuid,text)', array['authenticated', 'postgres']),
      ('private.documents_insert_guard()', array['postgres']),
      ('private.documents_status_guard()', array['postgres']),
      ('private.extractions_insert_guard()', array['postgres']),
@@ -156,7 +161,7 @@ select results_eq(
   $$ select f.sig from pgtap_m1_functions f
      where has_function_privilege('authenticated', to_regprocedure(f.sig), 'EXECUTE')
      order by f.sig collate "C" $$,
-  $$ values ('private.confirm_upload(uuid,uuid)'),
+  $$ values ('private.confirm_upload(uuid,uuid,text)'),
             ('private.register_document(uuid,text,text,bigint,text,integer)'),
             ('private.user_org_ids(text[])') $$,
   'authenticated can execute exactly user_org_ids, register_document and confirm_upload (not claim_job)'
