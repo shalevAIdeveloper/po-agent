@@ -24,7 +24,7 @@ def test_protected_operations_declare_bearer_auth() -> None:
     schema = openapi_schema()
 
     assert "HTTPBearer" in schema["components"]["securitySchemes"]
-    for path in ("/me", "/orgs", "/orgs/current"):
+    for path in ("/me", "/orgs", "/orgs/current", "/documents", "/documents/{document_id}"):
         for operation in schema["paths"][path].values():
             assert {"HTTPBearer": []} in operation["security"], path
     assert "security" not in schema["paths"]["/health"]["get"]
@@ -40,6 +40,13 @@ ERROR_REF = {"$ref": "#/components/schemas/ErrorResponse"}
         ("/orgs", "post", {"400", "401", "409", "503"}),
         ("/orgs/current", "get", {"400", "401", "404", "503"}),
         ("/orgs/current", "patch", {"400", "401", "403", "404", "503"}),
+        (
+            "/documents",
+            "post",
+            {"400", "401", "404", "409", "413", "415", "422", "429", "500", "503"},
+        ),
+        ("/documents", "get", {"400", "401", "404", "500", "503"}),
+        ("/documents/{document_id}", "get", {"400", "401", "404", "500", "503"}),
     ],
 )
 def test_error_responses_are_typed(path: str, method: str, statuses: set[str]) -> None:
@@ -47,3 +54,20 @@ def test_error_responses_are_typed(path: str, method: str, statuses: set[str]) -
 
     for status in statuses:
         assert responses[status]["content"]["application/json"]["schema"] == ERROR_REF, status
+
+
+def test_upload_documents_its_multipart_body_and_both_success_codes() -> None:
+    operation = openapi_schema()["paths"]["/documents"]["post"]
+    schema = operation["requestBody"]["content"]["multipart/form-data"]["schema"]
+    assert schema["required"] == ["file"]
+    assert schema["properties"]["file"] == {"type": "string", "format": "binary"}
+    for status in ("200", "201"):
+        content = operation["responses"][status]["content"]["application/json"]["schema"]
+        assert content == {"$ref": "#/components/schemas/DocumentUploadResponse"}
+
+
+def test_document_schema_never_exposes_internal_fields() -> None:
+    schemas = openapi_schema()["components"]["schemas"]
+    for name in ("Document", "DocumentUploadResponse"):
+        for hidden in ("sha256", "storage_path", "uploaded_by", "sender_email", "org_id"):
+            assert hidden not in schemas[name]["properties"], (name, hidden)

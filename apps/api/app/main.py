@@ -8,14 +8,22 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app import __version__
-from app.api.routes import health, me, orgs
+from app.api.routes import documents, health, me, orgs
 from app.auth.jwt import JwksClient, KeySource
 from app.config import API_REQUIRED_OUTSIDE_LOCAL, AppEnv, Settings, get_settings
 from app.db import DatabaseBusyError, dispose_engine
 from app.logging import configure_logging
 from app.middleware import REQUEST_ID_HEADER, request_context
 from app.secret_guard import enforce_no_admin_secrets
+from app.services.documents import (
+    DocumentServiceError,
+    DocumentsInternalError,
+    SqlDocumentsDb,
+    Storage,
+)
 from app.services.orgs import OrgServiceError
+from app.storage import StorageClient
+from app.uploads import UploadError, UploadSlots
 
 log = structlog.get_logger(__name__)
 
@@ -45,9 +53,34 @@ def require_api_settings(settings: Settings) -> None:
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     yield
+    owned: StorageClient | None = app.state.owned_storage
+    if owned is not None:
+        await owned.aclose()
     await dispose_engine()
+
+
+def _error_body(status_code: int, code: str, retry_after: int | None) -> JSONResponse:
+    headers = {"Retry-After": str(retry_after)} if retry_after is not None else None
+    return JSONResponse(status_code=status_code, content={"detail": code}, headers=headers)
+
+
+async def handle_upload_error(_request: Request, error: Exception) -> JSONResponse:
+    if not isinstance(error, UploadError):
+        raise error
+    return _error_body(error.status, error.code, error.retry_after)
+
+
+async def handle_document_service_error(_request: Request, error: Exception) -> JSONResponse:
+    if not isinstance(error, DocumentServiceError):
+        raise error
+    return _error_body(error.status, error.code, error.retry_after)
+
+
+async def handle_documents_internal_error(_request: Request, error: Exception) -> JSONResponse:
+    # Logged where it happened (SQLSTATE only); the body says nothing more.
+    return _error_body(500, DocumentsInternalError.code, None)
 
 
 async def handle_org_service_error(_request: Request, error: Exception) -> JSONResponse:
@@ -67,7 +100,13 @@ async def handle_database_busy(_request: Request, _error: Exception) -> JSONResp
     )
 
 
-def create_app(settings: Settings | None = None, *, jwks: KeySource | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    jwks: KeySource | None = None,
+    storage: Storage | None = None,
+    documents_db: SqlDocumentsDb | None = None,
+) -> FastAPI:
     # P4 (ADR 0013, Q-PR11-6): the API never holds an admin key; checked before Settings.
     enforce_no_admin_secrets(os.environ)
     settings = settings or get_settings()
@@ -93,6 +132,17 @@ def create_app(settings: Settings | None = None, *, jwks: KeySource | None = Non
     app.state.settings = settings
     # Tests inject a static key source; otherwise keys come from the project's JWKS.
     app.state.jwks = jwks or (JwksClient(settings.jwks_url) if settings.jwks_url else None)
+    # Uploads (M1 PR 13): Storage as the caller; tests inject a fake or a client over
+    # a mock transport. Unconfigured locally, an upload is a 500 (logged).
+    owned_storage = None
+    if storage is None and settings.supabase_url and settings.supabase_publishable_key:
+        owned_storage = StorageClient.create(
+            settings.supabase_url, publishable_key=settings.supabase_publishable_key
+        )
+    app.state.owned_storage = owned_storage
+    app.state.storage = storage or owned_storage
+    app.state.documents_db = documents_db or SqlDocumentsDb()
+    app.state.upload_slots = UploadSlots()
 
     app.middleware("http")(request_context)
     if settings.web_origin:
@@ -108,9 +158,13 @@ def create_app(settings: Settings | None = None, *, jwks: KeySource | None = Non
 
     app.add_exception_handler(OrgServiceError, handle_org_service_error)
     app.add_exception_handler(DatabaseBusyError, handle_database_busy)
+    app.add_exception_handler(UploadError, handle_upload_error)
+    app.add_exception_handler(DocumentServiceError, handle_document_service_error)
+    app.add_exception_handler(DocumentsInternalError, handle_documents_internal_error)
     app.include_router(health.router)
     app.include_router(me.router)
     app.include_router(orgs.router)
+    app.include_router(documents.router)
     return app
 
 
