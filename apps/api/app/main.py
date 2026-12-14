@@ -2,6 +2,7 @@ import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+import structlog
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -9,12 +10,38 @@ from fastapi.responses import JSONResponse
 from app import __version__
 from app.api.routes import health, me, orgs
 from app.auth.jwt import JwksClient, KeySource
-from app.config import AppEnv, Settings, get_settings
+from app.config import API_REQUIRED_OUTSIDE_LOCAL, AppEnv, Settings, get_settings
 from app.db import DatabaseBusyError, dispose_engine
 from app.logging import configure_logging
 from app.middleware import REQUEST_ID_HEADER, request_context
 from app.secret_guard import enforce_no_admin_secrets
 from app.services.orgs import OrgServiceError
+
+log = structlog.get_logger(__name__)
+
+
+class ApiSettingsMissingError(RuntimeError):
+    """The API can't start outside local without these; carries variable names only."""
+
+    def __init__(self, variables: tuple[str, ...]) -> None:
+        self.variables = variables
+        super().__init__(f"missing required API settings outside local: {', '.join(variables)}")
+
+
+def require_api_settings(settings: Settings) -> None:
+    """Outside APP_ENV=local, refuse to start without the API's upload settings (D8).
+
+    Not a Settings validator: the worker shares Settings and has neither variable
+    (Q-PR13-7). The error and the log line name the variables, never a value.
+    """
+    if settings.app_env is AppEnv.LOCAL:
+        return
+    missing = tuple(
+        name.upper() for name in API_REQUIRED_OUTSIDE_LOCAL if getattr(settings, name) is None
+    )
+    if missing:
+        log.error("startup.refused", variables=list(missing))
+        raise ApiSettingsMissingError(missing)
 
 
 @asynccontextmanager
@@ -45,6 +72,8 @@ def create_app(settings: Settings | None = None, *, jwks: KeySource | None = Non
     enforce_no_admin_secrets(os.environ)
     settings = settings or get_settings()
     configure_logging(settings.log_level)
+    # After the secret scan (P5: the images smoke expects that refusal first).
+    require_api_settings(settings)
 
     # Interactive docs and the schema only locally (L5); the web's types come from the
     # committed openapi.json, never from a deployed API.

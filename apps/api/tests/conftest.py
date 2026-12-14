@@ -29,6 +29,9 @@ _SETTINGS_ENV_VARS = (
     "LLM_MAX_RETRIES",
     "LLM_MAX_OUTPUT_TOKENS",
     "LLM_EFFORT",
+    # The API's upload settings (M1 PR 13, D8).
+    "SUPABASE_PUBLISHABLE_KEY",
+    "EXTRACTION_DAILY_LIMIT_PER_ORG",
     # Read by the anthropic SDK itself.
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",

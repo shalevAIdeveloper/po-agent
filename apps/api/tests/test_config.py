@@ -372,3 +372,79 @@ def test_a_bad_lease_from_the_environment_is_named_not_echoed(
         Settings(_env_file=None)
 
     assert "123456789" not in str(excinfo.value)
+
+
+# ===== D8 (M1 PR 13): the API's upload settings =====
+PUBLISHABLE_KEY = "sb_publishable_" + "AbC-123_xyz"
+
+
+def test_local_default_daily_limit_200() -> None:
+    settings = Settings(_env_file=None)
+
+    assert settings.extraction_daily_limit_per_org is None
+    assert settings.daily_limit_per_org == 200
+
+
+@pytest.mark.parametrize("limit", [1, 200, 1000])
+def test_daily_limit_bounds_1_to_1000(limit: int) -> None:
+    settings = Settings(_env_file=None, extraction_daily_limit_per_org=limit)
+
+    assert settings.daily_limit_per_org == limit
+
+
+@pytest.mark.parametrize("limit", ["0", "-1", "1001", "99999", "abc"])
+def test_daily_limit_outside_1_to_1000_is_refused_without_echoing(
+    limit: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EXTRACTION_DAILY_LIMIT_PER_ORG", limit)
+
+    with pytest.raises(ValidationError, match="extraction_daily_limit_per_org") as excinfo:
+        Settings(_env_file=None)
+
+    assert f"input_value='{limit}'" not in str(excinfo.value)
+    assert f"input_value={limit}" not in str(excinfo.value)
+
+
+def test_publishable_key_pattern() -> None:
+    assert (
+        Settings(_env_file=None, supabase_publishable_key=PUBLISHABLE_KEY).supabase_publishable_key
+        == PUBLISHABLE_KEY
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "sb_secret_abc",
+        "sb_publishable_",
+        "sb_publishable_ab c",
+        "sb_publishable_abc\n",
+        "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.sig",
+        " sb_publishable_abc",
+    ],
+)
+def test_publishable_key_pattern_refuses_other_values(value: str) -> None:
+    with pytest.raises(ValidationError, match="supabase_publishable_key"):
+        Settings(_env_file=None, supabase_publishable_key=value)
+
+
+def test_the_daily_limit_has_no_default_outside_local(monkeypatch: pytest.MonkeyPatch) -> None:
+    _cloud_env(monkeypatch)
+    settings = Settings(_env_file=None)
+
+    with pytest.raises(RuntimeError, match="EXTRACTION_DAILY_LIMIT_PER_ORG"):
+        _ = settings.daily_limit_per_org
+
+
+def test_worker_starts_without_api_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Settings is shared with the worker, which has neither variable (Q-PR13-7): it must
+    # load outside local without them; only the API's create_app requires them.
+    from app.worker import __main__ as worker_entry
+
+    _cloud_env(monkeypatch)
+
+    settings = Settings(_env_file=None)
+
+    assert settings.supabase_publishable_key is None
+    assert settings.extraction_daily_limit_per_org is None
+    assert not hasattr(worker_entry, "require_api_settings")
