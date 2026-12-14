@@ -164,6 +164,42 @@ async def test_non_file_part_is_refused_at_its_headers() -> None:
     assert stream.consumed == 1  # refused in the first chunk, the rest never read
 
 
+def test_body_cap_is_the_file_cap_plus_16_kib() -> None:
+    # Pinned as a number: a test that only reads the constant moves with it.
+    assert MAX_BODY_BYTES == 20 * 1024 * 1024 + 16 * 1024
+
+
+async def test_declared_length_at_the_body_cap_is_read() -> None:
+    upload = await read_upload(
+        content_type=CONTENT_TYPE,
+        content_length=str(MAX_BODY_BYTES),
+        chunks=Stream([body(part(PDF))]),
+    )
+    assert upload.size == len(PDF)
+
+
+async def test_body_of_exactly_the_body_cap_passes() -> None:
+    # The epilogue after the closing boundary is ignored by the parser but counted.
+    raw = body(part(PDF))
+    raw += b"x" * (MAX_BODY_BYTES - len(raw))
+    assert len(raw) == MAX_BODY_BYTES
+    upload = await read(raw, length=False)
+    assert upload.size == len(PDF)
+
+
+async def test_file_cap_stops_reading_before_the_body_cap() -> None:
+    # The file passes MAX_FILE_BYTES well inside the body cap: reading stops at that
+    # chunk, not when the body cap or the end of the stream is reached.
+    chunk = 1024
+    head = part(b"", filename=b"big.pdf").removesuffix(b"\r\n")
+    first = PDF[:9] + b"0" * (chunk - 9)
+    stream = Stream([head, first, *([b"0" * chunk] * (MAX_FILE_BYTES // chunk + 8))])
+    with pytest.raises(UploadError) as caught:
+        await read_upload(content_type=CONTENT_TYPE, content_length=None, chunks=stream)
+    assert (caught.value.status, caught.value.code) == (413, "file_too_large")
+    assert stream.consumed == 1 + MAX_FILE_BYTES // chunk + 1
+
+
 async def test_header_flood_is_bounded() -> None:
     flood = (
         b"--"
@@ -175,6 +211,22 @@ async def test_header_flood_is_bounded() -> None:
         + b"\r\n"
     )
     await expect_error(body(flood), 422, "invalid_request")
+
+
+async def test_one_long_part_header_line_is_refused() -> None:
+    # Two lines (under the count cap), one of them over MAX_PART_HEADER_BYTES (8 KiB).
+    long_line = (
+        b"--"
+        + BOUNDARY.encode()
+        + b"\r\n"
+        + b"X-Pad: "
+        + b"a" * (9 * 1024)
+        + b"\r\n"
+        + b'Content-Disposition: form-data; name="file"; filename="a.pdf"\r\n\r\n'
+        + PDF
+        + b"\r\n"
+    )
+    await expect_error(body(long_line), 422, "invalid_request")
 
 
 async def test_empty_file_is_422() -> None:
@@ -206,6 +258,24 @@ async def test_unknown_field_is_422() -> None:
     await expect_error(
         body(part(b"x", name="note", filename=None), part(PDF)), 422, "invalid_request"
     )
+
+
+async def test_file_under_another_field_name_is_422() -> None:
+    await expect_error(body(part(PDF, name="attachment")), 422, "invalid_request")
+
+
+async def test_disposition_other_than_form_data_is_422() -> None:
+    disposition = b'attachment; name="file"; filename="po.pdf"'
+    await expect_error(body(part(PDF, disposition=disposition)), 422, "invalid_request")
+
+
+async def test_two_content_disposition_headers_are_422() -> None:
+    twice = (
+        b"--" + BOUNDARY.encode() + b"\r\n"
+        b'Content-Disposition: form-data; name="file"; filename="a.pdf"\r\n'
+        b'Content-Disposition: form-data; name="file"; filename="b.pdf"\r\n\r\n' + PDF + b"\r\n"
+    )
+    await expect_error(body(twice), 422, "invalid_request")
 
 
 async def test_missing_file_part_is_422() -> None:
