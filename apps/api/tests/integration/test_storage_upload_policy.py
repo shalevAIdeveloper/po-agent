@@ -169,21 +169,40 @@ async def test_no_read_after_confirm(world: World, outcome: str) -> None:
     assert storage_status(await _read(world, world.uploader, path)) in (400, 403, 404)
 
 
+# A policy refusal: storage-api answers 400 with statusCode 403, or 404 when RLS hides the
+# row. A malformed request (400) or a storage failure (5xx) is not a refusal, so each test
+# also runs the same request with the secret key as a positive control (`sec` T11 L-3).
+REFUSED = (403, 404)
+
+
+async def _as_service(world: World, method: str, url: str, json_body: object = None) -> int:
+    key = world.env.secret_key
+    async with httpx.AsyncClient(base_url=world.env.supabase_url, timeout=60) as client:
+        response = await client.request(
+            method,
+            url,
+            headers={"apikey": key, "Authorization": f"Bearer {key}"},
+            json=json_body,
+        )
+    return storage_status(response)
+
+
+async def _sign(world: World, user: User, path: str, expires_in: int) -> httpx.Response:
+    return await _call(
+        world, user, "POST", f"/storage/v1/object/sign/{BUCKET}/{path}", {"expiresIn": expires_in}
+    )
+
+
 @pytest.mark.parametrize("outcome", ["received", "failed"])
 async def test_pending_signed_download_url_cannot_be_created_or_used(
     world: World, outcome: str
 ) -> None:
     document_id, path = await _pending_with_object(world)
+    sign_url = f"/storage/v1/object/sign/{BUCKET}/{path}"
+    assert await _as_service(world, "POST", sign_url, {"expiresIn": 60}) == 200  # control
 
     # While pending: no signed download URL can be minted, one at a time or in bulk.
-    sign = await _call(
-        world,
-        world.uploader,
-        "POST",
-        f"/storage/v1/object/sign/{BUCKET}/{path}",
-        {"expiresIn": 315360000},
-    )
-    assert storage_status(sign) != 200
+    assert storage_status(await _sign(world, world.uploader, path, 315360000)) in REFUSED
     many = await _call(
         world,
         world.uploader,
@@ -191,21 +210,15 @@ async def test_pending_signed_download_url_cannot_be_created_or_used(
         f"/storage/v1/object/sign/{BUCKET}",
         {"expiresIn": 315360000, "paths": [path]},
     )
+    assert storage_status(many) in (200, *REFUSED)
     urls = many.json() if many.status_code == 200 else []
     assert not any(isinstance(item, dict) and item.get("signedURL") for item in urls)
 
     await _end(world, document_id, outcome)
 
     # After the end: still no URL, and no read either.
-    after = await _call(
-        world,
-        world.uploader,
-        "POST",
-        f"/storage/v1/object/sign/{BUCKET}/{path}",
-        {"expiresIn": 60},
-    )
-    assert storage_status(after) != 200
-    assert storage_status(await _read(world, world.uploader, path)) != 200
+    assert storage_status(await _sign(world, world.uploader, path, 60)) in REFUSED
+    assert storage_status(await _read(world, world.uploader, path)) in REFUSED
 
 
 @pytest.mark.parametrize("target", ["new_path", "existing_object"])
@@ -223,26 +236,70 @@ async def test_upsert_refused_with_the_select_policy(world: World, target: str) 
         assert await object_bytes(world, path) == PDF
 
 
+async def _sign_upload(world: World, user: User, path: str, upsert: bool) -> httpx.Response:
+    async with httpx.AsyncClient(base_url=world.env.supabase_url, timeout=60) as client:
+        return await client.post(
+            f"/storage/v1/object/upload/sign/{BUCKET}/{path}",
+            headers={**user_headers(world, user), "x-upsert": "true" if upsert else "false"},
+        )
+
+
+@pytest.mark.parametrize("stage", ["new_path", "existing_object", "after_confirm"])
+async def test_signed_upload_url_with_upsert_is_refused(world: World, stage: str) -> None:
+    """`sec` T11 M-2: a signed upload writes as superuser with the upsert flag from its
+    token, so an upsert URL would let the uploader overwrite the object after confirm."""
+    if stage == "new_path":
+        path = await world.register(world.org_a, world.uploader)
+    else:
+        document_id, path = await _pending_with_object(world)
+        if stage == "after_confirm":
+            await _end(world, document_id, "received")
+
+    signed = await _sign_upload(world, world.uploader, path, upsert=True)
+    if signed.status_code == 200:
+        # Signing passed: the write itself must still not replace or create anything.
+        async with httpx.AsyncClient(base_url=world.env.supabase_url, timeout=60) as client:
+            await client.put(
+                f"/storage/v1{signed.json()['url']}",
+                headers={
+                    "apikey": world.env.publishable_key,
+                    "Content-Type": "application/pdf",
+                    "x-upsert": "true",
+                },
+                content=b"%PDF-1.4\nreplaced",
+            )
+    assert storage_status(signed) in REFUSED
+    if stage == "new_path":
+        assert await stored_object(world, path) is None
+    else:
+        assert await object_bytes(world, path) == PDF
+
+
 async def test_list_info_head_copy_refused_for_pending_object(world: World) -> None:
     _document_id, path = await _pending_with_object(world)
     target = await world.register(world.org_a, world.uploader)
+    prefix = path.rsplit("/", 1)[0] + "/"
+    name = path.rsplit("/", 1)[1]
 
-    listed = await _call(
-        world,
-        world.uploader,
-        "POST",
-        f"/storage/v1/object/list/{BUCKET}",
-        {"prefix": path.rsplit("/", 1)[0] + "/"},
-    )
-    assert listed.status_code != 200 or listed.json() == []
-    info = await _call(
-        world, world.uploader, "GET", f"/storage/v1/object/info/authenticated/{BUCKET}/{path}"
-    )
-    assert storage_status(info) != 200
-    head = await _call(
-        world, world.uploader, "HEAD", f"/storage/v1/object/authenticated/{BUCKET}/{path}"
-    )
-    assert head.status_code != 200
+    for url, body in (
+        (f"/storage/v1/object/list/{BUCKET}", {"prefix": prefix}),
+        (f"/storage/v1/object/list-v2/{BUCKET}", {"prefix": prefix}),
+    ):
+        control = await _as_service(world, "POST", url, body)
+        assert control == 200, url
+        listed = await _call(world, world.uploader, "POST", url, body)
+        assert storage_status(listed) in (200, *REFUSED), url
+        assert name not in (listed.text if listed.status_code == 200 else ""), url
+
+    info_url = f"/storage/v1/object/info/authenticated/{BUCKET}/{path}"
+    assert await _as_service(world, "GET", info_url) == 200
+    assert storage_status(await _call(world, world.uploader, "GET", info_url)) in REFUSED
+
+    head_url = f"/storage/v1/object/authenticated/{BUCKET}/{path}"
+    assert await _as_service(world, "HEAD", head_url) == 200
+    head = await _call(world, world.uploader, "HEAD", head_url)
+    assert head.status_code in (400, *REFUSED)  # a HEAD error has no body to read
+
     copy = await _call(
         world,
         world.uploader,
@@ -250,5 +307,9 @@ async def test_list_info_head_copy_refused_for_pending_object(world: World) -> N
         "/storage/v1/object/copy",
         {"bucketId": BUCKET, "sourceKey": path, "destinationKey": target},
     )
-    assert storage_status(copy) != 200
+    assert storage_status(copy) in REFUSED
     assert await stored_object(world, target) is None
+    # Control, after the refusal and into another path: the same copy works with the key.
+    control_target = await world.register(world.org_a, world.uploader)
+    copy_body = {"bucketId": BUCKET, "sourceKey": path, "destinationKey": control_target}
+    assert await _as_service(world, "POST", "/storage/v1/object/copy", copy_body) == 200
