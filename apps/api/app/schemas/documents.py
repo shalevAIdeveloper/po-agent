@@ -36,10 +36,3 @@ class DocumentUploadResponse(Document):
 
 class DocumentList(BaseModel):
     documents: list[Document]
-
-
-# The columns behind `Document`, in its field order (schema-qualified reads only).
-DOCUMENT_COLUMNS = (
-    "d.id, d.status, d.error_code, d.mime, d.size_bytes, d.original_filename,"
-    " d.page_count, d.source, d.received_at, d.created_at, d.updated_at"
-)

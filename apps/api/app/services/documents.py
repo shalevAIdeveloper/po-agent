@@ -7,13 +7,22 @@ other code is a generic 500, logged with the SQLSTATE only (a message can quote 
 """
 
 import math
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Final, Literal
+from typing import Any, Final, Literal, Protocol, cast
+from uuid import UUID
 
 import structlog
+from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db import sqlstate
+from app.auth.jwt import VerifiedToken
+from app.db import run_as_user, sqlstate
+from app.schemas.documents import Document, DocumentUploadResponse
+from app.storage import ObjectExistsError, StorageError
+from app.uploads import ReceivedUpload
 
 log = structlog.get_logger(__name__)
 
@@ -69,3 +78,230 @@ def map_db_error(error: DBAPIError, *, op: Op, now: datetime) -> Exception:
     # P0425 (wrong isolation: our bug) and every native code.
     log.error("documents.db_error", sqlstate=code)
     return DocumentsInternalError()
+
+
+# --- the database side --------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Registration:
+    """`register_document`'s answer. `duplicate` with `awaiting_upload` is another
+    member's upload in progress; without `duplicate`, the caller's own pending row."""
+
+    document_id: UUID
+    duplicate: bool
+    status: str
+
+
+@dataclass(frozen=True, slots=True)
+class ConfirmResult:
+    status: str
+    error_code: str | None
+
+
+class DocumentsDb(Protocol):
+    async def register(
+        self, user: VerifiedToken, org_id: UUID, upload: ReceivedUpload, daily_limit: int
+    ) -> tuple[Registration, Document | None]: ...
+
+    async def confirm(
+        self, user: VerifiedToken, org_id: UUID, document_id: UUID, object_sha256: str
+    ) -> tuple[ConfirmResult, Document | None]: ...
+
+
+class Storage(Protocol):
+    async def upload(
+        self,
+        *,
+        token: str,
+        org_id: UUID,
+        document_id: UUID,
+        storage_path: str,
+        data: bytes,
+        mime: str,
+    ) -> None: ...
+
+    async def read_back_sha256(
+        self, *, token: str, org_id: UUID, document_id: UUID, storage_path: str
+    ) -> str: ...
+
+
+Run = Callable[[Mapping[str, Any], Callable[[AsyncSession], Awaitable[Any]]], Awaitable[Any]]
+
+_REGISTER = text(
+    "select r.document_id, r.duplicate, r.status, r.error_code"
+    " from private.register_document(:org_id, :sha256, :mime, :size, :filename, :daily_limit) r"
+)
+_CONFIRM = text(
+    "select c.status, c.error_code"
+    " from private.confirm_upload(:org_id, :document_id, :object_sha256) c"
+)
+# The columns behind `Document`, in its field order.
+_COLUMNS = (
+    "d.id, d.status, d.error_code, d.mime, d.size_bytes, d.original_filename,"
+    " d.page_count, d.source, d.received_at, d.created_at, d.updated_at"
+)
+_FROM = "from public.documents d"
+_SELECT_ONE = text(f"select {_COLUMNS} {_FROM} where d.org_id = :org_id and d.id = :document_id")
+_SELECT_PAGE = text(
+    f"select {_COLUMNS} {_FROM}"
+    " where d.org_id = :org_id order by d.created_at desc, d.id desc limit :limit"
+)
+
+
+async def _fetch(session: AsyncSession, org_id: UUID, document_id: UUID) -> Document | None:
+    row = (
+        await session.execute(_SELECT_ONE, {"org_id": org_id, "document_id": document_id})
+    ).one_or_none()
+    return Document.model_validate(row._mapping) if row is not None else None
+
+
+class SqlDocumentsDb:
+    """One short RLS transaction per call (`run_as_user`); errors mapped by `map_db_error`."""
+
+    def __init__(self, run: Run = run_as_user, clock: Callable[[], datetime] | None = None):
+        self._run = run
+        self._clock = clock or (lambda: datetime.now(UTC))
+
+    async def _call[T](
+        self, op: Op, user: VerifiedToken, work: Callable[[AsyncSession], Awaitable[T]]
+    ) -> T:
+        try:
+            return cast(T, await self._run(user.claims, work))
+        except DBAPIError as error:
+            raise map_db_error(error, op=op, now=self._clock()) from None
+
+    async def register(
+        self, user: VerifiedToken, org_id: UUID, upload: ReceivedUpload, daily_limit: int
+    ) -> tuple[Registration, Document | None]:
+        async def work(session: AsyncSession) -> tuple[Registration, Document | None]:
+            row = (
+                await session.execute(
+                    _REGISTER,
+                    {
+                        "org_id": org_id,
+                        "sha256": upload.sha256,
+                        "mime": upload.mime,
+                        "size": upload.size,
+                        "filename": upload.filename,
+                        "daily_limit": daily_limit,
+                    },
+                )
+            ).one()
+            registration = Registration(row.document_id, row.duplicate, row.status)
+            existing = None
+            if registration.duplicate and registration.status != "awaiting_upload":
+                existing = await _fetch(session, org_id, registration.document_id)
+            return registration, existing
+
+        return await self._call("register", user, work)
+
+    async def confirm(
+        self, user: VerifiedToken, org_id: UUID, document_id: UUID, object_sha256: str
+    ) -> tuple[ConfirmResult, Document | None]:
+        async def work(session: AsyncSession) -> tuple[ConfirmResult, Document | None]:
+            row = (
+                await session.execute(
+                    _CONFIRM,
+                    {"org_id": org_id, "document_id": document_id, "object_sha256": object_sha256},
+                )
+            ).one()
+            result = ConfirmResult(row.status, row.error_code)
+            confirmed = await _fetch(session, org_id, document_id)
+            return result, confirmed
+
+        return await self._call("confirm", user, work)
+
+    async def get(self, user: VerifiedToken, org_id: UUID, document_id: UUID) -> Document:
+        async def work(session: AsyncSession) -> Document | None:
+            return await _fetch(session, org_id, document_id)
+
+        found = await self._call("read", user, work)
+        if found is None:
+            raise DocumentServiceError(404, "document_not_found")
+        return found
+
+    async def list_documents(self, user: VerifiedToken, org_id: UUID, limit: int) -> list[Document]:
+        async def work(session: AsyncSession) -> list[Document]:
+            rows = await session.execute(_SELECT_PAGE, {"org_id": org_id, "limit": limit})
+            return [Document.model_validate(row._mapping) for row in rows]
+
+        return await self._call("read", user, work)
+
+
+# --- the upload flow ----------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class UploadResult:
+    document: DocumentUploadResponse
+    created: bool  # 201 when the upload was confirmed now, 200 for a duplicate
+
+
+async def upload_document(
+    *,
+    user: VerifiedToken,
+    org_id: UUID,
+    upload: ReceivedUpload,
+    db: DocumentsDb,
+    storage: Storage,
+    daily_limit: int,
+) -> UploadResult:
+    """register -> storage (outside any transaction) -> confirm with the object's hash."""
+    if user.token is None:
+        # get_current_user always sets it: a route without it is our bug.
+        log.error("documents.token_missing")
+        raise DocumentsInternalError
+    token = user.token.get_secret_value()
+
+    registration, existing = await db.register(user, org_id, upload, daily_limit)
+    if registration.duplicate:
+        if registration.status == "awaiting_upload":
+            # Another member's upload in progress: no id, nothing about it (sec L3).
+            raise DocumentServiceError(409, "upload_in_progress")
+        if existing is None:
+            log.error("documents.duplicate_not_visible")
+            raise DocumentsInternalError
+        return UploadResult(
+            DocumentUploadResponse(**existing.model_dump(), duplicate=True), created=False
+        )
+
+    document_id = registration.document_id
+    path = f"{org_id}/{document_id}/original"
+    try:
+        try:
+            await storage.upload(
+                token=token,
+                org_id=org_id,
+                document_id=document_id,
+                storage_path=path,
+                data=upload.data,
+                mime=upload.mime,
+            )
+            object_sha256 = upload.sha256  # storage is insert-only: these are our bytes
+        except ObjectExistsError:
+            # Someone stored an object first: an earlier try of ours, or other bytes put
+            # there directly (sec M2). Only its own hash may be confirmed (D1).
+            object_sha256 = await storage.read_back_sha256(
+                token=token, org_id=org_id, document_id=document_id, storage_path=path
+            )
+    except StorageError as error:
+        if error.code == "upload_incomplete":
+            raise DocumentServiceError(
+                409, error.code, retry_after=UPLOAD_INCOMPLETE_RETRY_AFTER_SECONDS
+            ) from None
+        if error.status >= 500 and error.code == "internal_error":
+            raise DocumentsInternalError from None
+        raise DocumentServiceError(
+            error.status, error.code, retry_after=error.retry_after
+        ) from None
+
+    result, confirmed = await db.confirm(user, org_id, document_id, object_sha256)
+    if result.status == "received" and confirmed is not None:
+        return UploadResult(
+            DocumentUploadResponse(**confirmed.model_dump(), duplicate=False), created=True
+        )
+    if result.status == "failed" and result.error_code == "upload_mismatch":
+        raise DocumentServiceError(422, "upload_mismatch")
+    log.error("documents.confirm_unexpected", status=result.status)
+    raise DocumentsInternalError
