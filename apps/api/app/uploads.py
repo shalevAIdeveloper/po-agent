@@ -10,27 +10,37 @@ Untrusted input: the filename is display data (never logged, never used for the 
 neither it nor the bytes appear in an error, a log line or a repr.
 """
 
+import hashlib
 import unicodedata
 from collections.abc import AsyncIterable, AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
-from app.extraction.inputs.detect import DocumentKind
-from app.extraction.inputs.limits import MAX_FILE_BYTES
+from python_multipart.exceptions import MultipartParseError
+from python_multipart.multipart import MultipartParser, parse_options_header
+
+from app.extraction.inputs.detect import DocumentKind, detect_kind
+from app.extraction.inputs.errors import InputError
+from app.extraction.inputs.limits import MAX_FILE_BYTES, UPLOAD_MIME_BY_KIND
+
+if TYPE_CHECKING:  # the TypedDict exists only for type checkers in python-multipart
+    from python_multipart.multipart import MultipartCallbacks
 
 # Room for the multipart framing around the one file part (boundaries, part headers).
 MULTIPART_OVERHEAD: Final = 16 * 1024
 MAX_BODY_BYTES: Final = MAX_FILE_BYTES + MULTIPART_OVERHEAD
-# All header lines of one part together (a header flood is refused well before the cap).
+# One part header line, and header lines per part: a header flood is refused long before
+# the body cap.
 MAX_PART_HEADER_BYTES: Final = 8 * 1024
+MAX_PART_HEADERS: Final = 8
 # Uploads held in memory at once per API process (Q-PR13-8: up to 20 MB each + detection).
 UPLOAD_CONCURRENCY: Final = 4
 BUSY_RETRY_AFTER_SECONDS: Final = 2
 MAX_FILENAME_CHARS: Final = 255
 FILE_FIELD: Final = b"file"
 
-# Bidi embedding, override and isolate controls: they can make "invoice‮fdp.exe" display
+# Bidi embedding, override and isolate controls: they can make "invoice<U+202E>fdp.exe" display
 # as "invoiceexe.pdf" (Q-PR13-9).
 _BIDI_CONTROLS: Final = frozenset(
     {*map(chr, range(0x202A, 0x202F)), *map(chr, range(0x2066, 0x206A))}
@@ -103,4 +113,132 @@ async def read_upload(
     content_length: str | None,
     chunks: AsyncIterable[bytes],
 ) -> ReceivedUpload:
-    raise NotImplementedError  # part B
+    """Reads one `multipart/form-data` body holding exactly one part named `file`.
+
+    Raises UploadError: 413 `file_too_large`, 415 `unsupported_media_type` or the
+    detection code, 422 `invalid_request` / `invalid_filename` / `empty_file`.
+    """
+    boundary = _boundary(content_type)
+    if content_length is not None:
+        if not content_length.isdigit():
+            raise UploadError(422, "invalid_request")
+        if int(content_length) > MAX_BODY_BYTES:
+            raise UploadError(413, "file_too_large")
+
+    collector = _Collector()
+    parser = MultipartParser(
+        boundary,
+        collector.callbacks(),
+        max_header_count=MAX_PART_HEADERS,
+        max_header_size=MAX_PART_HEADER_BYTES,
+    )
+    total = 0
+    try:
+        async for chunk in chunks:
+            total += len(chunk)
+            if total > MAX_BODY_BYTES:
+                raise UploadError(413, "file_too_large")
+            parser.write(chunk)
+        parser.finalize()
+    except MultipartParseError:
+        raise UploadError(422, "invalid_request") from None
+    return collector.result()
+
+
+def _boundary(content_type: str | None) -> bytes:
+    if content_type is None:
+        raise UploadError(415, "unsupported_media_type")
+    ctype, options = parse_options_header(content_type)
+    boundary = options.get(b"boundary", b"")
+    if ctype != b"multipart/form-data" or not boundary:
+        raise UploadError(415, "unsupported_media_type")
+    return boundary
+
+
+class _Collector:
+    """Parser callbacks: the one file part's name, bytes, size and running hash."""
+
+    def __init__(self) -> None:
+        self._header_name = bytearray()
+        self._header_value = bytearray()
+        self._disposition: bytes | None = None
+        self._in_file = False
+        self._parts = 0
+        self._ended = False
+        self.filename: str | None = None
+        self.data = bytearray()
+        self.hasher = hashlib.sha256()
+
+    def callbacks(self) -> "MultipartCallbacks":
+        return {
+            "on_part_begin": self._part_begin,
+            "on_header_field": self._header_field,
+            "on_header_value": self._header_value_data,
+            "on_header_end": self._header_end,
+            "on_headers_finished": self._headers_finished,
+            "on_part_data": self._part_data,
+            "on_end": self._end,
+        }
+
+    def _part_begin(self) -> None:
+        self._parts += 1
+        if self._parts > 1:
+            raise UploadError(422, "invalid_request")  # a second part of any kind
+        self._disposition = None
+
+    def _header_field(self, data: bytes, start: int, end: int) -> None:
+        self._header_name += data[start:end]
+
+    def _header_value_data(self, data: bytes, start: int, end: int) -> None:
+        self._header_value += data[start:end]
+
+    def _header_end(self) -> None:
+        if bytes(self._header_name).strip().lower() == b"content-disposition":
+            if self._disposition is not None:
+                raise UploadError(422, "invalid_request")
+            self._disposition = bytes(self._header_value).strip()
+        self._header_name.clear()
+        self._header_value.clear()
+
+    def _headers_finished(self) -> None:
+        if self._disposition is None:
+            raise UploadError(422, "invalid_request")
+        kind, options = parse_options_header(self._disposition)
+        if kind != b"form-data" or options.get(b"name") != FILE_FIELD:
+            raise UploadError(422, "invalid_request")
+        raw_name = options.get(b"filename")
+        if raw_name is None:  # `filename*` alone is ignored by the parser (P4)
+            raise UploadError(422, "invalid_request")
+        self.filename = clean_filename(raw_name)
+        self._in_file = True
+
+    def _part_data(self, data: bytes, start: int, end: int) -> None:
+        if not self._in_file:
+            return
+        piece = data[start:end]
+        if len(self.data) + len(piece) > MAX_FILE_BYTES:
+            raise UploadError(413, "file_too_large")
+        self.data += piece
+        self.hasher.update(piece)
+
+    def _end(self) -> None:
+        self._ended = True
+
+    def result(self) -> ReceivedUpload:
+        if not self._ended or self.filename is None:
+            raise UploadError(422, "invalid_request")  # truncated, or no file part
+        if not self.data:
+            raise UploadError(422, "empty_file")
+        data = bytes(self.data)
+        try:
+            kind = detect_kind(data)
+        except InputError as error:
+            raise UploadError(415, error.code) from None
+        return ReceivedUpload(
+            data=data,
+            filename=self.filename,
+            sha256=self.hasher.hexdigest(),
+            size=len(data),
+            kind=kind,
+            mime=UPLOAD_MIME_BY_KIND[kind],
+        )

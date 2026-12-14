@@ -149,9 +149,19 @@ async def test_cap_plus_one_is_413() -> None:
 
 
 async def test_total_body_is_capped_even_without_file_bytes() -> None:
-    # A huge non-file part (a header flood or junk field) is bounded by the body cap.
-    junk = part(b"x" * (MAX_BODY_BYTES + 10), name="other", filename=None)
-    await expect_error(body(junk), 413, "file_too_large", length=False)
+    # Bytes the parser never hands to the file (an epilogue after the closing boundary)
+    # still count against the body cap.
+    epilogue = b"x" * (MAX_BODY_BYTES + 10)
+    await expect_error(body(part(PDF)) + epilogue, 413, "file_too_large", length=False)
+
+
+async def test_non_file_part_is_refused_at_its_headers() -> None:
+    junk = part(b"x" * (2 * 1024 * 1024), name="other", filename=None)
+    stream = Stream(chunked(body(junk)))
+    with pytest.raises(UploadError) as caught:
+        await read_upload(content_type=CONTENT_TYPE, content_length=None, chunks=stream)
+    assert (caught.value.status, caught.value.code) == (422, "invalid_request")
+    assert stream.consumed == 1  # refused in the first chunk, the rest never read
 
 
 async def test_header_flood_is_bounded() -> None:
