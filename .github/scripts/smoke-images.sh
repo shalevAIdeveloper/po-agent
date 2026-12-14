@@ -35,12 +35,18 @@ echo "::endgroup::"
 
 # Any real CA certificate works for the settings check (no DB connection is opened).
 CA_PEM=$(docker run --rm --entrypoint cat "$API_IMAGE" /etc/ssl/certs/ISRG_Root_X1.pem)
-CLOUD_ENV=(
+CLOUD_BASE_ENV=(
   -e APP_ENV=dev
   -e "DATABASE_URL=postgresql://u:${LEAK}@db.invalid:5432/postgres?sslmode=require"
   -e "DATABASE_CA_CERT=${CA_PEM}"
   -e SUPABASE_URL=https://example.supabase.co
   -e WEB_ORIGIN=https://web.example.com
+)
+# The API's upload settings, required outside local (M1 PR 13, D8); the worker ignores them.
+CLOUD_ENV=(
+  "${CLOUD_BASE_ENV[@]}"
+  -e EXTRACTION_DAILY_LIMIT_PER_ORG=200
+  -e SUPABASE_PUBLISHABLE_KEY=sb_publishable_smoke-placeholder
 )
 
 echo "--- api image: contents"
@@ -82,6 +88,23 @@ for value in "" local; do
   grep -q "APP_ENV must be dev or prod in a deployed image" /tmp/api-local.log \
     || fail "unexpected error for APP_ENV='${value}'"
 done
+
+
+echo "--- api image: refuses to start without its upload settings (M1 PR 13, D8), names only"
+expect_upload_refusal() { # missing_variable -- the other variable's docker run args
+  local missing=$1
+  shift 2
+  if docker run --rm "${CLOUD_BASE_ENV[@]}" "$@" "$API_IMAGE" >/tmp/api-upload-settings.log 2>&1; then
+    fail "api started without ${missing}"
+  fi
+  grep '"startup.refused"' /tmp/api-upload-settings.log | grep -q "$missing" \
+    || fail "no startup.refused line naming ${missing}"
+  grep -q "$LEAK" /tmp/api-upload-settings.log && fail "secret in the refusal output (${missing})"
+  return 0
+}
+expect_upload_refusal EXTRACTION_DAILY_LIMIT_PER_ORG -- \
+  -e SUPABASE_PUBLISHABLE_KEY=sb_publishable_smoke-placeholder
+expect_upload_refusal SUPABASE_PUBLISHABLE_KEY -- -e EXTRACTION_DAILY_LIMIT_PER_ORG=200
 
 echo "--- api: serves /health on \$PORT, hides docs, logs no secrets or query strings"
 docker run -d --name po-smoke-api -p 18080:9123 -e PORT=9123 "${CLOUD_ENV[@]}" "$API_IMAGE" >/dev/null
