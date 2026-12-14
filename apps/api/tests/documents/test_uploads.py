@@ -1,0 +1,321 @@
+"""The streaming upload reader (M1 PR 13 T4, plan D3): caps, filename rules, detection."""
+
+import hashlib
+from collections.abc import AsyncIterator, Iterable
+
+import pytest
+
+from app.extraction.inputs.limits import MAX_FILE_BYTES
+from app.uploads import (
+    MAX_BODY_BYTES,
+    UPLOAD_CONCURRENCY,
+    ReceivedUpload,
+    UploadError,
+    UploadSlots,
+    clean_filename,
+    read_upload,
+)
+
+BOUNDARY = "testboundary7MA4YWxkTrZu0gW"
+CONTENT_TYPE = f"multipart/form-data; boundary={BOUNDARY}"
+PDF = b"%PDF-1.7\n" + b"0" * 200
+
+
+def part(
+    data: bytes,
+    *,
+    name: str = "file",
+    disposition: bytes | None = None,
+    filename: bytes | None = b"po.pdf",
+) -> bytes:
+    if disposition is None:
+        disposition = b'form-data; name="' + name.encode() + b'"'
+        if filename is not None:
+            disposition += b'; filename="' + filename + b'"'
+    return (
+        b"--" + BOUNDARY.encode() + b"\r\n"
+        b"Content-Disposition: " + disposition + b"\r\n"
+        b"Content-Type: application/octet-stream\r\n\r\n" + data + b"\r\n"
+    )
+
+
+def body(*parts: bytes) -> bytes:
+    return b"".join(parts) + b"--" + BOUNDARY.encode() + b"--\r\n"
+
+
+class Stream:
+    """An async body that counts the chunks the reader actually pulled."""
+
+    def __init__(self, chunks: Iterable[bytes]) -> None:
+        self._chunks = iter(chunks)
+        self.consumed = 0
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self._gen()
+
+    async def _gen(self) -> AsyncIterator[bytes]:
+        for chunk in self._chunks:
+            self.consumed += 1
+            yield chunk
+
+
+def chunked(data: bytes, size: int = 64 * 1024) -> list[bytes]:
+    return [data[i : i + size] for i in range(0, len(data), size)]
+
+
+async def read(
+    raw: bytes, *, content_type: str | None = CONTENT_TYPE, length: bool = True
+) -> ReceivedUpload:
+    return await read_upload(
+        content_type=content_type,
+        content_length=str(len(raw)) if length else None,
+        chunks=Stream(chunked(raw)),
+    )
+
+
+async def expect_error(
+    raw: bytes,
+    status: int,
+    code: str,
+    *,
+    content_type: str | None = CONTENT_TYPE,
+    length: bool = True,
+) -> UploadError:
+    with pytest.raises(UploadError) as caught:
+        await read(raw, content_type=content_type, length=length)
+    assert (caught.value.status, caught.value.code) == (status, code)
+    return caught.value
+
+
+# --- happy path ---------------------------------------------------------------------------
+
+
+async def test_hash_and_size_computed_while_streaming() -> None:
+    upload = await read(body(part(PDF)))
+    assert upload.size == len(PDF)
+    assert upload.sha256 == hashlib.sha256(PDF).hexdigest()
+    assert upload.data == PDF
+    assert (upload.kind, upload.mime) == ("pdf", "application/pdf")
+    assert upload.filename == "po.pdf"
+
+
+async def test_declared_content_type_never_decides() -> None:
+    # The part says octet-stream and the name says .png: the bytes say PDF.
+    upload = await read(body(part(PDF, filename=b"photo.png")))
+    assert upload.mime == "application/pdf"
+
+
+async def test_repr_holds_no_filename_or_bytes() -> None:
+    upload = await read(body(part(PDF, filename=b"canary-name-4711.pdf")))
+    assert "canary-name-4711" not in repr(upload)
+    assert "PDF-1.7" not in repr(upload)
+
+
+# --- size ---------------------------------------------------------------------------------
+
+
+async def test_declared_length_over_cap_is_413_before_reading() -> None:
+    stream = Stream([body(part(PDF))])
+    with pytest.raises(UploadError) as caught:
+        await read_upload(
+            content_type=CONTENT_TYPE, content_length=str(MAX_BODY_BYTES + 1), chunks=stream
+        )
+    assert (caught.value.status, caught.value.code) == (413, "file_too_large")
+    assert stream.consumed == 0
+
+
+async def test_chunked_body_over_cap_stops_at_the_cap() -> None:
+    chunk = 1024 * 1024
+    head = part(b"", filename=b"big.pdf").removesuffix(b"\r\n")
+    # 30 MiB of file data offered; the reader must stop right after passing 20 MiB.
+    chunks = [head, *([PDF[:9] + b"0" * (chunk - 9)] + [b"0" * chunk] * 29)]
+    stream = Stream(chunks)
+    with pytest.raises(UploadError) as caught:
+        await read_upload(content_type=CONTENT_TYPE, content_length=None, chunks=stream)
+    assert (caught.value.status, caught.value.code) == (413, "file_too_large")
+    # head + 20 full MiB, then one more chunk passes the cap: nothing after it is read.
+    assert stream.consumed == 1 + MAX_FILE_BYTES // chunk + 1
+
+
+async def test_exact_cap_passes() -> None:
+    data = PDF + b"0" * (MAX_FILE_BYTES - len(PDF))
+    upload = await read(body(part(data)), length=False)
+    assert upload.size == MAX_FILE_BYTES
+
+
+async def test_cap_plus_one_is_413() -> None:
+    data = PDF + b"0" * (MAX_FILE_BYTES + 1 - len(PDF))
+    await expect_error(body(part(data)), 413, "file_too_large", length=False)
+
+
+async def test_total_body_is_capped_even_without_file_bytes() -> None:
+    # A huge non-file part (a header flood or junk field) is bounded by the body cap.
+    junk = part(b"x" * (MAX_BODY_BYTES + 10), name="other", filename=None)
+    await expect_error(body(junk), 413, "file_too_large", length=False)
+
+
+async def test_header_flood_is_bounded() -> None:
+    flood = (
+        b"--"
+        + BOUNDARY.encode()
+        + b"\r\n"
+        + b"".join(b"X-Pad-%d: %s\r\n" % (i, b"a" * 100) for i in range(2000))
+        + b'Content-Disposition: form-data; name="file"; filename="a.pdf"\r\n\r\n'
+        + PDF
+        + b"\r\n"
+    )
+    await expect_error(body(flood), 422, "invalid_request")
+
+
+async def test_empty_file_is_422() -> None:
+    await expect_error(body(part(b"")), 422, "empty_file")
+
+
+# --- request shape ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    [None, "application/pdf", "multipart/form-data", "multipart/mixed; boundary=x"],
+)
+async def test_not_multipart_with_boundary_is_415(content_type: str | None) -> None:
+    await expect_error(body(part(PDF)), 415, "unsupported_media_type", content_type=content_type)
+
+
+async def test_bad_content_length_is_422() -> None:
+    with pytest.raises(UploadError) as caught:
+        await read_upload(content_type=CONTENT_TYPE, content_length="12abc", chunks=Stream([]))
+    assert (caught.value.status, caught.value.code) == (422, "invalid_request")
+
+
+async def test_one_file_part_only() -> None:
+    await expect_error(body(part(PDF), part(PDF)), 422, "invalid_request")
+
+
+async def test_unknown_field_is_422() -> None:
+    await expect_error(
+        body(part(b"x", name="note", filename=None), part(PDF)), 422, "invalid_request"
+    )
+
+
+async def test_missing_file_part_is_422() -> None:
+    await expect_error(body(), 422, "invalid_request")
+
+
+async def test_truncated_body_is_422() -> None:
+    await expect_error(part(PDF), 422, "invalid_request")
+
+
+async def test_missing_filename_is_422() -> None:
+    await expect_error(body(part(PDF, filename=None)), 422, "invalid_request")
+
+
+async def test_filename_star_alone_is_no_filename() -> None:
+    disposition = b"form-data; name=\"file\"; filename*=UTF-8''po%20order.pdf"
+    await expect_error(body(part(PDF, disposition=disposition)), 422, "invalid_request")
+
+
+async def test_filename_star_is_ignored_next_to_filename() -> None:
+    disposition = b'form-data; name="file"; filename="plain.pdf"; filename*=UTF-8\'\'other.pdf'
+    upload = await read(body(part(PDF, disposition=disposition)))
+    assert upload.filename == "plain.pdf"
+
+
+# --- filename -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (b"po.pdf", "po.pdf"),
+        (b"dir/sub/po.pdf", "po.pdf"),
+        (b"dir\\sub\\po.pdf", "po.pdf"),
+        ("Bestellung-Ü.pdf".encode(), "Bestellung-Ü.pdf"),
+        # NFD "e" + combining acute becomes NFC "é".
+        ("café.pdf".encode(), "café.pdf"),
+    ],
+)
+def test_filename_basename_and_nfc(raw: bytes, expected: str) -> None:
+    assert clean_filename(raw) == expected
+
+
+def test_filename_of_255_characters_passes_and_256_fails() -> None:
+    assert clean_filename(("א" * 255).encode()) == "א" * 255
+    with pytest.raises(UploadError) as caught:
+        clean_filename(("א" * 256).encode())
+    assert caught.value.code == "invalid_filename"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"",
+        b"dir/",
+        b"\xff\xfe.pdf",  # not UTF-8
+        "po\u0000.pdf".encode(),
+        b"po\n.pdf",
+        "po\u007f.pdf".encode(),
+        "po\u0085.pdf".encode(),  # C1 control
+    ],
+)
+def test_filename_control_chars_refused(raw: bytes) -> None:
+    with pytest.raises(UploadError) as caught:
+        clean_filename(raw)
+    assert (caught.value.status, caught.value.code) == (422, "invalid_filename")
+
+
+@pytest.mark.parametrize(
+    "char", [*map(chr, range(0x202A, 0x202F)), *map(chr, range(0x2066, 0x206A))]
+)
+def test_filename_bidi_controls_refused(char: str) -> None:
+    with pytest.raises(UploadError) as caught:
+        clean_filename(f"invoice{char}fdp.exe".encode())
+    assert caught.value.code == "invalid_filename"
+
+
+async def test_bad_filename_in_request_is_422() -> None:
+    await expect_error(body(part(PDF, filename="a‮b.pdf".encode())), 422, "invalid_filename")
+
+
+# --- detection ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("data", "code"),
+    [
+        (b"GIF89a" + b"\x00" * 100, "unsupported_type"),
+        # A CFB container with no workbook streams: not a type we take.
+        (bytes.fromhex("d0cf11e0a1b11ae1") + b"\x00" * 600, "unsupported_type"),
+    ],
+)
+async def test_wrong_magic_bytes_is_415(data: bytes, code: str) -> None:
+    await expect_error(body(part(data, filename=b"po.pdf")), 415, code)
+
+
+# --- concurrency --------------------------------------------------------------------------
+
+
+async def test_concurrency_limit_is_503_busy_before_reading() -> None:
+    slots = UploadSlots(UPLOAD_CONCURRENCY)
+    held = [slots.hold() for _ in range(UPLOAD_CONCURRENCY)]
+    for slot in held:
+        await slot.__aenter__()
+    with pytest.raises(UploadError) as caught:
+        async with slots.hold():
+            pytest.fail("a fifth upload must not start")
+    assert (caught.value.status, caught.value.code) == (503, "busy")
+    assert caught.value.retry_after is not None and caught.value.retry_after > 0
+    await held[0].__aexit__(None, None, None)
+    async with slots.hold():
+        pass  # a released slot is usable again
+    for slot in held[1:]:
+        await slot.__aexit__(None, None, None)
+
+
+async def test_slot_is_released_on_error() -> None:
+    slots = UploadSlots(1)
+    with pytest.raises(RuntimeError):
+        async with slots.hold():
+            raise RuntimeError
+    async with slots.hold():
+        pass
