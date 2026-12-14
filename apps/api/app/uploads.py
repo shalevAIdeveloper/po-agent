@@ -10,12 +10,14 @@ Untrusted input: the filename is display data (never logged, never used for the 
 neither it nor the bytes appear in an error, a log line or a repr.
 """
 
+import asyncio
 import hashlib
 import unicodedata
 from collections.abc import AsyncIterable, AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final
+from uuid import UUID
 
 from python_multipart.exceptions import MultipartParseError
 from python_multipart.multipart import MultipartParser, parse_options_header
@@ -36,15 +38,18 @@ MAX_PART_HEADER_BYTES: Final = 8 * 1024
 MAX_PART_HEADERS: Final = 8
 # Uploads held in memory at once per API process (Q-PR13-8: up to 20 MB each + detection).
 UPLOAD_CONCURRENCY: Final = 4
+UPLOAD_CONCURRENCY_PER_USER: Final = 2
 BUSY_RETRY_AFTER_SECONDS: Final = 2
+# The whole request body: 20 MB at ~1.4 Mbit/s still fits; a trickle doesn't.
+UPLOAD_READ_TIMEOUT_SECONDS: Final = 120.0
 MAX_FILENAME_CHARS: Final = 255
 FILE_FIELD: Final = b"file"
 
-# Bidi embedding, override and isolate controls: they can make "invoice<U+202E>fdp.exe" display
-# as "invoiceexe.pdf" (Q-PR13-9).
-_BIDI_CONTROLS: Final = frozenset(
-    {*map(chr, range(0x202A, 0x202F)), *map(chr, range(0x2066, 0x206A))}
-)
+# Refused in a filename: control characters (Cc, the DB rule, C1 included), format
+# characters (Cf: bidi embeddings, overrides and isolates such as "invoice<U+202E>fdp.exe"
+# shown as "invoiceexe.pdf", LRM/RLM, zero-width characters, U+FEFF), and line and
+# paragraph separators (Zl, Zp) (Q-PR13-9, `sec` T11 L-6).
+_REFUSED_CATEGORIES: Final = frozenset({"Cc", "Cf", "Zl", "Zp"})
 
 
 class UploadError(Exception):
@@ -75,7 +80,7 @@ def _invalid_filename() -> UploadError:
 
 def clean_filename(raw: bytes) -> str:
     """The display name: strict UTF-8, last path segment, NFC, 1-255 characters, no
-    control characters (the DB rule, C1 included) and no bidi controls."""
+    character of a refused category (control, format, line or paragraph separator)."""
     try:
         text = raw.decode("utf-8", errors="strict")
     except UnicodeDecodeError:
@@ -83,28 +88,40 @@ def clean_filename(raw: bytes) -> str:
     name = unicodedata.normalize("NFC", text.replace("\\", "/").rsplit("/", 1)[-1])
     if not 1 <= len(name) <= MAX_FILENAME_CHARS:
         raise _invalid_filename()
-    if any(unicodedata.category(char) == "Cc" or char in _BIDI_CONTROLS for char in name):
+    if any(unicodedata.category(char) in _REFUSED_CATEGORIES for char in name):
         raise _invalid_filename()
     return name
 
 
 class UploadSlots:
-    """At most `limit` uploads in flight; one more is refused at once (503 `busy`), before
-    its body is read. One event loop per process, so a plain counter is enough."""
+    """At most `limit` uploads in flight per process, and `per_user` per caller; one more
+    is refused at once (503 `busy`), before its body is read, so one user can't take every
+    slot (`sec` T11 M-1). One event loop per process, so plain counters are enough."""
 
-    def __init__(self, limit: int = UPLOAD_CONCURRENCY) -> None:
+    def __init__(
+        self, limit: int = UPLOAD_CONCURRENCY, per_user: int = UPLOAD_CONCURRENCY_PER_USER
+    ) -> None:
         self._limit = limit
+        self._per_user = per_user
         self._in_use = 0
+        self._by_user: dict[UUID, int] = {}
 
     @asynccontextmanager
-    async def hold(self) -> AsyncIterator[None]:
-        if self._in_use >= self._limit:
+    async def hold(self, user_id: UUID) -> AsyncIterator[None]:
+        mine = self._by_user.get(user_id, 0)
+        if self._in_use >= self._limit or mine >= self._per_user:
             raise UploadError(503, "busy", retry_after=BUSY_RETRY_AFTER_SECONDS)
         self._in_use += 1
+        self._by_user[user_id] = mine + 1
         try:
             yield
         finally:
             self._in_use -= 1
+            left = self._by_user[user_id] - 1
+            if left:
+                self._by_user[user_id] = left
+            else:
+                del self._by_user[user_id]
 
 
 async def read_upload(
@@ -112,15 +129,17 @@ async def read_upload(
     content_type: str | None,
     content_length: str | None,
     chunks: AsyncIterable[bytes],
+    read_timeout_seconds: float = UPLOAD_READ_TIMEOUT_SECONDS,
 ) -> ReceivedUpload:
     """Reads one `multipart/form-data` body holding exactly one part named `file`.
 
-    Raises UploadError: 413 `file_too_large`, 415 `unsupported_media_type` or the
-    detection code, 422 `invalid_request` / `invalid_filename` / `empty_file`.
+    Raises UploadError: 408 `upload_timeout`, 413 `file_too_large`, 415
+    `unsupported_media_type` or the detection code, 422 `invalid_request` /
+    `invalid_filename` / `empty_file`.
     """
     boundary = _boundary(content_type)
     if content_length is not None:
-        if not content_length.isdigit():
+        if not (content_length.isascii() and content_length.isdigit()):
             raise UploadError(422, "invalid_request")
         if int(content_length) > MAX_BODY_BYTES:
             raise UploadError(413, "file_too_large")
@@ -134,15 +153,20 @@ async def read_upload(
     )
     total = 0
     try:
-        async for chunk in chunks:
-            total += len(chunk)
-            if total > MAX_BODY_BYTES:
-                raise UploadError(413, "file_too_large")
-            parser.write(chunk)
+        # The whole body within one deadline: a client trickling bytes can't hold an upload
+        # slot for long (`sec` T11 M-1).
+        async with asyncio.timeout(read_timeout_seconds):
+            async for chunk in chunks:
+                total += len(chunk)
+                if total > MAX_BODY_BYTES:
+                    raise UploadError(413, "file_too_large")
+                parser.write(chunk)
         parser.finalize()
     except MultipartParseError:
         raise UploadError(422, "invalid_request") from None
-    return collector.result()
+    except TimeoutError:
+        raise UploadError(408, "upload_timeout") from None
+    return await collector.result()
 
 
 def _boundary(content_type: str | None) -> bytes:
@@ -224,14 +248,18 @@ class _Collector:
     def _end(self) -> None:
         self._ended = True
 
-    def result(self) -> ReceivedUpload:
+    async def result(self) -> ReceivedUpload:
         if not self._ended or self.filename is None:
             raise UploadError(422, "invalid_request")  # truncated, or no file part
         if not self.data:
             raise UploadError(422, "empty_file")
+        # One immutable copy; the buffer is released at once, so two copies of a file live
+        # only for this instant (`sec` T11 L-7; R3).
         data = bytes(self.data)
+        self.data = bytearray()
         try:
-            kind = detect_kind(data)
+            # Detection opens ZIP directories and XML: off the event loop (`sec` T11 L-5).
+            kind = await asyncio.to_thread(detect_kind, data)
         except InputError as error:
             raise UploadError(415, error.code) from None
         return ReceivedUpload(

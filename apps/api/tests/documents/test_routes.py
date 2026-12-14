@@ -232,7 +232,7 @@ async def test_wrong_magic_bytes_is_415_and_registers_nothing() -> None:
 async def test_concurrency_limit_is_503_busy() -> None:
     api = Api()
     slots = api.app.state.upload_slots
-    held = [slots.hold() for _ in range(UPLOAD_CONCURRENCY)]
+    held = [slots.hold(UUID(int=n)) for n in range(UPLOAD_CONCURRENCY)]
     for slot in held:
         await slot.__aenter__()
     response = await post(api)

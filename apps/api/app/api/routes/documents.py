@@ -65,10 +65,11 @@ DocumentsDbDep = Annotated[SqlDocumentsDb, Depends(get_documents_db)]
     status_code=status.HTTP_201_CREATED,
     responses={
         200: {"model": DocumentUploadResponse, "description": "Already uploaded (duplicate)"},
-        # 409 upload_in_progress / upload_incomplete, 413 file_too_large, 415 by type,
+        # 408 upload_timeout, 409 upload_in_progress / upload_incomplete, 413 file_too_large,
+        # 415 by type,
         # 422 invalid_request / invalid_filename / empty_file / upload_mismatch,
         # 429 daily_limit_reached, 503 busy / storage_unavailable, 500 internal_error.
-        **error_responses(*ORG_ERRORS, 409, 413, 415, 422, 429, 500),
+        **error_responses(*ORG_ERRORS, 408, 409, 413, 415, 422, 429, 500),
     },
     openapi_extra=_UPLOAD_BODY,
 )
@@ -85,7 +86,7 @@ async def upload_document(
     201 with the new document, or 200 with the existing one when this organization already
     has the same file. Any member role may upload.
     """
-    async with slots.hold():
+    async with slots.hold(ctx.user.user_id):
         upload = await read_upload(
             content_type=request.headers.get("content-type"),
             content_length=request.headers.get("content-length"),

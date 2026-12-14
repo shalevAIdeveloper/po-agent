@@ -1,14 +1,20 @@
 """The streaming upload reader (M1 PR 13 T4, plan D3): caps, filename rules, detection."""
 
+import asyncio
 import hashlib
+import threading
 from collections.abc import AsyncIterator, Iterable
+from uuid import UUID
 
 import pytest
 
+from app import uploads
 from app.extraction.inputs.limits import MAX_FILE_BYTES
 from app.uploads import (
     MAX_BODY_BYTES,
     UPLOAD_CONCURRENCY,
+    UPLOAD_CONCURRENCY_PER_USER,
+    UPLOAD_READ_TIMEOUT_SECONDS,
     ReceivedUpload,
     UploadError,
     UploadSlots,
@@ -312,7 +318,7 @@ async def test_filename_star_is_ignored_next_to_filename() -> None:
         (b"dir\\sub\\po.pdf", "po.pdf"),
         ("Bestellung-Ü.pdf".encode(), "Bestellung-Ü.pdf"),
         # NFD "e" + combining acute becomes NFC "é".
-        ("café.pdf".encode(), "café.pdf"),
+        (("cafe" + chr(0x0301) + ".pdf").encode(), "caf" + chr(0xE9) + ".pdf"),
     ],
 )
 def test_filename_basename_and_nfc(raw: bytes, expected: str) -> None:
@@ -354,7 +360,8 @@ def test_filename_bidi_controls_refused(char: str) -> None:
 
 
 async def test_bad_filename_in_request_is_422() -> None:
-    await expect_error(body(part(PDF, filename="a‮b.pdf".encode())), 422, "invalid_filename")
+    name = ("a" + chr(0x202E) + "b.pdf").encode()
+    await expect_error(body(part(PDF, filename=name)), 422, "invalid_filename")
 
 
 # --- detection ----------------------------------------------------------------------------
@@ -374,28 +381,101 @@ async def test_wrong_magic_bytes_is_415(data: bytes, code: str) -> None:
 
 # --- concurrency --------------------------------------------------------------------------
 
+USERS = [UUID(int=n) for n in range(1, 10)]
+
 
 async def test_concurrency_limit_is_503_busy_before_reading() -> None:
-    slots = UploadSlots(UPLOAD_CONCURRENCY)
-    held = [slots.hold() for _ in range(UPLOAD_CONCURRENCY)]
+    slots = UploadSlots(UPLOAD_CONCURRENCY, per_user=UPLOAD_CONCURRENCY)
+    held = [slots.hold(USERS[n]) for n in range(UPLOAD_CONCURRENCY)]
     for slot in held:
         await slot.__aenter__()
     with pytest.raises(UploadError) as caught:
-        async with slots.hold():
+        async with slots.hold(USERS[8]):
             pytest.fail("a fifth upload must not start")
     assert (caught.value.status, caught.value.code) == (503, "busy")
     assert caught.value.retry_after is not None and caught.value.retry_after > 0
     await held[0].__aexit__(None, None, None)
-    async with slots.hold():
+    async with slots.hold(USERS[8]):
         pass  # a released slot is usable again
     for slot in held[1:]:
         await slot.__aexit__(None, None, None)
 
 
+async def test_one_user_cannot_take_every_slot() -> None:
+    # sec T11 M-1: a trickling client holds at most UPLOAD_CONCURRENCY_PER_USER slots.
+    slots = UploadSlots()
+    assert UPLOAD_CONCURRENCY_PER_USER == 2 < UPLOAD_CONCURRENCY
+    held = [slots.hold(USERS[0]) for _ in range(UPLOAD_CONCURRENCY_PER_USER)]
+    for slot in held:
+        await slot.__aenter__()
+    with pytest.raises(UploadError) as caught:
+        async with slots.hold(USERS[0]):
+            pytest.fail("a third upload of the same user must not start")
+    assert caught.value.code == "busy"
+    async with slots.hold(USERS[1]):
+        pass  # another user still gets a slot
+    for slot in held:
+        await slot.__aexit__(None, None, None)
+    async with slots.hold(USERS[0]):
+        pass  # released per user too
+
+
 async def test_slot_is_released_on_error() -> None:
     slots = UploadSlots(1)
     with pytest.raises(RuntimeError):
-        async with slots.hold():
+        async with slots.hold(USERS[0]):
             raise RuntimeError
-    async with slots.hold():
+    async with slots.hold(USERS[0]):
         pass
+
+
+# --- sec T11 fixes ------------------------------------------------------------------------
+
+
+class StalledStream:
+    """Sends the part headers, then nothing: a client trickling or stuck."""
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield part(b"", filename=b"po.pdf").removesuffix(b"\r\n")
+        await asyncio.sleep(3600)
+        yield b""
+
+
+async def test_stalled_body_is_408_within_the_deadline() -> None:
+    assert UPLOAD_READ_TIMEOUT_SECONDS == 120.0
+    with pytest.raises(UploadError) as caught:
+        await read_upload(
+            content_type=CONTENT_TYPE,
+            content_length=None,
+            chunks=StalledStream(),
+            read_timeout_seconds=0.05,
+        )
+    assert (caught.value.status, caught.value.code) == (408, "upload_timeout")
+
+
+@pytest.mark.parametrize("length", [chr(0x661) + chr(0x662), chr(0xFF11), "+12", "-1", " 12"])
+async def test_non_ascii_or_signed_content_length_is_422(length: str) -> None:
+    with pytest.raises(UploadError) as caught:
+        await read_upload(content_type=CONTENT_TYPE, content_length=length, chunks=Stream([]))
+    assert (caught.value.status, caught.value.code) == (422, "invalid_request")
+
+
+@pytest.mark.parametrize(
+    "char", [chr(c) for c in (0x200E, 0x200F, 0x061C, 0x200B, 0x200D, 0xFEFF, 0x2028, 0x2029)]
+)
+def test_filename_format_and_separator_chars_refused(char: str) -> None:
+    with pytest.raises(UploadError) as caught:
+        clean_filename(f"po{char}.pdf".encode())
+    assert caught.value.code == "invalid_filename"
+
+
+async def test_detection_runs_off_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[bool] = []
+
+    def detect(data: bytes) -> str:
+        seen.append(threading.current_thread() is threading.main_thread())
+        return "pdf"
+
+    monkeypatch.setattr(uploads, "detect_kind", detect)
+    await read(body(part(PDF)))
+    assert seen == [False]
