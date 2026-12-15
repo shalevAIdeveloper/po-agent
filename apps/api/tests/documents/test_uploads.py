@@ -12,6 +12,7 @@ from app import uploads
 from app.extraction.inputs.limits import MAX_FILE_BYTES
 from app.uploads import (
     MAX_BODY_BYTES,
+    MAX_PART_HEADERS,
     UPLOAD_CONCURRENCY,
     UPLOAD_CONCURRENCY_PER_USER,
     UPLOAD_READ_TIMEOUT_SECONDS,
@@ -479,3 +480,35 @@ async def test_detection_runs_off_the_event_loop(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(uploads, "detect_kind", detect)
     await read(body(part(PDF)))
     assert seen == [False]
+
+
+@pytest.mark.parametrize("length", [chr(0x661) + chr(0x662), chr(0xFF11) + chr(0xFF12)])
+async def test_non_ascii_content_length_is_422_even_with_a_valid_body(length: str) -> None:
+    # Unicode digits pass str.isdigit() and int() reads them; only the ASCII check refuses.
+    with pytest.raises(UploadError) as caught:
+        await read_upload(
+            content_type=CONTENT_TYPE, content_length=length, chunks=Stream([body(part(PDF))])
+        )
+    assert (caught.value.status, caught.value.code) == (422, "invalid_request")
+
+
+def _part_with_pads(pads: int) -> bytes:
+    return (
+        b"--"
+        + BOUNDARY.encode()
+        + b"\r\n"
+        + b"".join(b"X-Pad-%d: a\r\n" % i for i in range(pads))
+        + b'Content-Disposition: form-data; name="file"; filename="a.pdf"\r\n\r\n'
+        + PDF
+        + b"\r\n"
+    )
+
+
+async def test_part_header_count_at_the_cap_is_read() -> None:
+    assert MAX_PART_HEADERS == 8
+    upload = await read(body(_part_with_pads(MAX_PART_HEADERS - 1)))
+    assert upload.size == len(PDF)
+
+
+async def test_one_part_header_over_the_count_cap_is_422() -> None:
+    await expect_error(body(_part_with_pads(MAX_PART_HEADERS)), 422, "invalid_request")
