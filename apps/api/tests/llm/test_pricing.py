@@ -36,3 +36,76 @@ def test_unknown_model_is_none_never_a_guess() -> None:
 def test_every_tiered_price_has_both_parts() -> None:
     for price in PRICES.values():
         assert (price.long_prompt_over is None) == (price.long_prompt is None)
+
+
+# ===== reserves (moved from evals/live.py, M1 PR 14 D4) =====
+def _request(model: str, *parts: object, max_output_tokens: int = 16000) -> object:
+    from app.llm.types import StructuredRequest
+    from tests.llm.helpers import Answer
+
+    return StructuredRequest(
+        system="s" * 100,
+        content=parts,  # type: ignore[arg-type]
+        output_model=Answer,
+        prompt_version="extract_po/v2",
+        schema_version="answer.v1",
+        model=model,
+        max_output_tokens=max_output_tokens,
+    )
+
+
+def test_the_reserve_of_a_text_request() -> None:
+    from app.llm import pricing
+    from app.llm.types import TextPart
+
+    request = _request("claude-sonnet-5-5", TextPart("t" * 999))
+
+    # (100 + 999) chars / 2 → 550 tokens at $2/M, plus 16,000 output tokens at $10/M.
+    assert pricing.estimated_input_tokens(request) == 550  # type: ignore[arg-type]
+    assert pricing.reserve_usd(request) == Decimal("0.161100")  # type: ignore[arg-type]
+
+
+def test_the_reserve_of_an_image_request_at_the_highest_tier() -> None:
+    from app.llm import pricing
+    from app.llm.types import TextPart
+    from tests.llm.helpers import fake_image
+
+    image = fake_image(b"\x89PNG")
+    request = _request(
+        "claude-haiku-5-5", TextPart("t" * 100), image, image, max_output_tokens=4000
+    )
+
+    assert pricing.estimated_input_tokens(request) == 4100  # type: ignore[arg-type]
+    assert pricing.reserve_usd(request) == Decimal("0.012050")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("max_retries", [0, 1, 2, 5])
+def test_a_call_reserve_covers_every_sdk_attempt(max_retries: int) -> None:
+    from app.llm import pricing
+    from app.llm.types import TextPart
+
+    request = _request("claude-sonnet-5-5", TextPart("t"))
+    assert pricing.call_reserve_usd(request, max_retries=max_retries) == (  # type: ignore[arg-type]
+        1 + max_retries
+    ) * pricing.reserve_usd(request)  # type: ignore[arg-type]
+
+
+def test_an_unpriced_model_has_no_reserve() -> None:
+    from app.llm import pricing
+    from app.llm.types import TextPart
+
+    with pytest.raises(pricing.UnpricedModelError):
+        pricing.reserve_usd(_request("claude-unpriced-9", TextPart("t")))  # type: ignore[arg-type]
+    with pytest.raises(pricing.UnpricedModelError):
+        pricing.call_reserve_usd(_request("claude-unpriced-9", TextPart("t")), max_retries=2)  # type: ignore[arg-type]
+
+
+def test_the_evals_reserve_is_the_same_function() -> None:
+    from app.llm import pricing
+    from app.llm.types import TextPart
+    from evals import live
+
+    request = _request("claude-sonnet-5-5", TextPart("x" * 12345))
+    assert live.reserve_usd(request) == pricing.reserve_usd(request)  # type: ignore[arg-type]
+    assert live.estimated_input_tokens is pricing.estimated_input_tokens
+    assert (live.CHARS_PER_TOKEN, live.TOKENS_PER_IMAGE) == (2, 2000)
