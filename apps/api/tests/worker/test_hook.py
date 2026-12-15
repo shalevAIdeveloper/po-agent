@@ -57,16 +57,41 @@ REFUSED = [
     "   ",
     "selectx 1",
     "updated",
+    # `sec` PR 14 M-1: settings, quoting, other tables, locks and side effects.
+    "update pg_catalog.pg_settings set setting = :o where name = 'po.worker_org_id'",
+    "update public.documents d set page_count = 1 from pg_catalog.pg_settings s",
+    "select U&\"set\\005fconfig\"('role', 'x', true)",
+    'select U&"pg_\\0061dvisory_xact_lock"(1)',
+    "select \"set_config\"('a', 'b', true)",
+    "with x as (delete from public.llm_calls returning 1) select 1",
+    "with s as (select 1 as v) select v from s",
+    "insert into public.extractions (org_id) values (:org)",
+    "INSERT  INTO public.llm_calls (org_id) values (:org)",
+    "update public.jobs j set attempts = 0",
+    "update public.llm_calls c set fenced = false",
+    "select pg_catalog.lo_create(0)",
+    "select lo_import(:p)",
+    "select pg_notify('a', 'b')",
+    "select pg_sleep(20)",
+    "select 1 from public.jobs j for update",
+    "select 1 from public.jobs j for no key update",
+    "select 1 from public.jobs j for share",
+    "select current_setting('po.worker_org_id')",
+    "select $$x$$",
+    "select e'\\x41'",
+    "update public.documents d set page_count = 1 returning d.id",
+    "select * into temp t from public.documents",
+    "select 1 from information_schema.tables",
 ]
 
 ALLOWED = [
     "select 1",
     "  select 1",
     "\n\tSELECT 1",
-    "insert into public.extractions (org_id) values (:org)",
-    "INSERT  INTO public.llm_calls (org_id) values (:org)",
     "update public.documents d set page_count = :n where d.id = :doc",
-    "with s as (select 1 as v) select v from s",
+    "UPDATE public.extractions e set updated_at = pg_catalog.now() where e.id = :id",
+    "update public.extractions e set cost_usd = s.c from (select sum(c.cost_usd) as c,"
+    " pg_catalog.bool_or(c.cost_usd is null) as u from public.llm_calls c) s",
 ]
 
 

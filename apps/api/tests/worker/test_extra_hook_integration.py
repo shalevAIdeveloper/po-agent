@@ -265,3 +265,47 @@ async def test_backstop_a_hook_reaching_past_its_session_is_fenced(world: World)
     assert state["job"] == ("running", None)  # no outcome written; the lease brings it back
     assert state["extraction"] == ("running", None, False)
     assert "worker.extra_ended_transaction" in stream.getvalue()
+
+
+@pytest.mark.parametrize(
+    "how",
+    [
+        "select pg_catalog.set_config('po.worker_org_id', :other, false)",
+        "select pg_catalog.set_config('po.worker_org_id', :other, true)",
+    ],
+    # (`update pg_catalog.pg_settings` was probed too: UPDATE 0 for po_worker, nothing
+    # changes or persists; the factory refuses it regardless.)
+    ids=["session", "local"],
+)
+async def test_backstop_a_hook_that_switches_its_org_scope_is_fenced(
+    world: World, how: str
+) -> None:
+    # `sec` PR 14 M-1: a session-level change of the org scope keeps the xid, so the
+    # backstop also compares the scope. The factory refuses both statements; this hook
+    # reaches past its session to prove the runtime check on its own.
+    stream = io.StringIO()
+    configure_logging(stream=stream)
+    claim = await _running(world)
+    other = str(await world.org())
+
+    async def hook(session: HookSession) -> None:
+        await _writes(session, claim)
+        conn = session._HookSession__conn  # type: ignore[attr-defined]
+        await conn.execute(text(how), {"other": other})
+
+    with pytest.raises(FencedError):
+        await queue.succeed(world.worker, claim, extra=hook)
+
+    state = await _state(world, claim)
+    assert (state["page_count"], state["warnings"]) == (None, None)  # rolled back
+    assert state["job"] == ("running", None)
+    assert "worker.extra_ended_transaction" in stream.getvalue()
+    # The setting died with the transaction: no pooled connection carries the other org.
+    for _ in range(3):
+        async with world.worker.connect() as conn:
+            scope = (
+                await conn.execute(
+                    text("select pg_catalog.current_setting('po.worker_org_id', true)")
+                )
+            ).scalar_one()
+            assert scope in (None, "")

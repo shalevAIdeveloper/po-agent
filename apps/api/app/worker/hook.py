@@ -29,10 +29,49 @@ from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import AsyncConnection
 from sqlalchemy.sql.elements import TextClause
 
-_ALLOWED_START: Final = re.compile(r"(insert\s+into|update|select|with)\b", re.IGNORECASE)
-_FORBIDDEN_TEXT: Final = (";", "--", "/*")
-_FORBIDDEN_FUNCTIONS: Final = re.compile(
-    r"set_config|advisory|dblink|pg_terminate|pg_cancel", re.IGNORECASE
+# An allowlist (`sec` PR 14 M-1): what the worker's hooks need and nothing else. A hook
+# updates the run's document or extraction, or reads. Everything is checked on the
+# lower-cased text, so case tricks don't matter.
+_ALLOWED_START: Final = re.compile(
+    r"(update\s+public\.(documents|extractions)\b|select\b)", re.IGNORECASE
+)
+# No second statement, no comment, no quoted identifier (`U&"set\005fconfig"`), no dollar
+# quoting, no escape-string tricks.
+_FORBIDDEN_TEXT: Final = (";", "--", "/*", '"', "$", "\\")
+# Words that lock, change other rows or tables, or reach the session or the server.
+_FORBIDDEN_WORDS: Final = re.compile(
+    r"\b(insert|delete|truncate|merge|copy|grant|revoke|alter|create|drop|call|do|notify|"
+    r"listen|lock|reset|set\s+role|set\s+session|with|for\s+(update|share|no\s+key|key)|"
+    r"returning|into|information_schema)\b",
+    re.IGNORECASE,
+)
+# Any catalog name but these two functions (`pg_settings`, `pg_sleep`, `pg_notify`, the
+# advisory locks, `lo_*` through pg_catalog ...).
+_ALLOWED_PG: Final = frozenset({"pg_catalog.now", "pg_catalog.bool_or"})
+_PG_NAME: Final = re.compile(r"\bpg_[a-z0-9_]*(\.[a-z0-9_]+)?", re.IGNORECASE)
+# Every `name(`: functions and the few keywords that take a parenthesis.
+_CALL: Final = re.compile(r"\b([a-z_][a-z0-9_]*)\s*\(", re.IGNORECASE)
+_ALLOWED_CALLS: Final = frozenset(
+    {
+        "now",
+        "bool_or",
+        "sum",
+        "count",
+        "max",
+        "min",
+        "coalesce",
+        "cast",
+        "from",
+        "in",
+        "values",
+        "and",
+        "or",
+        "not",
+        "exists",
+        "as",
+        "select",
+        "where",
+    }
 )
 
 # Only this module can build a HookStatement: the constructor checks for this object.
@@ -68,10 +107,14 @@ def validate_hook_sql(sql: str) -> None:
     if not isinstance(sql, str):
         raise TypeError("hook SQL is a string")
     if any(token in sql for token in _FORBIDDEN_TEXT):
-        raise ValueError("hook SQL has no ';' and no comments")
+        raise ValueError("hook SQL has no ';', no comments and no quoting")
     if not _ALLOWED_START.match(sql.lstrip()):
-        raise ValueError("hook SQL starts with insert into, update, select or with")
-    if _FORBIDDEN_FUNCTIONS.search(sql):
+        raise ValueError("hook SQL updates public.documents or public.extractions, or selects")
+    if _FORBIDDEN_WORDS.search(sql):
+        raise ValueError("hook SQL uses a forbidden word")
+    if any(name.group(0).lower() not in _ALLOWED_PG for name in _PG_NAME.finditer(sql)):
+        raise ValueError("hook SQL names a catalog object")
+    if any(call.group(1).lower() not in _ALLOWED_CALLS for call in _CALL.finditer(sql)):
         raise ValueError("hook SQL calls a forbidden function")
 
 

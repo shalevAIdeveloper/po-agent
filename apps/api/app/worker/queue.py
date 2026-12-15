@@ -152,7 +152,14 @@ _EXTRACTION_FAILED = text(
     " where e.org_id = :org and e.job_id = :job and e.status = 'running'"
 )
 # The backstop around the hook: the same transaction before and after it (probe P2 e).
-_XID = text("select pg_catalog.pg_current_xact_id()::text")
+# The transaction and the session as a hook must leave them (M1-EXTRA-COMMIT backstop;
+# `sec` PR 14 M-1): the xid, the org scope and "no SET ROLE". Any change under the hook,
+# however it got past the factory, stops the run; the rollback undoes the setting.
+_XID = text(
+    "select pg_catalog.pg_current_xact_id()::text"
+    " || '/' || coalesce(pg_catalog.current_setting('po.worker_org_id', true), '')"
+    " || '/' || (current_user = session_user)::text"
+)
 
 _DOC_DEFERRED = text(
     "update public.documents d set status = 'extracting', error_code = :code,"
