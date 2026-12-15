@@ -236,6 +236,8 @@ async def test_the_same_record_is_kept(world: World) -> None:
         b"not json",
         json.dumps({"schema": "parse.v1", "sha256": "0" * 64}).encode(),
         json.dumps({"schema": "parse.v0", "sha256": SHA}).encode(),
+        # The same file read by an older parser: same sha256, other text (`sec` L-4).
+        build_parse_record(replace(PARSED, text="PO 1 (old parser)"), SHA),
     ],
 )
 async def test_an_absent_unreadable_or_other_record_is_written(

@@ -22,7 +22,6 @@ from app.extraction.parse_record import (
     ParseRecordTooLargeError,
     build_parse_record,
     printed_page_count,
-    stored_sha256,
 )
 from app.extraction.pipeline import PipelineSettings, extract_parsed
 from app.extraction.structured_call import ExtractionCallError
@@ -60,10 +59,12 @@ async def _read(engine: AsyncEngine, claim: Claim) -> tuple[str, str, bool]:
     return document.storage_path, document.sha256, done
 
 
-async def _keep_or_write(deps: ExtractDeps, claim: Claim, record: bytes, sha256: str) -> None:
+async def _keep_or_write(deps: ExtractDeps, claim: Claim, record: bytes) -> None:
+    """Kept only when byte-identical (canonical JSON): a record of the same file from an
+    older parser would no longer be what this run's model reads (`sec` PR 14 L-4)."""
     ids = {"org_id": claim.org_id, "document_id": claim.document_id}
     stored = await deps.storage.get_parse_record(**ids)
-    if stored is not None and stored_sha256(stored) == sha256:
+    if stored == record:
         return
     await deps.storage.put_parse_record(**ids, data=record)
 
@@ -92,7 +93,7 @@ def make_extract_step(deps: ExtractDeps) -> Step:
         except ParseRecordTooLargeError:
             log.error("worker.parse_record_too_large", job_id=str(claim.job_id))
             return Outcome(code=INTERNAL_ERROR)
-        await _keep_or_write(deps, claim, record, sha256)
+        await _keep_or_write(deps, claim, record)
 
         client = PersistingLLMClient(
             deps.llm,
