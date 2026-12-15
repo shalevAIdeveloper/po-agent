@@ -10,35 +10,42 @@ own orgs (Q-PR12-6).
 """
 
 import hashlib
+import io
 import json
 import random
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import asyncpg
 import httpx
 import pytest
 from pydantic import SecretStr
 from reportlab.lib import pdfencrypt
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from app.config import Settings
-from app.db import to_async_url
+from app.db import sqlstate, to_async_url
 from app.extraction.parse_record import stored_sha256
 from app.extraction.pipeline import pipeline_settings
 from app.extraction.schema import PurchaseOrderExtraction
 from app.llm.errors import LLMError
 from app.llm.fake import FakeLLMClient, FakeResponse
-from app.worker import make_queue_tick
+from app.logging import configure_logging
+from app.worker import extraction_store as store
+from app.worker import make_queue_tick, queue
+from app.worker.db import scoped_to_org
 from app.worker.steps import STEPS, ExtractDeps, build_steps
+from app.worker.steps import extract_document as step_module
 from app.worker.storage import PARSE_BUCKET, SOURCE_BUCKET, WorkerStorage, parse_path
 from evals.run import FIXTURES_DIR
 from tests.evals.replay_support import oracle_answer
 from tests.extraction.inputs.files import make_pdf
-from tests.integration.storage_support import Env, World, storage_status
+from tests.integration.storage_support import Env, World, storage_status, user_headers
 from tests.integration.test_upload_api import _app, post
 from tests.integration_support import require_env
 
@@ -355,3 +362,295 @@ async def test_a_record_of_another_file_is_overwritten(stack: Stack) -> None:
 
     record = await stack.object(PARSE_BUCKET, path)
     assert record is not None and stored_sha256(record) == hashlib.sha256(PO_SOURCE).hexdigest()
+
+
+# ===== the spend cap (ADR 0014; criterion 5) =====
+async def _spent(stack: Stack, org: UUID) -> Decimal:
+    """The worker's own sum (extraction_store.SPENT_TODAY) on the po_worker login."""
+    async with stack.worker.begin() as conn:
+        await scoped_to_org(conn, org)
+        return Decimal((await conn.execute(store.SPENT_TODAY, {"org": org})).one().spent)
+
+
+async def test_a_cap_below_the_first_reserve_defers_with_no_extraction(stack: Stack) -> None:
+    doc = await stack.upload(PO_SOURCE)
+
+    run = await stack.run([_ok(PO_ANSWER)], limit=Decimal("0.000001"))
+
+    assert run.llm.requests == []
+    assert await stack.extractions(doc) == []
+    document = await stack.document(doc)
+    assert (document["status"], document["error_code"]) == ("extracting", "spend_limit_reached")
+    job = await stack.job(doc)
+    assert (job["status"], job["attempts"], job["requeues"]) == ("queued", 0, 1)
+    assert job["last_error"] == "spend_limit_reached"
+    # The parse record exists: the cap is checked once the parse is stored (Q-PR14-4).
+    assert await stack.object(PARSE_BUCKET, parse_path(stack.world.org_a, doc)) is not None
+
+
+async def test_a_cap_that_allows_the_first_call_but_not_the_retry(stack: Stack) -> None:
+    doc = await stack.upload(PO_SOURCE)
+    # The first answer is invalid and costs $4 (2M input tokens at $2/MTok): the retry's
+    # check sees $4 + its reserve > $2, while the first call's reserve alone was below $2.
+    costly_bad = FakeResponse(raw_output='{"not": "a po"}', input_tokens=2_000_000)
+
+    run = await stack.run([costly_bad, _ok(PO_ANSWER)], limit=Decimal(2))
+
+    assert len(run.llm.requests) == 1
+    (call,) = await stack.calls(doc)
+    assert call["reserve_usd"] < 2 <= call["cost_usd"]
+    (extraction,) = await stack.extractions(doc)
+    assert (extraction["status"], extraction["error_code"]) == ("failed", "spend_limit_reached")
+    job = await stack.job(doc)
+    assert (job["status"], job["requeues"], job["last_error"]) == (
+        "queued",
+        1,
+        "spend_limit_reached",
+    )
+    assert await _spent(stack, stack.world.org_a) == call["cost_usd"]
+
+
+# ===== criterion 9: transient on call 1, then success =====
+async def test_a_transient_error_then_success_counts_both_calls(stack: Stack) -> None:
+    doc = await stack.upload(PO_SOURCE)
+
+    await stack.run([LLMError("llm_unavailable")])
+
+    job = await stack.job(doc)
+    assert (job["status"], job["attempts"], job["last_error"]) == (
+        "queued",
+        1,
+        "llm_unavailable",
+    )
+    (first,) = await stack.extractions(doc)
+    assert (first["status"], first["error_code"]) == ("failed", "llm_unavailable")
+    await stack.execute("update public.jobs set run_after = now() where id = $1", job["id"])
+
+    await stack.run([_ok(PO_ANSWER)])
+
+    assert (await stack.document(doc))["status"] == "extracted"
+    assert [e["status"] for e in await stack.extractions(doc)] == ["failed", "succeeded"]
+    transport, ok = await stack.calls(doc)
+    assert (transport["outcome"], transport["error_code"], transport["cost_usd"]) == (
+        "transport_error",
+        "llm_unavailable",
+        None,
+    )
+    assert ok["outcome"] == "ok"
+    # The unpriced transport_error row counts at its reserve (ADR 0014).
+    expected = transport["reserve_usd"] + ok["cost_usd"]
+    assert await _spent(stack, stack.world.org_a) == expected
+
+
+# ===== criterion 8: a run that loses its job during a call =====
+class _Reclaimed:
+    """During the call, the lease runs out and a second worker reclaims the job."""
+
+    provider = "fake"
+
+    def __init__(self, stack: Stack, doc: UUID) -> None:
+        self.stack, self.doc = stack, doc
+        self.inner = FakeLLMClient([_ok(PO_ANSWER)])
+        self.reclaimed: Any = None
+
+    async def extract(self, request: Any) -> Any:
+        job = await self.stack.job(self.doc)
+        await self.stack.execute(
+            "update public.jobs set locked_at = now() - interval '1501 seconds' where id = $1",
+            job["id"],
+        )
+        self.reclaimed = await queue.claim(self.stack.worker, "it-extract-b", LEASE)
+        return await self.inner.extract(request)
+
+
+async def test_a_fenced_out_run_writes_only_its_fenced_call(stack: Stack) -> None:
+    doc = await stack.upload(PO_SOURCE)
+    llm = _Reclaimed(stack, doc)
+
+    run = await stack.run(llm=llm)
+
+    assert run.claimed and len(llm.inner.requests) == 1  # no retry, no second request
+    assert llm.reclaimed is not None and llm.reclaimed.document_id == doc
+    (call,) = await stack.calls(doc)
+    assert (call["outcome"], call["fenced"]) == ("ok", True)
+    (extraction,) = await stack.extractions(doc)
+    # claim_job failed A's extraction; A wrote nothing after the call (criterion 8).
+    assert (extraction["status"], extraction["error_code"]) == ("failed", "lease_expired")
+    assert extraction["parsed"] is None and extraction["raw_output"] is None
+    document = await stack.document(doc)
+    assert (document["status"], document["error_code"]) == ("extracting", None)
+    job = await stack.row(
+        "select status, locked_by, attempts from public.jobs where document_id = $1", doc
+    )
+    assert (job["status"], job["locked_by"], job["attempts"]) == ("running", "it-extract-b", 2)
+    # The fenced row still counts (its cost).
+    assert await _spent(stack, stack.world.org_a) == call["cost_usd"]
+
+
+# ===== criterion 10: no connection checked out during download, parse and calls =====
+async def test_no_connection_is_held_during_storage_parse_or_a_call(
+    stack: Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, list[int]] = {}
+
+    def record(name: str) -> None:
+        seen.setdefault(name, []).append(stack.worker.pool.checkedout())  # type: ignore[attr-defined]
+
+    for name in ("download_original", "get_parse_record", "put_parse_record"):
+        original = getattr(WorkerStorage, name)
+
+        def wrapped(
+            self: Any, *args: Any, _original: Any = original, _name: str = name, **kwargs: Any
+        ) -> Any:
+            record(_name)
+            return _original(self, *args, **kwargs)
+
+        monkeypatch.setattr(WorkerStorage, name, wrapped)
+    real_parse = step_module.parse_isolated
+
+    def parse(data: bytes) -> Any:
+        record("parse")
+        return real_parse(data)
+
+    monkeypatch.setattr(step_module, "parse_isolated", parse)
+
+    class Watching(FakeLLMClient):
+        async def extract(self, request: Any) -> Any:
+            record("call")
+            return await super().extract(request)
+
+    doc = await stack.upload(PO_SOURCE)
+    bad = FakeResponse(raw_output='{"not": "a po"}')
+    await stack.run(llm=Watching([bad, _ok(PO_ANSWER)]))
+
+    assert (await stack.document(doc))["status"] == "extracted"
+    assert seen == {
+        "download_original": [0],
+        "get_parse_record": [0],
+        "put_parse_record": [0],
+        "parse": [0],
+        "call": [0, 0],
+    }
+
+
+# ===== criterion 11, dynamic half: what po_worker may do to a document =====
+_STATUSES = ("awaiting_upload", "received", "extracting", "extracted", "failed")
+_PATH = {
+    "awaiting_upload": (),
+    "received": ("received",),
+    "extracting": ("received", "extracting"),
+    "extracted": ("received", "extracting", "extracted"),
+    "failed": ("failed",),
+}
+
+
+async def test_po_worker_moves_a_document_exactly_along_its_pairs(stack: Stack) -> None:
+    org = stack.world.org_a
+    results: dict[tuple[str, str], bool] = {}
+    for old in _STATUSES:
+        for new in _STATUSES:
+            if old == new:
+                continue
+            doc = uuid4()
+            await stack.execute(
+                "insert into public.documents (id, org_id, storage_path, mime, sha256,"
+                " size_bytes, original_filename) values ($1, $2, $3, 'application/pdf', $4,"
+                " 10, 'po.pdf')",
+                doc,
+                org,
+                f"{org}/{doc}/original",
+                doc.hex * 2,
+            )
+            for status in _PATH[old]:
+                code = "invalid_file" if status == "failed" else None
+                await stack.execute(
+                    "update public.documents set status = $2, error_code = $3 where id = $1",
+                    doc,
+                    status,
+                    code,
+                )
+            try:
+                async with stack.worker.begin() as conn:
+                    await scoped_to_org(conn, org)
+                    await conn.execute(
+                        text(
+                            "update public.documents set status = :new,"
+                            " error_code = case when :new = 'failed' then 'invalid_file'"
+                            " else null end where id = :doc"
+                        ),
+                        {"new": new, "doc": doc},
+                    )
+                results[(old, new)] = True
+            except DBAPIError as error:
+                assert sqlstate(error) in ("23514", "42501"), sqlstate(error)
+                results[(old, new)] = False
+
+    allowed = {pair for pair, ok in results.items() if ok}
+    assert allowed == store.WORKER_DOCUMENT_TRANSITIONS
+    assert len(results) == 20
+
+
+# ===== criterion 16 on the real stack: no canary in any log line =====
+async def test_no_canary_in_the_logs_of_a_real_run(
+    stack: Stack, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text_canary = "CANARYTEXT9F2B"
+    output_canary = "CANARY-OUT-77A1"
+    filename_canary = "CANARY-NAME-3c1d"
+    data = make_pdf([f"PURCHASE ORDER {text_canary}", "Item A-100 qty 4"])
+    stream = io.StringIO()
+    configure_logging(stream=stream)
+    response = await post(
+        stack.api, stack.world.uploader, stack.world.org_a, data, f"{filename_canary}.pdf"
+    )
+    assert response.status_code == 201
+    answer = json.loads(PO_ANSWER)
+    answer["header"]["customer_po_number"] = output_canary
+
+    await stack.run([FakeResponse(raw_output=json.dumps(answer))])
+
+    out, err = capsys.readouterr()
+    logs = stream.getvalue() + out + err
+    assert "worker.claimed" in logs  # the run did log
+    for canary in (text_canary, output_canary, filename_canary, hashlib.sha256(data).hexdigest()):
+        assert canary not in logs, canary
+
+
+# ===== the owner's condition: parses is server-side only (Q-PR14-2, D2a) =====
+async def test_a_member_cannot_read_sign_or_list_its_own_parse_record(stack: Stack) -> None:
+    doc = await stack.upload(PO_SOURCE)
+    await stack.run([_ok(PO_ANSWER)])
+    org = stack.world.org_a
+    path = parse_path(org, doc)
+    assert await stack.object(PARSE_BUCKET, path) is not None  # it exists (secret key)
+    await stack.execute(
+        "update public.memberships set role = 'admin' where org_id = $1 and user_id = $2",
+        org,
+        stack.world.uploader.id,
+    )
+    headers = user_headers(stack.world, stack.world.uploader)
+
+    async with httpx.AsyncClient(base_url=stack.env.supabase_url, timeout=60) as client:
+        download = await client.get(
+            f"/storage/v1/object/authenticated/{PARSE_BUCKET}/{path}", headers=headers
+        )
+        sign = await client.post(
+            f"/storage/v1/object/sign/{PARSE_BUCKET}/{path}",
+            headers=headers,
+            json={"expiresIn": 60},
+        )
+        listed = await client.post(
+            f"/storage/v1/object/list/{PARSE_BUCKET}",
+            headers=headers,
+            json={"prefix": f"{org}/{doc}", "limit": 10},
+        )
+        public = await client.get(f"/storage/v1/object/public/{PARSE_BUCKET}/{path}")
+        # Positive control: the JWT is valid (an original is readable only while pending).
+        me = await client.get("/auth/v1/user", headers=headers)
+
+    assert me.status_code == 200 and me.json()["id"] == str(stack.world.uploader.id)
+    assert storage_status(download) in (400, 404)
+    assert storage_status(sign) in (400, 404)
+    assert listed.status_code != 200 or listed.json() == []
+    assert storage_status(public) in (400, 404)
+    assert PO_SOURCE[:20] not in download.content
