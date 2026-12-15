@@ -378,3 +378,54 @@ async def test_slow_jwks_endpoint_is_bounded_by_a_total_timeout(
             await client.get_key("k1")
 
     assert time.perf_counter() - started < 1
+
+
+# ===== D6 (M1 PR 13): the caller's raw token, for Storage only =====
+async def test_verify_token_does_not_carry_the_raw_token() -> None:
+    # Only get_current_user attaches it (D6).
+    verified = await verify_token(sign(ES_KEY, claims()), keys=KEYS, issuer=ISSUER)
+
+    assert verified.token is None
+
+
+async def test_get_current_user_attaches_the_token_as_a_secret() -> None:
+    from types import SimpleNamespace
+
+    from fastapi.security import HTTPAuthorizationCredentials
+    from pydantic import SecretStr
+
+    from app.auth.deps import get_current_user
+
+    raw = sign(ES_KEY, claims())
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(settings=_Issuer(), jwks=KEYS))
+    )
+
+    verified = await get_current_user(
+        request,  # type: ignore[arg-type]
+        HTTPAuthorizationCredentials(scheme="Bearer", credentials=raw),
+    )
+
+    assert isinstance(verified.token, SecretStr)
+    assert verified.token.get_secret_value() == raw
+
+
+class _Issuer:
+    jwt_issuer = ISSUER
+
+
+def test_verified_token_repr_has_no_token() -> None:
+    from pydantic import SecretStr
+
+    from app.auth.jwt import VerifiedToken
+    from app.auth.org import OrgContext
+
+    raw = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJjYW5hcnkifQ.token-canary-signature"
+    user = VerifiedToken(user_id=uuid4(), claims={"role": "authenticated"}, token=SecretStr(raw))
+    ctx = OrgContext(user=user, org_id=uuid4(), role="reviewer")
+
+    for text in (repr(user), str(user), repr(ctx), str(ctx), f"{user}", f"{ctx!r}"):
+        assert raw not in text
+        assert "token-canary" not in text
+    assert user.token is not None
+    assert user.token.get_secret_value() == raw

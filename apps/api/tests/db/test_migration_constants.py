@@ -30,6 +30,8 @@ EXPECTED_SITES: dict[str, tuple[int, int]] = {
     "_admin_rerun_document.sql": (0, 0),
     # the bucket row; the policy's `mimetype` list and its `size` and `contentLength` bounds
     "_documents_storage.sql": (2, 3),
+    # confirm_upload(uuid, uuid, text): the same metadata re-check (M1 PR 13)
+    "_upload_readback.sql": (1, 1),
 }
 
 _MIME = r"'(?:application|image|text|message)/[^']*'"

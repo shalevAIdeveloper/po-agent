@@ -1,8 +1,10 @@
+from dataclasses import replace
 from typing import Annotated
 
 import structlog
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import SecretStr
 
 from app.auth.jwt import (
     InvalidTokenError,
@@ -41,7 +43,9 @@ async def get_current_user(
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Authentication unavailable")
 
     try:
-        return await verify_token(credentials.credentials, keys=keys, issuer=settings.jwt_issuer)
+        verified = await verify_token(
+            credentials.credentials, keys=keys, issuer=settings.jwt_issuer
+        )
     except KeysUnavailableError:
         # Our problem, not the caller's: a 401 here would look like a logout to the web app.
         raise HTTPException(
@@ -51,6 +55,8 @@ async def get_current_user(
         # The reason is a fixed string or an exception class name, never token content.
         log.info("auth.token_rejected", reason=str(error))
         raise _unauthorized() from None
+    # D6: the raw token travels with the user only to call Storage as the caller.
+    return replace(verified, token=SecretStr(credentials.credentials))
 
 
 CurrentUser = Annotated[VerifiedToken, Depends(get_current_user)]

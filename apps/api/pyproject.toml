@@ -20,6 +20,9 @@ dependencies = [
     "pillow~=13.0.0",
     "openpyxl~=3.1.5",
     "defusedxml~=0.7.1",
+    # The upload route's streaming multipart parser (M1 PR 13, D2/D3): pinned exactly, it
+    # parses untrusted request bodies in the API process (R8).
+    "python-multipart==0.0.33",
 ]
 
 [tool.uv]

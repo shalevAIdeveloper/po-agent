@@ -1,5 +1,7 @@
 -- M1 PR 10: the `documents` bucket and its storage.objects policy (ADR 0013 "Storage",
--- OD8, OD20, OD21; plan D5, Q-PR10-1..3). The policy is exercised with the exact INSERT
+-- OD8, OD20, OD21; plan D5, Q-PR10-1..3). PR 13 adds the read-back SELECT policy
+-- documents_select_own_pending (pgTAP 18); here only its place in the inventory and that a
+-- plain SQL client (no storage.operation) still reads nothing and still can't upsert. The policy is exercised with the exact INSERT
 -- storage-api's createObject runs as the caller (F3), with metadata = {mimetype,
 -- contentLength}, the only keys present at check time (F4, probe T9).
 -- Rows are never cleaned up by DELETE (protect_objects_delete, F2): the test rolls back.
@@ -77,13 +79,17 @@ select results_eq(
   'bucket documents: private, 20971520 bytes, the six MIME types'
 );
 
--- ===== the policy inventory on storage.objects (OD8, OD21) =====
+-- ===== the policy inventory on storage.objects (OD8, OD21; PR 13 D1 amends OD21) =====
+-- Intended change in PR 13: the read-back SELECT policy joins the INSERT policy.
 select results_eq(
-  $$ select policyname::text collate "default", cmd::text collate "default", roles::text collate "default",
-            qual is null, with_check is not null
-     from pg_policies where schemaname = 'storage' and tablename = 'objects' $$,
-  $$ values ('documents_insert_own_pending', 'INSERT', '{authenticated}', true, true) $$,
-  'storage.objects: exactly one policy, INSERT for authenticated (no SELECT, UPDATE or DELETE)'
+  $$ select policyname::text collate "C", cmd::text collate "C", roles::text collate "C",
+            qual is null, with_check is null
+     from pg_policies where schemaname = 'storage' and tablename = 'objects'
+     order by policyname collate "C" $$,
+  $$ values ('documents_insert_own_pending'::text collate "C", 'INSERT'::text collate "C",
+             '{authenticated}'::text collate "C", true, false),
+            ('documents_select_own_pending', 'SELECT', '{authenticated}', false, true) $$,
+  'storage.objects: exactly two policies, INSERT and the PR 13 read-back SELECT, both for authenticated (no UPDATE or DELETE)'
 );
 select is_empty(
   $$ select 1 from pg_policies
@@ -220,7 +226,8 @@ select throws_ok(
   '42501', null, 'a non-numeric size is refused'
 );
 
--- upserts need SELECT/UPDATE policies, which don't exist (F3, T6/T7)
+-- upserts need SELECT and UPDATE: there is no UPDATE policy, and the PR 13 SELECT policy
+-- passes only storage-api's authenticated GET (F3, T6/T7; pgTAP 18)
 select throws_ok(
   $$ insert into storage.objects (bucket_id, name, owner, owner_id, metadata, version)
      values ('documents', pg_temp.pgtap_path(1), 'feed0000-0000-4000-8000-000000000901',
@@ -241,7 +248,7 @@ select throws_ok(
 -- no read, change or delete
 select is_empty(
   $$ select 1 from storage.objects $$,
-  'the uploader reads no object, not even their own (no SELECT policy)'
+  'the uploader reads no object, not even their own (no storage.operation: the SELECT policy is false)'
 );
 
 -- ===== the other member (902) and org B's member (903) =====

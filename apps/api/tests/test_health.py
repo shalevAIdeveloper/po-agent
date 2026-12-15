@@ -10,6 +10,9 @@ CLOUD = {
     "database_ca_cert": make_ca_pem(),
     "supabase_url": "https://example.supabase.co",
     "web_origin": "https://app.example.com",
+    # The API refuses to start outside local without these (M1 PR 13, D8).
+    "supabase_publishable_key": "sb_publishable_health",
+    "extraction_daily_limit_per_org": 200,
 }
 
 

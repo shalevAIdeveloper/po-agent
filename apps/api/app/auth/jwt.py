@@ -7,7 +7,7 @@ and an attacker cannot downgrade to HS256 (signing with the public key) or
 
 import asyncio
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import monotonic as _monotonic
 from typing import Any, Protocol
 from uuid import UUID
@@ -15,6 +15,7 @@ from uuid import UUID
 import httpx
 import jwt
 import structlog
+from pydantic import SecretStr
 
 ALLOWED_ALGORITHMS: frozenset[str] = frozenset({"ES256", "RS256"})
 AUDIENCE = "authenticated"
@@ -42,6 +43,9 @@ class KeysUnavailableError(Exception):
 class VerifiedToken:
     user_id: UUID
     claims: Mapping[str, Any]
+    # The raw access token (D6, M1 PR 13), set only by `get_current_user`: used only to call
+    # Storage as the caller, never logged, never stored, never in repr or comparisons.
+    token: SecretStr | None = field(default=None, repr=False, compare=False)
 
 
 class KeySource(Protocol):

@@ -65,6 +65,21 @@ _ORIGIN_PATTERN = rf"^https?://{_LABEL}(?:\.{_LABEL})*(:\d{{1,5}})?$"
 _MAX_PORT = 65535
 _PORT_SUFFIX = re.compile(r":(\d{1,5})$")
 
+# A Supabase publishable key (public; the web build checks the same prefix).
+_PUBLISHABLE_KEY_PATTERN = r"^sb_publishable_[A-Za-z0-9_-]+$"
+# register_document refuses a p_daily_limit above 1000 (PR 10): the API never believes a
+# larger cap (same logic as Q-PR12-2).
+DAILY_LIMIT_MIN = 1
+DAILY_LIMIT_MAX = 1000
+# EXTRACTION_DAILY_LIMIT_PER_ORG when unset under APP_ENV=local (dev's value, Q-PR13-7).
+LOCAL_DEFAULT_DAILY_LIMIT = 200
+# Required by the API process only (create_app's require_api_settings), never by Settings:
+# the worker shares Settings and has neither variable (ADR 0013, Q-PR13-7).
+API_REQUIRED_OUTSIDE_LOCAL: tuple[str, ...] = (
+    "extraction_daily_limit_per_org",
+    "supabase_publishable_key",
+)
+
 # Outside local these must use TLS: the JWKS fetched over plain http could be
 # swapped in transit, letting anyone on the path mint valid tokens.
 HTTPS_OUTSIDE_LOCAL: tuple[str, ...] = ("supabase_url", "web_origin")
@@ -145,6 +160,14 @@ class Settings(BaseSettings):
     # The only browser origin allowed by CORS, e.g. http://localhost:3000.
     web_origin: str | None = Field(default=None, pattern=_ORIGIN_PATTERN)
 
+    # Public; sent as `apikey` with the caller's JWT on Storage calls (ADR 0013, PR 13 D4).
+    supabase_publishable_key: str | None = Field(default=None, pattern=_PUBLISHABLE_KEY_PATTERN)
+    # Passed to register_document (Q11, OD14). Unset: LOCAL_DEFAULT_DAILY_LIMIT locally;
+    # required outside local by the API (require_api_settings), never by the worker.
+    extraction_daily_limit_per_org: int | None = Field(
+        default=None, ge=DAILY_LIMIT_MIN, le=DAILY_LIMIT_MAX
+    )
+
     worker_poll_interval_seconds: float = Field(default=1.0, gt=0)
     # The kill switch (ADR 0013): false means the worker never opens a DB connection.
     extraction_enabled: bool = False
@@ -187,6 +210,15 @@ class Settings(BaseSettings):
     @property
     def jwks_url(self) -> str | None:
         return f"{self.jwt_issuer}/.well-known/jwks.json" if self.jwt_issuer else None
+
+    @property
+    def daily_limit_per_org(self) -> int:
+        """The cap passed to register_document (required outside local by the API)."""
+        if self.extraction_daily_limit_per_org is not None:
+            return self.extraction_daily_limit_per_org
+        if self.app_env is AppEnv.LOCAL:
+            return LOCAL_DEFAULT_DAILY_LIMIT
+        raise RuntimeError("EXTRACTION_DAILY_LIMIT_PER_ORG is required outside local")
 
     @field_validator("supabase_url", "web_origin")
     @classmethod
