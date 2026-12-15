@@ -16,6 +16,8 @@ import structlog
 from app.config import AppEnv
 from app.logging import configure_logging
 from app.secret_guard import (
+    API_REFUSES_IN,
+    WORKER_REFUSES_IN,
     StartupRefusedError,
     app_env_from_environ,
     enforce_no_admin_secrets,
@@ -267,3 +269,36 @@ def test_create_app_is_unaffected_outside_prod(monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setenv("SUPABASE_SECRET_KEY", SB_SECRET)  # APP_ENV unset: local
     create_app(Settings(_env_file=None, app_env=AppEnv.LOCAL))
+
+
+# ===== M1 PR 14 D2a: the API refuses an admin key on dev too; the worker doesn't =====
+@pytest.mark.parametrize("app_env", ["dev", "prod"])
+@pytest.mark.parametrize(
+    "environ",
+    [
+        {"SUPABASE_SECRET_KEY": ""},
+        {"SUPABASE_SECRET_KEY": SB_SECRET},
+        {"STORAGE_KEY": SB_SECRET},
+        {"LEGACY": f"Bearer {SERVICE_JWT}"},
+    ],
+    ids=["empty-variable", "secret-key", "marker-elsewhere", "service-jwt"],
+)
+def test_the_api_set_refuses_on_dev_and_prod(app_env: str, environ: dict[str, str]) -> None:
+    with pytest.raises(StartupRefusedError) as info:
+        enforce_no_admin_secrets({"APP_ENV": app_env, **environ}, refuse_in=API_REFUSES_IN)
+    assert f"not allowed with APP_ENV={app_env}" in str(info.value)
+    assert SB_SECRET not in str(info.value)
+
+
+def test_the_api_set_is_silent_locally_and_the_worker_set_on_dev() -> None:
+    local = {"APP_ENV": "local", "SUPABASE_SECRET_KEY": SB_SECRET}
+    enforce_no_admin_secrets(local, refuse_in=API_REFUSES_IN)  # the shared local .env
+    enforce_no_admin_secrets({"APP_ENV": "dev", "SUPABASE_SECRET_KEY": SB_SECRET})
+    enforce_no_admin_secrets(
+        {"APP_ENV": "dev", "SUPABASE_SECRET_KEY": SB_SECRET}, refuse_in=WORKER_REFUSES_IN
+    )
+
+
+def test_the_sets_are_what_d2a_says() -> None:
+    assert {AppEnv.PROD} == WORKER_REFUSES_IN
+    assert {AppEnv.DEV, AppEnv.PROD} == API_REFUSES_IN

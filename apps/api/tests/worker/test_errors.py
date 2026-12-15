@@ -38,6 +38,8 @@ ADR_0013 = {
     "internal_error": ErrorClass.FINAL,
     "llm_auth": ErrorClass.CONFIGURATION,
     "llm_config": ErrorClass.CONFIGURATION,
+    # Q-PR14-13 (owner, 2026-12-15): the worker's storage key refused.
+    "storage_auth": ErrorClass.CONFIGURATION,
     "spend_limit_reached": ErrorClass.DEFERRED,
 }
 

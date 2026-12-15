@@ -1,6 +1,7 @@
 import os
 import re
 import ssl
+from decimal import Decimal
 from enum import StrEnum
 from functools import lru_cache
 from pathlib import Path
@@ -67,6 +68,7 @@ _PORT_SUFFIX = re.compile(r":(\d{1,5})$")
 
 # A Supabase publishable key (public; the web build checks the same prefix).
 _PUBLISHABLE_KEY_PATTERN = r"^sb_publishable_[A-Za-z0-9_-]+$"
+_SECRET_KEY_PATTERN = re.compile(r"sb_secret_[A-Za-z0-9_-]+")
 # register_document refuses a p_daily_limit above 1000 (PR 10): the API never believes a
 # larger cap (same logic as Q-PR12-2).
 DAILY_LIMIT_MIN = 1
@@ -79,6 +81,10 @@ API_REQUIRED_OUTSIDE_LOCAL: tuple[str, ...] = (
     "extraction_daily_limit_per_org",
     "supabase_publishable_key",
 )
+
+# EXTRACTION_DAILY_COST_LIMIT_USD bounds (Q-PR14-9): dev runs at about 5; 50 keeps a typo like
+# 500 from starting. The Anthropic workspace limit stays the hard stop (M1-COST).
+COST_LIMIT_MAX_USD = Decimal(50)
 
 # Outside local these must use TLS: the JWKS fetched over plain http could be
 # swapped in transit, letting anyone on the path mint valid tokens.
@@ -168,6 +174,15 @@ class Settings(BaseSettings):
         default=None, ge=DAILY_LIMIT_MIN, le=DAILY_LIMIT_MAX
     )
 
+    # The worker's storage access (ADR 0013, P4, plan D2): dev only, never the API (D2a;
+    # secret_guard refuses it in the API's environment outside local).
+    supabase_secret_key: SecretStr | None = None
+    # The org's daily LLM spend cap (ADR 0014, M1-COST, Q-PR14-9); required by the worker
+    # when extraction is enabled (missing_worker_settings).
+    extraction_daily_cost_limit_usd: Decimal | None = Field(
+        default=None, gt=0, le=COST_LIMIT_MAX_USD
+    )
+
     worker_poll_interval_seconds: float = Field(default=1.0, gt=0)
     # The kill switch (ADR 0013): false means the worker never opens a DB connection.
     extraction_enabled: bool = False
@@ -219,6 +234,14 @@ class Settings(BaseSettings):
         if self.app_env is AppEnv.LOCAL:
             return LOCAL_DEFAULT_DAILY_LIMIT
         raise RuntimeError("EXTRACTION_DAILY_LIMIT_PER_ORG is required outside local")
+
+    @field_validator("supabase_secret_key")
+    @classmethod
+    def _secret_key_shape(cls, value: SecretStr | None) -> SecretStr | None:
+        # The value is never echoed: a fixed message only.
+        if value is not None and not _SECRET_KEY_PATTERN.fullmatch(value.get_secret_value()):
+            raise ValueError("SUPABASE_SECRET_KEY must be an sb_secret_ key")
+        return value
 
     @field_validator("supabase_url", "web_origin")
     @classmethod
@@ -307,6 +330,32 @@ class Settings(BaseSettings):
         except (ssl.SSLError, ValueError):
             raise ValueError("DATABASE_CA_CERT is not a valid PEM certificate") from None
         return self
+
+
+def missing_worker_settings(settings: Settings) -> tuple[str, ...]:
+    """What an enabled worker can't run without (Q-PR14-6), as variable names, never values.
+
+    A worker missing any of them would claim jobs only to requeue each one as `llm_config`
+    until the requeue cap, so it refuses to start instead (exit 7).
+    """
+    from app.llm.pricing import PRICES  # lazy: config loads before any LLM module
+
+    missing: list[str] = []
+    if settings.extraction_daily_cost_limit_usd is None:
+        missing.append("EXTRACTION_DAILY_COST_LIMIT_USD")
+    if not settings.supabase_url:
+        missing.append("SUPABASE_URL")
+    if _is_blank(settings.supabase_secret_key):
+        missing.append("SUPABASE_SECRET_KEY")
+    if settings.llm_provider != "fake" and _is_blank(settings.llm_api_key):
+        missing.append("LLM_API_KEY")
+    for name in ("llm_extraction_model", "llm_mapping_model"):
+        model = getattr(settings, name)
+        if not model:
+            missing.append(name.upper())
+        elif model not in PRICES:
+            missing.append(f"{name.upper()} (no price)")
+    return tuple(missing)
 
 
 def database_ssl_context(settings: Settings) -> ssl.SSLContext | None:

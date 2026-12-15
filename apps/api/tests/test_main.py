@@ -110,3 +110,26 @@ def test_the_secret_scan_runs_before_the_api_settings_check(
         create_app(settings)
 
     assert info.value.variables == ("SUPABASE_SECRET_KEY",)
+
+
+# ===== M1 PR 14 D2a: the API never holds the secret key outside local =====
+def test_the_api_refuses_to_start_on_dev_with_the_secret_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("APP_ENV", "dev")
+    monkeypatch.setenv("SUPABASE_SECRET_KEY", SB_SECRET)
+
+    with pytest.raises(StartupRefusedError) as info:
+        create_app(_cloud_settings())
+
+    assert info.value.variables == ("SUPABASE_SECRET_KEY",)
+    assert SB_SECRET not in str(info.value)
+
+
+def test_the_api_starts_locally_with_the_secret_key_in_a_shared_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("APP_ENV", "local")
+    monkeypatch.setenv("SUPABASE_SECRET_KEY", SB_SECRET)
+
+    create_app(Settings(_env_file=None, app_env=AppEnv.LOCAL))
