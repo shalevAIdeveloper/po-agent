@@ -85,6 +85,9 @@ class PersistingLLMClient:
         self._max_retries = max_retries
         self._attempts: Counter[str] = Counter()
         self.extraction_id: UUID | None = None
+        # The last call sent: a failed run's details name its prompt (plan D6).
+        self.last_prompt_version: str | None = None
+        self.last_prompt_sha256: str | None = None
 
     async def _before(self, reserve: Decimal) -> UUID:
         claim = self._claim
@@ -143,6 +146,7 @@ class PersistingLLMClient:
         prompt_sha256 = _prompt_sha256(request.prompt_version)
         extraction_id = await self._before(reserve)
         self._attempts[purpose] = attempt
+        self.last_prompt_version, self.last_prompt_sha256 = request.prompt_version, prompt_sha256
 
         base: dict[str, Any] = {
             "org": self._claim.org_id,

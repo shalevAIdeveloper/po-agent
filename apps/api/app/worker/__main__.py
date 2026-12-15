@@ -5,7 +5,11 @@ before anything logs a value; then Settings and logging; then the exec check (AD
 Then, with EXTRACTION_ENABLED=false (the default), `worker.disabled` and nothing more until
 SIGTERM: no engine, no connection, no query. With it true: the DB user must be po_worker
 (the URL user, then the session; exit 4; exit 6 if it can't log in), a step must be
-registered (exit 5, until PR 14), and only then the queue loop.
+registered (exit 5; unreachable since PR 14), and only then the queue loop.
+
+PR 14 (plan Q-PR14-6): before any connection, every setting an enabled worker needs must
+be set (exit 7, `worker.config_missing` with the names only); the storage and LLM clients
+are then built once and shared by every job.
 """
 
 import asyncio
@@ -16,14 +20,17 @@ from types import FrameType
 import structlog
 from sqlalchemy.exc import DBAPIError
 
-from app.config import Settings, get_settings
+from app.config import Settings, get_settings, missing_worker_settings
 from app.db import dispose_engine, get_engine
+from app.extraction.pipeline import pipeline_settings
+from app.llm.factory import create_llm_client
 from app.logging import configure_logging
 from app.secret_guard import StartupRefusedError, enforce_no_admin_secrets
 from app.worker import make_queue_tick, run_worker
 from app.worker.identity import db_user_is_worker, url_user_is_worker, worker_id
 from app.worker.process import check_exec
-from app.worker.steps import STEPS
+from app.worker.steps import STEPS, ExtractDeps, build_steps
+from app.worker.storage import WorkerStorage
 
 log = structlog.get_logger(__name__)
 
@@ -32,6 +39,7 @@ EXIT_STARTUP_REFUSED = 2
 EXIT_WRONG_DB_USER = 4
 EXIT_NO_STEP = 5
 EXIT_DB_UNREACHABLE = 6
+EXIT_CONFIG_MISSING = 7
 
 
 def install_stop_handlers(stop: asyncio.Event) -> None:
@@ -66,7 +74,33 @@ async def _main() -> None:
         await dispose_engine()
 
 
+def _deps(settings: Settings, storage: WorkerStorage) -> ExtractDeps:
+    limit = settings.extraction_daily_cost_limit_usd
+    if limit is None:  # checked by missing_worker_settings before this
+        raise SystemExit(EXIT_CONFIG_MISSING)
+    return ExtractDeps(
+        storage=storage,
+        llm=create_llm_client(settings),
+        # The salt stays unset: a fresh one per extraction (M1-SALT-WORKER).
+        pipeline=pipeline_settings(settings),
+        limit_usd=limit,
+        max_retries=settings.llm_max_retries,
+    )
+
+
+def _storage(settings: Settings) -> WorkerStorage:
+    url, key = settings.supabase_url, settings.supabase_secret_key
+    if url is None or key is None:  # checked by missing_worker_settings before this
+        raise SystemExit(EXIT_CONFIG_MISSING)
+    return WorkerStorage.create(url, key)
+
+
 async def _run_queue(settings: Settings, stop: asyncio.Event) -> None:
+    missing = missing_worker_settings(settings)
+    if missing:
+        # Names only, never a value; nothing is claimed or connected.
+        log.error("worker.config_missing", missing=list(missing))
+        raise SystemExit(EXIT_CONFIG_MISSING)
     url = settings.database_url.get_secret_value() if settings.database_url else None
     if not url_user_is_worker(url):
         # A leftover po_api URL never logs in (Q-PR11-11). No user name, no URL.
@@ -86,8 +120,13 @@ async def _run_queue(settings: Settings, stop: asyncio.Event) -> None:
     if not STEPS:
         log.error("worker.no_step")
         raise SystemExit(EXIT_NO_STEP)
-    tick = make_queue_tick(engine, worker_id(), settings.worker_lease_seconds, STEPS)
-    await run_worker(stop, tick=tick, poll_interval=settings.worker_poll_interval_seconds)
+    storage = _storage(settings)
+    try:
+        steps = build_steps(STEPS, _deps(settings, storage))
+        tick = make_queue_tick(engine, worker_id(), settings.worker_lease_seconds, steps)
+        await run_worker(stop, tick=tick, poll_interval=settings.worker_poll_interval_seconds)
+    finally:
+        await storage.aclose()
 
 
 def main() -> None:

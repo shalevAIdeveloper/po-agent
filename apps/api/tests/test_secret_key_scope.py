@@ -73,4 +73,5 @@ def test_only_the_worker_storage_reads_the_secret_key() -> None:
         )
     )
     # config.py's missing_worker_settings checks presence only; storage.py builds the client.
-    assert set(readers) <= {"config.py", "worker/storage.py"}
+    # __main__ hands the key to WorkerStorage.create, once.
+    assert set(readers) <= {"config.py", "worker/storage.py", "worker/__main__.py"}

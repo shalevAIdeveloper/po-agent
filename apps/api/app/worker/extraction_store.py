@@ -131,8 +131,8 @@ class RunRecord:
 
     extraction_id: UUID
     model: str | None
-    prompt_version: str
-    prompt_sha256: str
+    prompt_version: str | None
+    prompt_sha256: str | None
     raw_output: str | None
     parsed: dict[str, Any] | None
     validation_errors: Sequence[ValidationIssue]

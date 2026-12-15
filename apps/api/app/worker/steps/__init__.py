@@ -1,28 +1,22 @@
-"""The steps the worker can run, by job type (plan D3, Q-PR12-4).
+"""The steps the worker can run, by job type (PR 12 plan D3, Q-PR12-4; PR 14 D6).
 
-Empty until PR 14 registers `extract_document`. With EXTRACTION_ENABLED=true and no step,
-the worker refuses to start (`worker.no_step`) rather than claim jobs it can't run.
+Each entry builds its step once from the worker's dependencies (`__main__`), never per job.
+With EXTRACTION_ENABLED=true and no step, the worker refuses to start (`worker.no_step`).
 """
 
-from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import Final
 
-from sqlalchemy.ext.asyncio import AsyncEngine
+from app.worker.steps.extract_document import ExtractDeps, make_extract_step
+from app.worker.steps.types import Outcome, Step
 
-from app.worker.queue import Claim, Extra
+__all__ = ["STEPS", "ExtractDeps", "Outcome", "Step", "StepFactory", "build_steps"]
 
+StepFactory = Callable[[ExtractDeps], Step]
 
-@dataclass(frozen=True)
-class Outcome:
-    """How a step ended: `code` None is success. `extra` runs inside the fenced write."""
-
-    code: str | None = None
-    extra: Extra | None = None
+STEPS: Final[Mapping[str, StepFactory]] = MappingProxyType({"extract_document": make_extract_step})
 
 
-# A step does its I/O with no transaction open and raises JobError(code) on a known failure.
-Step = Callable[[AsyncEngine, Claim], Awaitable[Outcome]]
-
-STEPS: Final[Mapping[str, Step]] = MappingProxyType({})
+def build_steps(factories: Mapping[str, StepFactory], deps: ExtractDeps) -> dict[str, Step]:
+    return {job_type: factory(deps) for job_type, factory in factories.items()}

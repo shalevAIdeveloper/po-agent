@@ -296,3 +296,118 @@ async def test_the_salt_is_in_no_repr_log_error_or_cassette(tmp_path: Any) -> No
         *cassettes,
     )
     assert_absent(EVAL_DOCUMENT_SALT, *cassettes)
+
+
+# ----- M1-SALT-WORKER (PR 14): the same spy through the worker's real step -----
+
+
+async def test_the_worker_step_draws_the_salt_only_after_its_child_parsed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from decimal import Decimal
+    from uuid import uuid4
+
+    from app.worker.queue import Claim
+    from app.worker.steps import extract_document as step_module
+    from app.worker.steps.extract_document import ExtractDeps, make_extract_step
+    from app.worker.storage import source_path
+
+    events: list[str] = []
+    spawned: list[tuple[list[str], dict[str, str], str]] = []
+    stdin: list[bytes] = []
+    salts: list[bytes] = []
+    parsed_seen: list[ParsedDocument] = []
+    real_popen, real_write = subprocess.Popen, isolate._write
+    real_new_salt = extract_module.new_document_salt
+    real_parse = step_module.parse_isolated
+    source = (FIXTURES_DIR / "scan_png_screenshot" / "source.png").read_bytes()
+    sha = hashlib.sha256(source).hexdigest()
+    claim = Claim(uuid4(), uuid4(), uuid4(), "extract_document", uuid4(), "w-1")
+
+    def spy_popen(args: list[str], **kwargs: Any) -> Any:
+        events.append("spawn")
+        spawned.append((list(args), dict(kwargs["env"]), str(kwargs["cwd"])))
+        return real_popen(args, **kwargs)
+
+    def spy_write(stream: Any, data: bytes) -> None:
+        stdin.append(bytes(data))
+        real_write(stream, data)
+
+    def spy_new_salt() -> bytes:
+        events.append("salt")
+        salts.append(real_new_salt())
+        return salts[-1]
+
+    def spy_parse(data: bytes) -> ParsedDocument:
+        parsed_seen.append(real_parse(data))
+        events.append("parsed")
+        return parsed_seen[-1]
+
+    async def read(_engine: Any, _claim: Any) -> tuple[str, str, bool]:
+        return source_path(claim.org_id, claim.document_id), sha, False
+
+    class Storage:
+        async def download_original(self, **_kwargs: Any) -> bytes:
+            return source
+
+        async def get_parse_record(self, **_kwargs: Any) -> bytes | None:
+            return None
+
+        async def put_parse_record(self, **_kwargs: Any) -> None:
+            return None
+
+    class Passthrough:
+        """PersistingLLMClient without the DB: the provider sees the same request."""
+
+        def __init__(self, inner: Any, *_args: Any, **_kwargs: Any) -> None:
+            self.inner, self.provider = inner, inner.provider
+            self.extraction_id = uuid4()
+            self.last_prompt_version = self.last_prompt_sha256 = None
+
+        async def extract(self, request: Any) -> Any:
+            return await self.inner.extract(request)
+
+    monkeypatch.setattr(isolate.subprocess, "Popen", spy_popen)
+    monkeypatch.setattr(isolate, "_write", spy_write)
+    monkeypatch.setattr(extract_module, "new_document_salt", spy_new_salt)
+    monkeypatch.setattr(step_module, "parse_isolated", spy_parse)
+    monkeypatch.setattr(step_module, "_read", read)
+    monkeypatch.setattr(step_module, "PersistingLLMClient", Passthrough)
+    client = answer()
+    deps = ExtractDeps(
+        storage=Storage(),  # type: ignore[arg-type]
+        llm=client,
+        # What __main__ builds: pipeline_settings, never the evals' fixed salt.
+        pipeline=PIPELINE,
+        limit_usd=Decimal(5),
+        max_retries=2,
+    )
+
+    outcome = await make_extract_step(deps)(object(), claim)  # type: ignore[arg-type]
+
+    assert outcome.code is None
+    assert events == ["spawn", "parsed", "salt"]  # one child, finished before the salt
+    (parsed,) = parsed_seen
+    assert parsed.images
+    (child,) = spawned
+    (salt,) = salts
+    assert_absent(salt, *child[0], *child[1], *child[1].values(), child[2], *stdin)
+    assert stdin == [source]
+    assert closing_id(client.requests[0]) == document_id(parsed.to_document_input(), salt=salt)
+
+
+def test_the_worker_never_takes_the_evals_pipeline_or_a_fixed_salt() -> None:
+    import ast
+    from pathlib import Path
+
+    worker = Path(__file__).resolve().parents[2] / "app" / "worker"
+    for path in worker.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import | ast.ImportFrom):
+                modules = [node.module or ""] if isinstance(node, ast.ImportFrom) else []
+                modules += [alias.name for alias in node.names]
+                assert not any(m.startswith("evals") for m in modules), path
+                assert all(alias.name != "eval_pipeline" for alias in node.names), path
+            if isinstance(node, ast.keyword):
+                assert node.arg != "document_salt", path
