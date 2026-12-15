@@ -255,6 +255,12 @@ async def test_signed_upload_url_with_upsert_is_refused(world: World, stage: str
         if stage == "after_confirm":
             await _end(world, document_id, "received")
 
+    if stage == "new_path":
+        # Positive control: the same route signs a plain upload for the uploader, so a
+        # refusal below is the upsert being refused, not a wrong route (`sec` fix pass).
+        control = await _sign_upload(world, world.uploader, path, upsert=False)
+        assert control.status_code == 200, storage_status(control)
+
     signed = await _sign_upload(world, world.uploader, path, upsert=True)
     if signed.status_code == 200:
         # Signing passed: the write itself must still not replace or create anything.
@@ -268,11 +274,12 @@ async def test_signed_upload_url_with_upsert_is_refused(world: World, stage: str
                 },
                 content=b"%PDF-1.4\nreplaced",
             )
-    assert storage_status(signed) in REFUSED
+    # The bytes first, so a wrongly signed URL also shows whether the overwrite happened.
     if stage == "new_path":
         assert await stored_object(world, path) is None
     else:
         assert await object_bytes(world, path) == PDF
+    assert storage_status(signed) in REFUSED
 
 
 async def test_list_info_head_copy_refused_for_pending_object(world: World) -> None:
@@ -298,7 +305,9 @@ async def test_list_info_head_copy_refused_for_pending_object(world: World) -> N
     head_url = f"/storage/v1/object/authenticated/{BUCKET}/{path}"
     assert await _as_service(world, "HEAD", head_url) == 200
     head = await _call(world, world.uploader, "HEAD", head_url)
-    assert head.status_code in (400, *REFUSED)  # a HEAD error has no body to read
+    # A HEAD error has no body, so its 400 can't be told from a malformed request; the
+    # secret-key control above on the same URL rules that out.
+    assert head.status_code in (400, *REFUSED)
 
     copy = await _call(
         world,
