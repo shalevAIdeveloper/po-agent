@@ -23,7 +23,7 @@ async def error_body(response: httpx.Response) -> object:
             break
     try:
         return json.loads(bytes(buffer[:ERROR_BODY_LIMIT]))
-    except ValueError:
+    except (ValueError, RecursionError):  # deep nesting too (`sec` PR 14 I-3)
         return None
 
 
@@ -36,6 +36,6 @@ def real_status(http_status: int, body: object) -> tuple[int, str | None]:
     raw = body.get("statusCode") if isinstance(body, dict) else None
     if isinstance(raw, int) and not isinstance(raw, bool):
         return raw, error_name
-    if isinstance(raw, str) and raw.isdigit():
+    if isinstance(raw, str) and raw.isascii() and raw.isdigit():  # not "²"
         return int(raw), error_name
     return 400, error_name

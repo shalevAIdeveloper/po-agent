@@ -10,14 +10,12 @@ import ast
 from pathlib import Path
 
 APP = Path(__file__).resolve().parents[1] / "app"
-API_SIDE = sorted(
-    [
-        *(APP / "api").rglob("*.py"),
-        *(APP / "services").rglob("*.py"),
-        APP / "storage.py",
-        APP / "main.py",
-    ]
-)
+# Everything outside app/worker/ counts as API side (`sec` PR 14 I-1): a new module is
+# covered without editing this list. config.py (presence checks, the API's refusal) and
+# secret_guard.py (the prod scan that refuses the variable) may name the setting; they
+# still never import the worker or name the bucket.
+API_SIDE = sorted(p for p in APP.rglob("*.py") if p.relative_to(APP).parts[0] != "worker")
+SETTING_EXEMPT = frozenset({"config.py", "secret_guard.py"})
 SECRET_ATTRIBUTE = "supabase_secret_key"
 PARSE_BUCKET_LITERAL = "parses"
 
@@ -35,7 +33,17 @@ def _imports(tree: ast.AST) -> set[str]:
 
 def test_the_scan_sees_the_api_side() -> None:
     names = {p.relative_to(APP).as_posix() for p in API_SIDE}
-    assert {"main.py", "storage.py", "api/routes/documents.py", "services/documents.py"} <= names
+    assert {
+        "main.py",
+        "storage.py",
+        "db.py",
+        "middleware.py",
+        "storage_errors.py",
+        "messages.py",
+        "api/routes/documents.py",
+        "services/documents.py",
+    } <= names
+    assert not any(name.startswith("worker/") for name in names)
 
 
 def test_the_api_side_never_imports_the_worker() -> None:
@@ -51,14 +59,17 @@ def test_the_api_side_never_imports_the_worker() -> None:
 def test_the_api_side_never_reads_the_secret_key_or_names_the_parses_bucket() -> None:
     offenders: list[str] = []
     for path in API_SIDE:
+        exempt = path.relative_to(APP).as_posix() in SETTING_EXEMPT
         for node in ast.walk(ast.parse(path.read_text("utf-8"))):
-            if isinstance(node, ast.Attribute) and node.attr == SECRET_ATTRIBUTE:
+            if isinstance(node, ast.Attribute) and node.attr == SECRET_ATTRIBUTE and not exempt:
                 offenders.append(f"{path.name}:{node.lineno} reads {SECRET_ATTRIBUTE}")
-            if (
-                isinstance(node, ast.Constant)
-                and isinstance(node.value, str)
-                and (node.value == PARSE_BUCKET_LITERAL or "SUPABASE_SECRET_KEY" in node.value)
-            ):
+            if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+                continue
+            # `getattr(settings, "supabase_secret_key")` counts as a read.
+            names_setting = node.value.lower() == SECRET_ATTRIBUTE or (
+                "SUPABASE_SECRET_KEY" in node.value
+            )
+            if node.value == PARSE_BUCKET_LITERAL or (names_setting and not exempt):
                 offenders.append(f"{path.name}:{node.lineno} names {node.value!r}")
     assert offenders == []
 
