@@ -253,6 +253,14 @@ Owner decisions Q-PR10-1…19 (`docs/plans/m1-pr10.md`) and the owner's choices 
 - **`admin_rerun_document`** returns `(document_id, job_id)`; a nonexistent document is `P0422`; the document id goes in the audit row's `details` (Q-PR10-14).
 - **For PR 13** (`sec`): the 409 "upload in progress" for another member's pending row must not return that row's id (`sec` L3); the "native SQLSTATE → 500" pytest per code moves there (Q-PR10-7); a substituted object behind a resumed upload is never extracted (`sec` M2, test in PR 13/14).
 
+### PR 13 as built (2026-12-15)
+Plan `docs/plans/m1-pr13.md`. Where this section differs from the text above, this section wins.
+- **`confirm_upload(p_org_id, p_document_id, p_object_sha256)`** replaces the 2-arg function (dropped; nothing hosted had it, OD1). The hash is the SHA-256 of the bytes known to be at the path: the API's own hash after a fresh upload (storage is insert-only), or the hash of the object read back as the caller after "already exists". A malformed hash is `P0400`, checked after the caller and role checks (a non-member still gets `P0403`). A hash differing from `documents.sha256` is checked after size and type and ends `failed` / `upload_mismatch` with no job (`sec` M2). A document already past `awaiting_upload` is returned unchanged whatever hash is passed.
+- **API mapping.** `P0400` → 422 `invalid_request`; `P0403` → 404 `organization_not_found` (register) / `document_not_found`; `P0409` → 409 `upload_incomplete` (Retry-After 2); `P0429` → 429 `daily_limit_reached` (Retry-After to the next UTC midnight); `P0425` and every native SQLSTATE → 500 `internal_error`, only the SQLSTATE logged. Another member's pending upload → 409 `upload_in_progress`, body `{"detail": "upload_in_progress"}` only (`sec` L3). A duplicate → 200 with the existing document and `duplicate: true`.
+- **Upload limits.** 20 MB file (413 `file_too_large`, refused on `Content-Length` or as the running count passes the cap); one `file` part; filename strict UTF-8, last segment, NFC, 1–255 characters, no Cc / Cf / Zl / Zp (422 `invalid_filename`); the type from the bytes only (415 with the detection code); the whole body within 120 s (408 `upload_timeout`); 4 uploads per API process and 2 per user (503 `busy`, Retry-After 2).
+- **Logging.** Ids, status, codes, sizes, SQLSTATE, the storage status. Never the filename, the bytes, their SHA-256, the storage body or the JWT (canary tests, unit and integration).
+- **Open:** re-uploading the real file after `upload_mismatch` is impossible today (Follow-up M1-REUPLOAD-AFTER-MISMATCH).
+
 ## Consequences
 - Every paid call is attributable to an org, a document and a prompt version, and summable per day. M1-COST's caps read the same table.
 - **Members see no raw model output, cost or tokens. Admins and owners see them through `llm_calls`** (OD23).
