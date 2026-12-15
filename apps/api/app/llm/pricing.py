@@ -70,13 +70,24 @@ class UnpricedModelError(Exception):
     """A model with no price: its call can't be bounded, so it is never sent."""
 
 
+def _text_tokens(text: str) -> tuple[int, int]:
+    """(ASCII characters, UTF-8 bytes of the other characters)."""
+    ascii_chars = sum(1 for ch in text if ch < "\x80")
+    other = len(text) - ascii_chars
+    return ascii_chars, (len(text.encode("utf-8", "surrogatepass")) - ascii_chars if other else 0)
+
+
 def estimated_input_tokens(request: StructuredRequest[Any]) -> int:
-    """System and content text at `CHARS_PER_TOKEN`, plus `TOKENS_PER_IMAGE` per image."""
-    chars = len(request.system) + sum(
-        len(part.text) for part in request.content if isinstance(part, TextPart)
-    )
+    """ASCII text at `CHARS_PER_TOKEN`; every other character at one token per UTF-8 byte
+    (CJK, emoji and rare scripts can take more than one token a character, never more than
+    one a byte; `sec` PR 14 L-2); plus `TOKENS_PER_IMAGE` per image."""
+    texts = [request.system, *(p.text for p in request.content if isinstance(p, TextPart))]
+    ascii_chars = other_bytes = 0
+    for text in texts:
+        a, b = _text_tokens(text)
+        ascii_chars, other_bytes = ascii_chars + a, other_bytes + b
     images = sum(1 for part in request.content if isinstance(part, ImagePart))
-    return -(-chars // CHARS_PER_TOKEN) + TOKENS_PER_IMAGE * images
+    return -(-ascii_chars // CHARS_PER_TOKEN) + other_bytes + TOKENS_PER_IMAGE * images
 
 
 def reserve_usd(request: StructuredRequest[Any]) -> Decimal:

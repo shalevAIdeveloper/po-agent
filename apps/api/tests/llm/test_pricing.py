@@ -109,3 +109,19 @@ def test_the_evals_reserve_is_the_same_function() -> None:
     assert live.reserve_usd(request) == pricing.reserve_usd(request)  # type: ignore[arg-type]
     assert live.estimated_input_tokens is pricing.estimated_input_tokens
     assert (live.CHARS_PER_TOKEN, live.TOKENS_PER_IMAGE) == (2, 2000)
+
+
+def test_non_ascii_text_counts_a_token_per_utf8_byte() -> None:
+    # `sec` PR 14 L-2: CJK or emoji can exceed one token per character.
+    from app.llm import pricing
+    from app.llm.types import TextPart
+
+    def tokens(text: str) -> int:
+        # _request's system prompt is 100 ASCII characters: 50 tokens.
+        request = _request("claude-sonnet-5-5", TextPart(text))
+        return pricing.estimated_input_tokens(request) - 50  # type: ignore[arg-type]
+
+    assert tokens("ab" * 10) == 10
+    assert tokens("注文書") == 9  # 3 characters, 9 UTF-8 bytes
+    assert tokens("ab😀") == 1 + 4
+    assert tokens("") == 0
