@@ -12,7 +12,6 @@ operation and the real status are logged.
 """
 
 import hashlib
-import json
 from typing import Final, Literal
 from uuid import UUID
 
@@ -20,11 +19,13 @@ import httpx
 import structlog
 
 from app.extraction.inputs.limits import MAX_FILE_BYTES
+from app.storage_errors import ERROR_BODY_LIMIT as ERROR_BODY_LIMIT  # re-exported (PR 13 tests)
+from app.storage_errors import error_body as _error_body
+from app.storage_errors import real_status as _real_status
 
 log = structlog.get_logger(__name__)
 
 STORAGE_BUCKET: Final = "documents"
-ERROR_BODY_LIMIT: Final = 4 * 1024
 UNAVAILABLE_RETRY_AFTER_SECONDS: Final = 5
 CONNECT_TIMEOUT_SECONDS: Final = 5.0
 REQUEST_TIMEOUT_SECONDS: Final = 60.0
@@ -59,33 +60,6 @@ def _checked_path(org_id: UUID, document_id: UUID, storage_path: str) -> str:
     if storage_path != f"{org_id}/{document_id}/original":
         raise _internal()
     return storage_path
-
-
-async def _error_body(response: httpx.Response) -> object:
-    """At most ERROR_BODY_LIMIT bytes of a streamed error body, parsed; None if not JSON."""
-    buffer = bytearray()
-    async for chunk in response.aiter_bytes():
-        buffer += chunk
-        if len(buffer) >= ERROR_BODY_LIMIT:
-            break
-    try:
-        return json.loads(bytes(buffer[:ERROR_BODY_LIMIT]))
-    except ValueError:
-        return None
-
-
-def _real_status(http_status: int, body: object) -> tuple[int, str | None]:
-    """The status storage meant, and its `error` name. A 400 carries both in the body."""
-    error = body.get("error") if isinstance(body, dict) else None
-    error_name = error if isinstance(error, str) else None
-    if http_status != 400:
-        return http_status, error_name
-    raw = body.get("statusCode") if isinstance(body, dict) else None
-    if isinstance(raw, int) and not isinstance(raw, bool):
-        return raw, error_name
-    if isinstance(raw, str) and raw.isdigit():
-        return int(raw), error_name
-    return 400, error_name
 
 
 def _map_failure(op: Op, status: int, error_name: str | None) -> Exception:
