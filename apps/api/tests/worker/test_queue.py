@@ -727,6 +727,31 @@ async def test_a_transaction_that_ended_under_the_hook_is_fenced(ending: str, ho
     assert "worker.extra_ended_transaction" in stream.getvalue()
 
 
+@pytest.mark.parametrize("ending", ["succeed", "finish"])
+async def test_a_fenced_error_from_the_hook_stops_the_run_without_internal_error(
+    ending: str,
+) -> None:
+    # A hook that learns the run lost its job raises FencedError: the run stops and the
+    # transaction rolls back. It is never caught as a hook failure, which would write
+    # internal_error over a job this run no longer owns.
+    engine = _engine()
+
+    async def extra(_session: Any) -> None:
+        raise FencedError
+
+    with pytest.raises(FencedError):
+        if ending == "succeed":
+            await queue.succeed(engine, _claim(), extra=extra)  # type: ignore[arg-type]
+        else:
+            await _finish(engine, "llm_refusal", extra=extra)
+
+    assert not any(
+        name.startswith(("_JOB_", "_DOC_", "_EXTRACTION_")) for name in engine.conn.names
+    )
+    assert "release" not in engine.conn.names
+    assert (engine.committed, engine.rolled_back) == (0, 1)
+
+
 # ===== Q-PR14-5: a run that doesn't succeed fails its running extraction =====
 @pytest.mark.parametrize(
     ("code", "attempts", "requeues", "applied", "doc"),

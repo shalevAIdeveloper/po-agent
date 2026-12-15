@@ -122,6 +122,20 @@ def test_hook_writes_target_this_runs_running_extraction(statement: Any) -> None
     assert "c.org_id = :org and c.extraction_id = :extraction" in statement.sql
 
 
+@pytest.mark.parametrize(
+    "statement", [store.HOOK_EXTRACTION_SUCCEEDED, store.HOOK_EXTRACTION_FAILED_DETAILS]
+)
+def test_hook_sums_come_from_sql_over_the_runs_llm_calls(statement: Any) -> None:
+    # One source of truth: every sum is the subquery's, never a value bound from Python.
+    sql = statement.sql
+    for column in ("latency_ms", "input_tokens", "output_tokens", "cost_usd"):
+        assert f"{column} = s.{column}" in sql
+        assert f":{column}" not in sql
+    assert (
+        "case when pg_catalog.bool_or(c.cost_usd is null) then null else sum(c.cost_usd) end" in sql
+    )
+
+
 def test_the_spend_sum_is_adr_0014s_formula_since_utc_midnight() -> None:
     sql = store.SPENT_TODAY.text
     assert "sum(coalesce(c.cost_usd, c.reserve_usd) + c.retries_taken * c.reserve_usd)" in sql

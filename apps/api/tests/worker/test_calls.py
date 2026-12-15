@@ -189,6 +189,39 @@ async def test_the_second_call_creates_no_second_extraction() -> None:
     assert [(r["purpose"], r["attempt"]) for r in world.rows()] == [("extract", 1), ("extract", 2)]
 
 
+@dataclass
+class _FailingPageCount(World):
+    """The first transaction fails after the extraction insert, so it rolls back."""
+
+    def __post_init__(self) -> None:
+        self.fail_page_count = True
+
+    async def execute(self, statement: TextClause, params: dict[str, Any] | None = None) -> Any:
+        if statement is store.SET_PAGE_COUNT and self.fail_page_count:
+            self.fail_page_count = False
+            raise RuntimeError("the page count write failed")
+        return await super().execute(statement, params)
+
+
+async def test_the_extraction_id_is_kept_only_once_its_transaction_committed() -> None:
+    # A rolled-back insert leaves no row: the client must not point at it (a failed run's
+    # details hook would then miss its row and end internal_error instead of its code).
+    world = _FailingPageCount()
+    inner = _Inner(world, _ok())
+    client = _client(world, inner)
+
+    with pytest.raises(RuntimeError):
+        await client.extract(_request())
+
+    assert client.extraction_id is None
+    assert inner.open_during_calls == []  # nothing was sent
+    assert world.rows() == []
+
+    await client.extract(_request())  # the next call creates the row again
+    assert world.names.count("INSERT_EXTRACTION") == 2
+    assert client.extraction_id == EXTRACTION_ID
+
+
 async def test_no_page_count_for_kinds_without_pages() -> None:
     world = World()
     await _client(world, _Inner(world, _ok()), page_count=None).extract(_request())

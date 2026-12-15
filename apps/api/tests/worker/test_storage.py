@@ -1,6 +1,6 @@
 """The worker's storage client over a mock transport (PR 14 plan D2; criterion 3).
 
-The real storage-api runs in tests/worker/test_extract_integration.py.
+The real storage-api runs in tests/integration/test_extract_integration.py.
 """
 
 import hashlib
@@ -124,6 +124,18 @@ async def test_the_download_stops_after_the_cap_plus_one() -> None:
         await _download(_client(endless), sha=hashlib.sha256(b"").hexdigest())
     assert error.value.code == "source_mismatch"
     assert len(sent) <= MAX_FILE_BYTES // (1024 * 1024) + 2
+
+
+async def test_a_body_over_the_cap_is_source_mismatch_even_if_its_capped_read_matches() -> None:
+    # The length check stands on its own: the hash of the first MAX_FILE_BYTES + 1 bytes
+    # (all that is read) matching the document's sha256 must not let a longer body through.
+    body = b"b" * (MAX_FILE_BYTES + 16)
+    capped_sha = hashlib.sha256(body[: MAX_FILE_BYTES + 1]).hexdigest()
+    storage = _client(lambda _r: httpx.Response(200, content=body))
+
+    with pytest.raises(JobError) as error:
+        await _download(storage, sha=capped_sha)
+    assert error.value.code == "source_mismatch"
 
 
 async def test_a_body_at_the_cap_with_its_hash_is_accepted() -> None:
