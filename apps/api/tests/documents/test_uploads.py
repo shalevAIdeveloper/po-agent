@@ -15,6 +15,9 @@ from app.uploads import (
     MAX_PART_HEADERS,
     UPLOAD_CONCURRENCY,
     UPLOAD_CONCURRENCY_PER_USER,
+    UPLOAD_GRACE_SECONDS,
+    UPLOAD_IDLE_SECONDS,
+    UPLOAD_MIN_BYTES_PER_SECOND,
     UPLOAD_READ_TIMEOUT_SECONDS,
     ReceivedUpload,
     UploadError,
@@ -512,3 +515,83 @@ async def test_part_header_count_at_the_cap_is_read() -> None:
 
 async def test_one_part_header_over_the_count_cap_is_422() -> None:
     await expect_error(body(_part_with_pads(MAX_PART_HEADERS)), 422, "invalid_request")
+
+
+# --- sec fix pass: throughput floor and cancellation --------------------------------------
+
+
+class Trickle:
+    """Sends the part headers, then one byte per `gap` seconds of a fake clock."""
+
+    def __init__(self, clock: list[float], gap: float, real_sleep: float = 0.0) -> None:
+        self.clock, self.gap, self.real_sleep = clock, gap, real_sleep
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield part(b"", filename=b"po.pdf").removesuffix(b"\r\n")
+        yield PDF[:9]
+        for _ in range(100):  # bounded: without the floor the read ends 422, not a hang
+            self.clock[0] += self.gap
+            if self.real_sleep:
+                await asyncio.sleep(self.real_sleep)
+            yield b"0"
+
+
+async def test_slow_body_is_408_after_the_grace_period() -> None:
+    # One byte every 2 s: within the idle limit, far under the throughput floor.
+    assert (UPLOAD_GRACE_SECONDS, UPLOAD_MIN_BYTES_PER_SECOND) == (10.0, 16 * 1024)
+    clock = [0.0]
+    with pytest.raises(UploadError) as caught:
+        await read_upload(
+            content_type=CONTENT_TYPE,
+            content_length=None,
+            chunks=Trickle(clock, gap=2.0),
+            clock=lambda: clock[0],
+        )
+    assert (caught.value.status, caught.value.code) == (408, "upload_timeout")
+    assert UPLOAD_GRACE_SECONDS < clock[0] <= UPLOAD_GRACE_SECONDS + 2.0
+
+
+async def test_fast_body_passes_the_floor() -> None:
+    clock = [0.0]
+    raw = body(part(PDF + b"0" * 300_000))
+    chunks = [raw[i : i + 65536] for i in range(0, len(raw), 65536)]
+
+    async def timed() -> AsyncIterator[bytes]:
+        for chunk in chunks:
+            clock[0] += 1.0  # 64 KiB/s, over the floor
+            yield chunk
+
+    upload = await read_upload(
+        content_type=CONTENT_TYPE, content_length=None, chunks=timed(), clock=lambda: clock[0]
+    )
+    assert upload.size == len(PDF) + 300_000
+
+
+async def test_idle_gap_is_408() -> None:
+    assert UPLOAD_IDLE_SECONDS == 10.0
+    with pytest.raises(UploadError) as caught:
+        await read_upload(
+            content_type=CONTENT_TYPE,
+            content_length=None,
+            chunks=StalledStream(),
+            idle_timeout_seconds=0.05,
+        )
+    assert (caught.value.status, caught.value.code) == (408, "upload_timeout")
+
+
+async def test_cancelled_upload_releases_both_counters() -> None:
+    slots = UploadSlots()
+    entered = asyncio.Event()
+
+    async def held() -> None:
+        async with slots.hold(USERS[0]):
+            entered.set()
+            await asyncio.sleep(3600)
+
+    task = asyncio.create_task(held())
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    async with slots.hold(USERS[0]), slots.hold(USERS[0]):
+        pass  # both of the user's slots are free again

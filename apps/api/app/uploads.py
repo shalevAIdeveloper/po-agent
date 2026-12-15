@@ -12,8 +12,9 @@ neither it nor the bytes appear in an error, a log line or a repr.
 
 import asyncio
 import hashlib
+import time
 import unicodedata
-from collections.abc import AsyncIterable, AsyncIterator
+from collections.abc import AsyncIterable, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final
@@ -42,6 +43,13 @@ UPLOAD_CONCURRENCY_PER_USER: Final = 2
 BUSY_RETRY_AFTER_SECONDS: Final = 2
 # The whole request body: 20 MB at ~1.4 Mbit/s still fits; a trickle doesn't.
 UPLOAD_READ_TIMEOUT_SECONDS: Final = 120.0
+# A slow sender is refused early, so a few accounts can't keep every slot busy for the
+# whole deadline (`sec` fix pass, M-1 residual): no gap between chunks over 10 s, and
+# after a 10 s grace the average must stay at 16 KiB/s or more (20 MB needs ~170 KiB/s
+# to meet the deadline anyway).
+UPLOAD_IDLE_SECONDS: Final = 10.0
+UPLOAD_GRACE_SECONDS: Final = 10.0
+UPLOAD_MIN_BYTES_PER_SECOND: Final = 16 * 1024
 MAX_FILENAME_CHARS: Final = 255
 FILE_FIELD: Final = b"file"
 
@@ -130,6 +138,8 @@ async def read_upload(
     content_length: str | None,
     chunks: AsyncIterable[bytes],
     read_timeout_seconds: float = UPLOAD_READ_TIMEOUT_SECONDS,
+    idle_timeout_seconds: float = UPLOAD_IDLE_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
 ) -> ReceivedUpload:
     """Reads one `multipart/form-data` body holding exactly one part named `file`.
 
@@ -152,14 +162,24 @@ async def read_upload(
         max_header_size=MAX_PART_HEADER_BYTES,
     )
     total = 0
+    started = clock()
+    stream = aiter(chunks)
     try:
-        # The whole body within one deadline: a client trickling bytes can't hold an upload
-        # slot for long (`sec` T11 M-1).
+        # The whole body within one deadline, no long gap, and a minimum average rate after
+        # the grace period: a client trickling bytes can't hold an upload slot for long
+        # (`sec` T11 M-1).
         async with asyncio.timeout(read_timeout_seconds):
-            async for chunk in chunks:
+            while True:
+                try:
+                    chunk = await asyncio.wait_for(anext(stream), idle_timeout_seconds)
+                except StopAsyncIteration:
+                    break
                 total += len(chunk)
                 if total > MAX_BODY_BYTES:
                     raise UploadError(413, "file_too_large")
+                elapsed = clock() - started
+                if elapsed > UPLOAD_GRACE_SECONDS and total < UPLOAD_MIN_BYTES_PER_SECOND * elapsed:
+                    raise TimeoutError
                 parser.write(chunk)
         parser.finalize()
     except MultipartParseError:
