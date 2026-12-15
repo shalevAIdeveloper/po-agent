@@ -4,7 +4,7 @@ import hashlib
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 import pytest
@@ -184,7 +184,7 @@ class FakeDb:
         self.confirmed_with.append(object_sha256)
         # Like SqlDocumentsDb.confirm: the row is fetched whatever the outcome.
         result = self.confirm_result
-        return result, document(result.status, result.error_code)
+        return result, document(cast(DocumentStatus, result.status), result.error_code)
 
 
 @dataclass

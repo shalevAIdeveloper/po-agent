@@ -53,6 +53,7 @@ class Api:
         storage: StorageHandler | None = ok_storage,
         role: str = "owner",
         member: bool = True,
+        daily_limit: int | None = None,
     ) -> None:
         self.session = FakeSession(
             register
@@ -69,7 +70,11 @@ class Api:
             assert storage is not None
             return storage(request)
 
-        settings = Settings(_env_file=None, supabase_url="http://supabase.test")
+        settings = Settings(
+            _env_file=None,
+            supabase_url="http://supabase.test",
+            extraction_daily_limit_per_org=daily_limit,
+        )
         self.app = create_app(
             settings,
             jwks=StaticKeys.of(KEY),
@@ -283,3 +288,12 @@ async def test_list_limit_bounds(limit: int, status: int) -> None:
     if status == 200:
         assert response.json()["documents"][0]["id"] == str(DOC)
         assert api.session.sent[-1][1] == {"org_id": ORG, "limit": limit}
+
+
+async def test_the_configured_daily_limit_reaches_register_document() -> None:
+    # Mutant round (T10): the route passes the setting, not a constant.
+    api = Api(daily_limit=7)
+    response = await post(api)
+    assert response.status_code == 201
+    limits = [params.get("daily_limit") for _sql, params in api.session.sent]
+    assert 7 in limits
