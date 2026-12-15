@@ -21,6 +21,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth.jwt import VerifiedToken
 from app.db import run_as_user, sqlstate
 from app.schemas.documents import Document, DocumentUploadResponse
+from app.schemas.extractions import DocumentExtraction
+from app.services import extractions
 from app.storage import ObjectExistsError, StorageError
 from app.uploads import ReceivedUpload
 
@@ -219,6 +221,29 @@ class SqlDocumentsDb:
         found = await self._call("read", user, work)
         if found is None:
             raise DocumentServiceError(404, "document_not_found")
+        return found
+
+    async def get_extraction(
+        self, user: VerifiedToken, org_id: UUID, document_id: UUID
+    ) -> DocumentExtraction:
+        """The document's succeeded extraction, else its newest (Q-PR14-7). 404
+        `document_not_found` when the caller can't see the document, `extraction_not_found`
+        when it has none; a stored value that doesn't validate is a 500."""
+
+        async def work(session: AsyncSession) -> tuple[bool, DocumentExtraction | None]:
+            if await _fetch(session, org_id, document_id) is None:
+                return False, None
+            return True, await extractions.fetch_for_document(session, org_id, document_id)
+
+        try:
+            visible, found = await self._call("read", user, work)
+        except extractions.StoredExtractionInvalidError:
+            log.error("documents.stored_extraction_invalid", document_id=str(document_id))
+            raise DocumentsInternalError from None
+        if not visible:
+            raise DocumentServiceError(404, "document_not_found")
+        if found is None:
+            raise DocumentServiceError(404, "extraction_not_found")
         return found
 
     async def list_documents(self, user: VerifiedToken, org_id: UUID, limit: int) -> list[Document]:

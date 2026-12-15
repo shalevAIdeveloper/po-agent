@@ -6,12 +6,20 @@ sanitized, ADR 0010). Each serializer has its inverse, so a stored extraction re
 the same typed values (round-trip tested over every warning code).
 """
 
+import json
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import Any, Final, cast
+from uuid import UUID
+
+from pydantic import ValidationError
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.extraction.extract import ValueSource
 from app.extraction.grounding import ExtractionWarning, WarningCode, WarningDetails
 from app.llm.types import ValidationIssue
+from app.messages import document_error_message
+from app.schemas.extractions import DocumentExtraction
 
 JsonList = list[dict[str, Any]]
 
@@ -67,3 +75,43 @@ def sources_from_json(data: JsonList) -> tuple[ValueSource, ...]:
 
 def validation_errors_json(issues: Sequence[ValidationIssue]) -> JsonList:
     return [{"path": i.path, "type": i.type, "message": i.message} for i in issues]
+
+
+# ===== the API read (Q-PR14-7): under the caller's RLS =====
+# The document must be visible too (another member's pending upload is hidden by
+# documents_select_member). The succeeded extraction first, else the newest. Only the
+# columns `authenticated` may select (OD23): no raw_output, cost or tokens.
+_SELECT_FOR_DOCUMENT: Final = text(
+    "select e.id, e.status, e.error_code, e.schema_version, e.prompt_version, e.model,"
+    " e.parsed, e.warnings, e.sources, e.grounding_checked, e.created_at, e.finished_at"
+    " from public.extractions e"
+    " join public.documents d on d.org_id = e.org_id and d.id = e.document_id"
+    " where e.org_id = :org_id and e.document_id = :document_id"
+    " order by (e.status = 'succeeded') desc, e.created_at desc, e.id desc"
+    " limit 1"
+)
+
+
+class StoredExtractionInvalidError(Exception):
+    """A stored value that doesn't read back as its schema: a 500, never shown."""
+
+
+async def fetch_for_document(
+    session: AsyncSession, org_id: UUID, document_id: UUID
+) -> DocumentExtraction | None:
+    row = (
+        await session.execute(_SELECT_FOR_DOCUMENT, {"org_id": org_id, "document_id": document_id})
+    ).one_or_none()
+    if row is None:
+        return None
+    values = dict(row._mapping)
+    for key in ("parsed", "warnings", "sources"):
+        if isinstance(values[key], str):  # jsonb without a driver codec
+            values[key] = json.loads(values[key])
+    values["error_message"] = document_error_message(values["error_code"])
+    values["warnings"] = values["warnings"] or []
+    values["sources"] = values["sources"] or []
+    try:
+        return DocumentExtraction.model_validate(values)
+    except ValidationError:
+        raise StoredExtractionInvalidError from None
