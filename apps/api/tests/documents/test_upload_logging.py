@@ -2,11 +2,13 @@
 
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 import httpx
 import pytest
 import structlog
+
+from app.logging import configure_logging
 
 # `_memberships` is the autouse fixture that stubs the caller's memberships.
 from tests.documents.test_routes import Api, _memberships, auth, post  # noqa: F401
@@ -70,6 +72,17 @@ CASES: dict[str, tuple[Callable[[], Api], bytes, int]] = {
         503,
     ),
 }
+
+
+@pytest.fixture(autouse=True)
+def _logging_rebound_after_capsys() -> Iterator[None]:
+    """create_app() binds the log handler to sys.stdout, which inside these tests is
+    capsys's stream; pytest closes it after the test, and later tests (tests/evals) would
+    then log into a closed file ("--- Logging error ---" on their stderr). Autouse
+    fixtures are set up before capsys and torn down after it, so by then sys.stdout is
+    pytest's own stream again."""
+    yield
+    configure_logging()
 
 
 @pytest.mark.parametrize("case", sorted(CASES))
