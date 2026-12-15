@@ -29,6 +29,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from sqlalchemy.sql.elements import TextClause
 
+from app.worker import db as worker_db
 from app.worker.db import scoped_to_org
 from app.worker.errors import (
     CODE_PATTERN,
@@ -155,11 +156,7 @@ _EXTRACTION_FAILED = text(
 # The transaction and the session as a hook must leave them (M1-EXTRA-COMMIT backstop;
 # `sec` PR 14 M-1): the xid, the org scope and "no SET ROLE". Any change under the hook,
 # however it got past the factory, stops the run; the rollback undoes the setting.
-_XID = text(
-    "select pg_catalog.pg_current_xact_id()::text"
-    " || '/' || coalesce(pg_catalog.current_setting('po.worker_org_id', true), '')"
-    " || '/' || (current_user = session_user)::text"
-)
+_XID = worker_db.SESSION_STATE
 
 _DOC_DEFERRED = text(
     "update public.documents d set status = 'extracting', error_code = :code,"

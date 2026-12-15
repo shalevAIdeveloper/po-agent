@@ -17,6 +17,13 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 ORG_SETTING = "po.worker_org_id"
 # The third argument `true` makes it transaction-local: gone at commit or rollback.
 _SET_ORG = text("select pg_catalog.set_config('po.worker_org_id', :org, true)")
+# The transaction and session state a hook must not change (`queue._run_extra`'s
+# backstop, `sec` PR 14 M-1): the xid, the org scope and "no SET ROLE", as one text.
+SESSION_STATE = text(
+    "select pg_catalog.pg_current_xact_id()::text"
+    " || '/' || coalesce(pg_catalog.current_setting('po.worker_org_id', true), '')"
+    " || '/' || (current_user = session_user)::text"
+)
 
 
 async def scoped_to_org(conn: AsyncConnection | AsyncSession, org_id: UUID) -> None:
