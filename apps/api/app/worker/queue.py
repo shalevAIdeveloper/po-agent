@@ -212,6 +212,13 @@ async def fenced(
         )
 
 
+async def owns(conn: AsyncConnection, claim: Claim) -> bool:
+    """In a transaction already scoped to the org: whether this run still owns its job,
+    row-locking it if so (the fence read, not raising). For a write that must happen
+    either way, such as an already-billed call's llm_calls row (ADR 0013, plan D4)."""
+    return (await conn.execute(_FENCE, _ids(claim))).first() is not None
+
+
 async def _update_job(
     conn: AsyncConnection, claim: Claim, statement: TextClause, **values: object
 ) -> None:
