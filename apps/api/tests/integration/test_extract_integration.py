@@ -46,6 +46,7 @@ from evals.run import FIXTURES_DIR
 from tests.evals.replay_support import oracle_answer
 from tests.extraction.inputs.files import make_pdf
 from tests.integration.storage_support import Env, World, storage_status, user_headers
+from tests.integration.storage_support import upload as storage_upload
 from tests.integration.test_upload_api import _app, post
 from tests.integration_support import require_env
 
@@ -618,39 +619,110 @@ async def test_no_canary_in_the_logs_of_a_real_run(
 
 # ===== the owner's condition: parses is server-side only (Q-PR14-2, D2a) =====
 async def test_a_member_cannot_read_sign_or_list_its_own_parse_record(stack: Stack) -> None:
+    # The owner's condition on `parses`, over HTTP (pgTAP 19 covers it in SQL): no read,
+    # sign, list, info, write, copy or move for an org admin, nor with the publishable key
+    # alone. `sec` PR 14 L-3 widened it and added a storage-level positive control.
     doc = await stack.upload(PO_SOURCE)
     await stack.run([_ok(PO_ANSWER)])
     org = stack.world.org_a
     path = parse_path(org, doc)
-    assert await stack.object(PARSE_BUCKET, path) is not None  # it exists (secret key)
+    record = await stack.object(PARSE_BUCKET, path)
+    assert record is not None  # it exists (secret key)
+    # A registered, still pending document: its original is the member's to read (control).
+    pending_path = await stack.world.register(org, stack.world.uploader)
+    assert await storage_upload(stack.world, stack.world.uploader, pending_path) == 200
     await stack.execute(
         "update public.memberships set role = 'admin' where org_id = $1 and user_id = $2",
         org,
         stack.world.uploader.id,
     )
     headers = user_headers(stack.world, stack.world.uploader)
+    planted = {
+        "upload": f"{org}/{doc}/member-upload.json",
+        "copy": f"{org}/{doc}/member-copy.json",
+        "move": f"{org}/{doc}/member-move.json",
+    }
+
+    def transfer(destination: str) -> dict[str, str]:
+        return {
+            "bucketId": SOURCE_BUCKET,
+            "sourceKey": pending_path,
+            "destinationBucket": PARSE_BUCKET,
+            "destinationKey": destination,
+        }
 
     async with httpx.AsyncClient(base_url=stack.env.supabase_url, timeout=60) as client:
+        # Positive controls: the JWT works for storage-api itself.
+        control = await client.get(
+            f"/storage/v1/object/authenticated/{SOURCE_BUCKET}/{pending_path}", headers=headers
+        )
+        me = await client.get("/auth/v1/user", headers=headers)
         download = await client.get(
             f"/storage/v1/object/authenticated/{PARSE_BUCKET}/{path}", headers=headers
         )
+        info = await client.get(f"/storage/v1/object/info/{PARSE_BUCKET}/{path}", headers=headers)
         sign = await client.post(
             f"/storage/v1/object/sign/{PARSE_BUCKET}/{path}",
             headers=headers,
             json={"expiresIn": 60},
         )
-        listed = await client.post(
-            f"/storage/v1/object/list/{PARSE_BUCKET}",
-            headers=headers,
-            json={"prefix": f"{org}/{doc}", "limit": 10},
-        )
+        lists = [
+            await client.post(
+                f"/storage/v1/object/{route}/{PARSE_BUCKET}",
+                headers=headers,
+                json={"prefix": prefix, "limit": 10},
+            )
+            for route in ("list", "list-v2")
+            for prefix in (f"{org}/{doc}", f"{org}/", "")
+        ]
         public = await client.get(f"/storage/v1/object/public/{PARSE_BUCKET}/{path}")
-        # Positive control: the JWT is valid (an original is readable only while pending).
-        me = await client.get("/auth/v1/user", headers=headers)
+        key_only = await client.get(
+            f"/storage/v1/object/authenticated/{PARSE_BUCKET}/{path}",
+            headers={"apikey": stack.env.publishable_key},
+        )
+        writes = [
+            await client.post(
+                f"/storage/v1/object/{PARSE_BUCKET}/{planted['upload']}",
+                headers={**headers, "Content-Type": "application/json", "x-upsert": "true"},
+                content=b"{}",
+            ),
+            await client.put(
+                f"/storage/v1/object/{PARSE_BUCKET}/{path}",
+                headers={**headers, "Content-Type": "application/json"},
+                content=b"{}",
+            ),
+            await client.post(
+                "/storage/v1/object/copy", headers=headers, json=transfer(planted["copy"])
+            ),
+            await client.post(
+                "/storage/v1/object/move", headers=headers, json=transfer(planted["move"])
+            ),
+        ]
 
     assert me.status_code == 200 and me.json()["id"] == str(stack.world.uploader.id)
+    assert control.status_code == 200 and control.content[:5] == b"%PDF-"
     assert storage_status(download) in (400, 404)
-    assert storage_status(sign) in (400, 404)
-    assert listed.status_code != 200 or listed.json() == []
-    assert storage_status(public) in (400, 404)
     assert PO_SOURCE[:20] not in download.content
+    assert storage_status(info) in (400, 404)
+    assert storage_status(sign) in (400, 404)
+    for listed in lists:
+        assert listed.status_code != 200 or not _listed_names(listed.json())
+    assert storage_status(public) in (400, 404)
+    assert storage_status(key_only) in (400, 401, 403, 404)
+    for write in writes:
+        assert 400 <= storage_status(write) < 500
+    # Nothing changed: the record is intact, nothing planted, the original not moved.
+    assert await stack.object(PARSE_BUCKET, path) == record
+    for name in planted.values():
+        assert await stack.object(PARSE_BUCKET, name) is None
+    assert await stack.object(SOURCE_BUCKET, pending_path) is not None
+
+
+def _listed_names(body: Any) -> list[str]:
+    """Object or folder names in a list or list-v2 answer (both shapes)."""
+    if isinstance(body, list):
+        return [str(item.get("name")) for item in body if isinstance(item, dict)]
+    if isinstance(body, dict):
+        items = [*body.get("objects", []), *body.get("folders", [])]
+        return [str(item.get("name") or item.get("key")) for item in items]
+    return []
