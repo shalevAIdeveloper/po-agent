@@ -18,6 +18,8 @@ then stops (`FencedError`) and makes no further call or write.
 cap charged before the call.
 """
 
+import asyncio
+import contextlib
 from collections import Counter
 from decimal import Decimal
 from typing import Any, Final
@@ -61,6 +63,23 @@ def _prompt_sha256(prompt_version: str) -> str | None:
     if not version.isdigit():
         return None
     return load_prompt(name, int(version)).sha256
+
+
+def _failed_row(base: dict[str, Any], code: str, request_id: str | None) -> dict[str, Any]:
+    return {
+        **base,
+        "outcome": "transport_error",
+        "error_code": code,
+        "stop_reason": None,
+        "latency_ms": None,
+        "input_tokens": None,
+        "output_tokens": None,
+        "retries_taken": 0,
+        "cost_usd": None,
+        "provider_request_id": request_id,
+        "raw_output": None,
+        "validation_error_count": 0,
+    }
 
 
 class PersistingLLMClient:
@@ -123,12 +142,18 @@ class PersistingLLMClient:
         return extraction_id
 
     async def _record(self, row: dict[str, object]) -> bool:
-        """Writes the call's row; whether this run still owns its job."""
+        """Writes the call's row; whether this run still owns its job. A row that can't be
+        written is logged (`worker.call_row_lost`, the job id and class name only: the
+        spend sum misses that call; plan R4) and the error re-raised."""
         claim = self._claim
-        async with self._engine.begin() as conn:
-            await scoped_to_org(conn, claim.org_id)
-            owned = await owns(conn, claim)
-            await conn.execute(store.INSERT_LLM_CALL, {**row, "fenced": not owned})
+        try:
+            async with self._engine.begin() as conn:
+                await scoped_to_org(conn, claim.org_id)
+                owned = await owns(conn, claim)
+                await conn.execute(store.INSERT_LLM_CALL, {**row, "fenced": not owned})
+        except Exception as error:
+            log.error("worker.call_row_lost", job_id=str(claim.job_id), error=type(error).__name__)
+            raise
         if not owned:
             log.warning("worker.fenced_call", job_id=str(claim.job_id))
         return owned
@@ -162,24 +187,17 @@ class PersistingLLMClient:
         try:
             result = await self._inner.extract(request)
         except LLMError as error:
-            owned = await self._record(
-                {
-                    **base,
-                    "outcome": "transport_error",
-                    "error_code": error.code,
-                    "stop_reason": None,
-                    "latency_ms": None,
-                    "input_tokens": None,
-                    "output_tokens": None,
-                    "retries_taken": 0,
-                    "cost_usd": None,
-                    "provider_request_id": error.provider_request_id,
-                    "raw_output": None,
-                    "validation_error_count": 0,
-                }
-            )
+            owned = await self._record(_failed_row(base, error.code, error.provider_request_id))
             if not owned:
                 raise FencedError from None
+            raise
+        except BaseException:
+            # Anything else after the call was sent (a cancellation, a bug in parsing the
+            # answer) may have been billed: its row charges the whole reserve (cost null),
+            # written even while cancelled (`sec` PR 14 L-1), then the error goes on.
+            row = _failed_row(base, INTERNAL_ERROR, None)
+            with contextlib.suppress(Exception):
+                await asyncio.shield(self._record(row))
             raise
         owned = await self._record(
             {

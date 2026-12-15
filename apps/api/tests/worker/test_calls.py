@@ -3,6 +3,7 @@
 The real po_worker, the spend sum and a real reclaim run in test_extract_integration.py.
 """
 
+import asyncio
 import io
 import json
 from collections.abc import AsyncIterator
@@ -68,6 +69,7 @@ class World:
     log: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     open_transactions: int = 0
     committed: int = 0
+    fail_call_row: bool = False
 
     def in_transaction(self) -> bool:
         return self.open_transactions > 0
@@ -89,6 +91,8 @@ class World:
             return _Result(row=_Fence() if owned else None)
         if name == "SPENT_TODAY":
             return _Result(row=_Spent(self.spent))
+        if name == "INSERT_LLM_CALL" and self.fail_call_row:
+            raise ConnectionError("db gone ACME-DB-DETAIL")
         if name == "INSERT_EXTRACTION":
             return _Result(scalar=EXTRACTION_ID)
         return _Result()
@@ -390,3 +394,63 @@ async def test_a_fence_lost_during_the_call_writes_a_fenced_row_then_stops(answe
     events = [json.loads(line)["event"] for line in stream.getvalue().splitlines()]
     assert "worker.fenced_call" in events
     assert "ACME-RAW-CANARY" not in stream.getvalue()
+
+
+# ===== `sec` PR 14 L-1: any end of a sent call leaves its row =====
+class _Raising(_Inner):
+    def __init__(self, world: World, error: BaseException) -> None:
+        super().__init__(world)
+        self.error = error
+
+    async def extract(self, request: Any) -> Any:
+        self.requests.append(request)
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    "error", [RuntimeError("parse bug ACME"), asyncio.CancelledError()], ids=["bug", "cancel"]
+)
+async def test_a_non_llm_error_after_sending_writes_a_full_reserve_row(
+    error: BaseException,
+) -> None:
+    world = World()
+    client = _client(world, _Raising(world, error))
+
+    with pytest.raises(type(error)):
+        await client.extract(_request())
+
+    (row,) = world.rows()
+    assert (row["outcome"], row["error_code"], row["cost_usd"]) == (
+        "transport_error",
+        "internal_error",
+        None,
+    )
+    assert row["reserve_usd"] > 0  # the spend sum charges the whole reserve
+
+
+async def test_a_row_that_cannot_be_written_is_logged_and_raised() -> None:
+    stream = io.StringIO()
+    configure_logging(stream=stream)
+    world = World(fail_call_row=True)
+
+    with pytest.raises(ConnectionError):
+        await _client(world, _Inner(world, _ok(raw_output=RAW_CANARY))).extract(_request())
+
+    lost = [
+        e
+        for e in map(json.loads, stream.getvalue().splitlines())
+        if e["event"] == "worker.call_row_lost"
+    ]
+    assert [(e["error"], "job_id" in e) for e in lost] == [("ConnectionError", True)]
+    assert "ACME" not in stream.getvalue()
+
+
+async def test_a_lost_row_after_a_bug_keeps_the_original_error() -> None:
+    stream = io.StringIO()
+    configure_logging(stream=stream)
+    world = World(fail_call_row=True)
+
+    with pytest.raises(RuntimeError):
+        await _client(world, _Raising(world, RuntimeError("bug"))).extract(_request())
+
+    assert "worker.call_row_lost" in stream.getvalue()
