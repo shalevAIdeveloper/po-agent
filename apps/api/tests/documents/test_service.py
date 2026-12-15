@@ -3,7 +3,7 @@
 import hashlib
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
 
@@ -105,6 +105,10 @@ def test_missing_sqlstate_is_500() -> None:
         (datetime(2026, 12, 14, 0, 0, tzinfo=UTC), 86400),
         (datetime(2026, 12, 14, 23, 59, 59, tzinfo=UTC), 1),
         (datetime(2026, 12, 14, 23, 59, 59, 500000, tzinfo=UTC), 1),
+        # Rounded up: 1.5 s left is 2, not 1.
+        (datetime(2026, 12, 14, 23, 59, 58, 500000, tzinfo=UTC), 2),
+        # Another timezone: 01:00 at UTC+3 is 22:00 UTC, two hours to UTC midnight.
+        (datetime(2026, 12, 15, 1, 0, tzinfo=timezone(timedelta(hours=3))), 7200),
         (NOON, 43200),
     ],
 )
@@ -178,8 +182,9 @@ class FakeDb:
         self, user: VerifiedToken, org_id: UUID, document_id: UUID, object_sha256: str
     ) -> tuple[ConfirmResult, Document | None]:
         self.confirmed_with.append(object_sha256)
-        received = self.confirm_result.status == "received"
-        return self.confirm_result, document() if received else None
+        # Like SqlDocumentsDb.confirm: the row is fetched whatever the outcome.
+        result = self.confirm_result
+        return result, document(result.status, result.error_code)
 
 
 @dataclass
