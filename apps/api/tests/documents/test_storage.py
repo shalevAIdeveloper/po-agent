@@ -1,9 +1,10 @@
 """The storage client (M1 PR 13 T5, plan D4 as amended by the probe, P2)."""
 
+import asyncio
 import hashlib
 import json
 import re
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from uuid import UUID
 
@@ -13,6 +14,7 @@ import structlog
 
 from app.extraction.inputs.limits import MAX_FILE_BYTES
 from app.storage import (
+    ERROR_BODY_LIMIT,
     STORAGE_BUCKET,
     ObjectExistsError,
     StorageClient,
@@ -252,3 +254,58 @@ def test_bucket_constant_matches_migrations() -> None:
     sql = "\n".join(p.read_text(encoding="utf-8") for p in sorted(MIGRATIONS.glob("*.sql")))
     buckets = set(re.findall(r"bucket_id\s*=\s*'([^']+)'", sql))
     assert buckets == {STORAGE_BUCKET}
+
+
+# --- mutant round (T10): bounded reads and exact success ----------------------------------
+
+
+class Endless:
+    """An endless response body that counts how many chunks were pulled."""
+
+    def __init__(self, chunk: bytes) -> None:
+        self.chunk = chunk
+        self.pulled = 0
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        while True:
+            self.pulled += 1
+            yield self.chunk
+
+
+async def test_endless_object_read_back_stops_at_the_cap() -> None:
+    stream = Endless(b"a" * 65536)
+    storage = client_with(lambda _request: httpx.Response(200, content=stream))
+    async with asyncio.timeout(30):
+        sha = await storage.read_back_sha256(
+            token=TOKEN, org_id=ORG, document_id=DOC, storage_path=PATH
+        )
+    assert sha == hashlib.sha256(b"a" * (MAX_FILE_BYTES + 1)).hexdigest()
+    assert stream.pulled == (MAX_FILE_BYTES + 1) // 65536 + 1
+
+
+async def test_endless_error_body_is_read_at_most_4_kib() -> None:
+    stream = Endless(b" " * 1024)
+    storage = client_with(lambda _request: httpx.Response(400, content=stream))
+    with pytest.raises(StorageError) as caught:
+        async with asyncio.timeout(10):
+            await upload(storage)
+    assert (caught.value.status, caught.value.code) == (500, "internal_error")
+    assert stream.pulled == ERROR_BODY_LIMIT // 1024
+
+
+async def test_error_body_over_4_kib_is_not_parsed() -> None:
+    # Valid JSON saying 403, padded past the limit: cut at 4 KiB it no longer parses, so
+    # the read-back gives 500 and not the 409 that a parsed 403 would give.
+    padded = json.dumps({"statusCode": "403", "pad": "x" * ERROR_BODY_LIMIT}).encode()
+    with pytest.raises(StorageError) as caught:
+        await client_with(respond(400, padded)).read_back_sha256(
+            token=TOKEN, org_id=ORG, document_id=DOC, storage_path=PATH
+        )
+    assert (caught.value.status, caught.value.code) == (500, "internal_error")
+
+
+@pytest.mark.parametrize("status", [201, 202, 204])
+async def test_upload_success_is_200_only(status: int) -> None:
+    with pytest.raises(StorageError) as caught:
+        await upload(client_with(respond(status)))
+    assert (caught.value.status, caught.value.code) == (500, "internal_error")
