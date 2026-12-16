@@ -214,7 +214,28 @@
       "PowerShell(iwr *)",
       "PowerShell(Invoke-RestMethod*)",
       "PowerShell(irm *)",
-      "PowerShell(Start-BitsTransfer*)"
+      "PowerShell(Start-BitsTransfer*)",
+      "Bash(*tools.deployed_smoke*)",
+      "Bash(*tools/deployed_smoke*)",
+      "Bash(*tools import deployed_smoke*)",
+      "Bash(*tools.hosted_storage_check*)",
+      "Bash(*tools/hosted_storage_check*)",
+      "Bash(*tools import hosted_storage_check*)",
+      "Bash(*tools.rerun_document*)",
+      "Bash(*tools/rerun_document*)",
+      "Bash(*tools import rerun_document*)",
+      "PowerShell(*tools.deployed_smoke*)",
+      "PowerShell(*tools/deployed_smoke*)",
+      "PowerShell(*tools\\deployed_smoke*)",
+      "PowerShell(*tools import deployed_smoke*)",
+      "PowerShell(*tools.hosted_storage_check*)",
+      "PowerShell(*tools/hosted_storage_check*)",
+      "PowerShell(*tools\\hosted_storage_check*)",
+      "PowerShell(*tools import hosted_storage_check*)",
+      "PowerShell(*tools.rerun_document*)",
+      "PowerShell(*tools/rerun_document*)",
+      "PowerShell(*tools\\rerun_document*)",
+      "PowerShell(*tools import rerun_document*)"
     ]
   }
 }
