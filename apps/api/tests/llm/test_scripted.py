@@ -138,3 +138,8 @@ async def test_no_log_line_carries_the_script(tmp_path: Path) -> None:
 
     assert result.outcome == "invalid_output"  # `x` is forbidden by the output model
     assert CANARY not in stream.getvalue()
+
+
+def test_the_script_cap_is_one_mib() -> None:
+    # The cap tests build their files from the constant; pin its value (`qa` T10 L1).
+    assert MAX_SCRIPT_BYTES == 1024 * 1024

@@ -114,6 +114,18 @@ describe("UploadForm", () => {
     expect(input).toHaveAccessibleDescription(expect.stringContaining(uploadMessage(code)));
   });
 
+  it("sends a refused upload once when its code isn't retryable", async () => {
+    // `qa` T10 U1: only upload_incomplete and busy are retried.
+    fetchMock.mockResolvedValue(reply({ error: "file_too_large" }, 413));
+    render(<UploadForm orgId={ORG} />);
+    chooseFile(pdf());
+
+    submit();
+
+    await screen.findByRole("alert");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it("refuses a file over 20 MiB before sending anything", async () => {
     render(<UploadForm orgId={ORG} />);
     const big = new File(["x"], "big.pdf");

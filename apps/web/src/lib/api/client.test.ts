@@ -438,5 +438,7 @@ describe("createApiClient() documents", () => {
       }),
     ).rejects.toMatchObject({ kind: "http", status: 429, code: "daily_limit_reached" });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    // The upload itself never follows a redirect (`qa` T10 C2).
+    expect(fetchMock.mock.calls[0]?.[1]?.redirect).toBe("error");
   });
 });
