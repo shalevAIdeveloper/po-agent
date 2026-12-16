@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { api, ApiError, type Me } from "@/lib/api/client";
 import { describeApiError, type ErrorMessage } from "@/lib/api/errors";
 import { requireUser } from "@/lib/auth/session";
+import { documentsPath } from "@/lib/documents/org";
 
 import { logout } from "./actions";
 
@@ -104,11 +105,19 @@ function Organizations({ me }: { me: Me }) {
       </h2>
       <ul className="flex flex-col gap-2">
         {me.organizations.map((org) => (
-          <li key={org.id} className="flex items-center justify-between rounded-lg border p-4">
+          <li key={org.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-4">
             <span className="font-medium">{org.name}</span>
-            <span className="text-sm text-muted-foreground">
-              <span className="sr-only">Role: </span>
-              {org.role}
+            <span className="flex items-center gap-4 text-sm text-muted-foreground">
+              <span>
+                <span className="sr-only">Role: </span>
+                {org.role}
+              </span>
+              <a
+                href={documentsPath(org.id)}
+                className="font-medium text-primary underline-offset-4 hover:underline"
+              >
+                Documents<span className="sr-only"> of {org.name}</span>
+              </a>
             </span>
           </li>
         ))}
