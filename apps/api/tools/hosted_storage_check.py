@@ -30,13 +30,13 @@ import asyncio
 import base64
 import hashlib
 import json
-import ssl
+import re
 import sys
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import asyncpg
@@ -44,7 +44,6 @@ import httpx
 
 from app.db import RLS_CLAIMS
 from tools._operator import (
-    LOCAL_HOSTS,
     ToolError,
     check_origin,
     check_publishable_key,
@@ -54,8 +53,7 @@ from tools._operator import (
     json_body,
     sign_in,
 )
-from tools.check_api_role import WEAK_SSLMODES, tls_context
-from tools.rerun_document import DEV_PROJECT_REF, is_dev_project
+from tools.rerun_document import Target, connect_target, resolve_pg_target
 
 BUCKET: Final = "documents"
 PARSES_BUCKET: Final = "parses"
@@ -70,7 +68,8 @@ MIME: Final = "application/pdf"
 EXPECTED_LIFETIME_SECONDS: Final = 7200
 # register_document's daily cap argument, as the deployed API passes it (railway.ts).
 DAILY_LIMIT: Final = 200
-CONNECT_TIMEOUT_SECONDS: Final = 15.0
+# Server text is printed only if it looks like a stable code (`sec` PR 16a L3).
+_CODE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
 REGISTER_SQL: Final = (
     "select r.document_id, r.status from private.register_document($1, $2, $3, $4, $5, $6) r"
 )
@@ -95,11 +94,11 @@ class Member:
         return {"Authorization": f"Bearer {self.token}", "apikey": key}
 
 
-@dataclass(frozen=True, slots=True)
-class DbTarget:
-    url: str = field(repr=False)
-    host: str
-    ssl_context: ssl.SSLContext | None = field(default=None, compare=False, repr=False)
+DbTarget = Target
+
+
+def _code(value: object) -> str:
+    return value if isinstance(value, str) and _CODE.fullmatch(value) else "-"
 
 
 def storage_status(response: httpx.Response) -> int:
@@ -113,7 +112,8 @@ def storage_status(response: httpx.Response) -> int:
 
 
 def refused(response: httpx.Response) -> bool:
-    return not 200 <= response.status_code < 300
+    # A 3xx is not a refusal: redirects aren't followed, so where it points is unknown.
+    return response.status_code >= 400
 
 
 def token_claims(token: str) -> dict[str, Any]:
@@ -131,44 +131,13 @@ def token_claims(token: str) -> dict[str, Any]:
 
 def resolve_db_target(url: str, confirmed: Collection[str], ca_file: str | None) -> DbTarget:
     """The `po_api` string: dev project or local only; errors never contain it."""
-    parts = urlsplit(url.strip())
-    host = (parts.hostname or "").lower()
-    user = unquote(parts.username or "")
-    if parts.scheme not in ("postgres", "postgresql") or not host:
-        raise ToolError("Expected a postgresql:// connection string.")
-    if user.split(".", 1)[0] != "po_api":
-        raise ToolError("Use the `po_api` connection string (session pooler).")
-    if not parts.password:
-        raise ToolError("The connection string has no password.")
-    sslmode = (parse_qs(parts.query).get("sslmode") or [""])[0].lower()
-    if sslmode in WEAK_SSLMODES:
-        raise ToolError(f"sslmode={sslmode} would allow an unencrypted connection; remove it.")
-    if host in LOCAL_HOSTS:
-        return DbTarget(url=url.strip(), host=host)
-    if not is_dev_project(host, user, role="po_api"):
-        raise ToolError(
-            f"Only the dev project ({DEV_PROJECT_REF}) or a local stack is allowed for the "
-            "database step. Nothing was sent."
-        )
-    if host not in confirmed:
-        raise ToolError(f"Database host is {host}. Add --confirm-host {host} to confirm it.")
-    if not ca_file:
-        raise ToolError("Hosted targets need --ca-file <Supabase CA certificate>.")
-    return DbTarget(url=url.strip(), host=host, ssl_context=tls_context(ca_file))
+    return resolve_pg_target(url, "po_api", confirmed, ca_file)
 
 
 async def register_pending(target: DbTarget, member: Member, data: bytes) -> UUID:
     """`private.register_document` as `authenticated` with the member's own claims."""
     claims = {k: v for k, v in token_claims(member.token).items() if k in RLS_CLAIMS}
-    try:
-        conn = await asyncpg.connect(
-            target.url,
-            timeout=CONNECT_TIMEOUT_SECONDS,
-            statement_cache_size=0,
-            ssl=target.ssl_context if target.ssl_context is not None else False,
-        )
-    except Exception as error:  # by type only: details can name the user or host
-        raise ToolError(f"Could not connect to the database ({type(error).__name__}).") from None
+    conn = await connect_target(target)
     try:
         async with conn.transaction():
             await conn.execute(
@@ -360,8 +329,8 @@ class Checker:
             and body.get("status") == "received"
         )
         detail = f"HTTP {resumed.status_code}"
-        if not ok and isinstance(body.get("detail"), str) and len(body["detail"]) <= 64:
-            detail += f" {body['detail']}"
+        if not ok:
+            detail += f" {_code(body.get('detail'))}"
         self.record("drift: the API resume confirms the upload", ok, detail)
 
         self.reads_refused(uploader, "R9 uploader, confirmed object", BUCKET, path)
@@ -382,7 +351,7 @@ class Checker:
         if not self.record(
             "parses: the document exists and was extracted",
             state.status_code == 200 and status in ("extracted", "failed"),
-            f"HTTP {state.status_code} {status if isinstance(status, str) else '-'}",
+            f"HTTP {state.status_code} {_code(status)}",
         ):
             raise ToolError("Pick a document of the uploader's org that the worker processed.")
         self.reads_refused(uploader, "parses uploader", PARSES_BUCKET, path)
@@ -483,6 +452,9 @@ def main(
                 checker.storage_checks(uploader, outsider, db, data)
     except ToolError as error:
         print(f"error: {error}", file=sys.stderr)
+        return 1
+    except Exception as error:  # fixed text only (`sec` PR 16a L5): never the details
+        print(f"error: unexpected failure ({type(error).__name__}).", file=sys.stderr)
         return 1
     failed = [c for c in checker.results if not c.ok]
     print(

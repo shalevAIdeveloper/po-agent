@@ -416,3 +416,41 @@ def test_a_register_error_is_reported_by_sqlstate_only(monkeypatch: pytest.Monke
 
 def test_member_repr_hides_the_token() -> None:
     assert UP_TOKEN not in repr(tool.Member(UP_TOKEN, UP_ORG))
+
+
+# --- `sec` PR 16a: the po_api string goes through the same strict parse --------------------
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        f"postgresql://po_api:{PASSWORD}@db.abcdefghijklmnopqrst.supabase.co,x@127.0.0.1:54322/postgres",
+        f"postgresql://po_api:{PASSWORD}@db.abcdefghijklmnopqrst.supabase.co:5432,x@localhost:54322/postgres",
+        LOCAL_PO_API + "?service=prod",
+        f"postgresql://po_api:Canary{chr(0xFF20)}x@127.0.0.1:54322/postgres",
+    ],
+)
+def test_a_string_that_parses_two_ways_is_refused(url: str, ca_file: str) -> None:
+    with pytest.raises(ToolError) as caught:
+        tool.resolve_db_target(url, {POOLER, "127.0.0.1"}, ca_file)
+    assert PASSWORD not in str(caught.value) and "Canary" not in str(caught.value)
+
+
+def test_a_redirect_is_not_a_refusal(capsys: pytest.CaptureFixture[str]) -> None:
+    world = World(
+        {
+            "GET /storage/v1/object/public/": lambda _r: httpx.Response(
+                302, headers={"location": "https://elsewhere.example.com/x"}
+            )
+        }
+    )
+    assert run(world)[0] == 1
+    assert "FAIL R9 outsider, pending object: public URL refused" in capsys.readouterr().out
+
+
+def test_free_text_from_the_api_is_never_printed(capsys: pytest.CaptureFixture[str]) -> None:
+    world = World({"POST /documents up": _ok(409, detail="Acme Corp PO 4411 \x1b[2J")})
+    assert run(world)[0] == 1
+    out = capsys.readouterr().out
+    assert "Acme" not in out and "\x1b" not in out
+    assert "FAIL drift: the API resume confirms the upload" in out

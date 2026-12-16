@@ -9,25 +9,92 @@
   the prompt only the number of characters received is printed.
 - HTTP: no proxy or CA settings from the environment (`trust_env=False`), no redirects.
   Errors carry a status code and a fixed text, never a response body (it can echo data).
+- Connection strings (`rerun_document`, `hosted_storage_check`): parsed once, strictly
+  (`split_pg_url`), and asyncpg gets the parsed parts, never the raw string. So the target
+  the dev-project guard checked is the one asyncpg connects to (`sec` PR 16a M1: urlsplit
+  splits at the last `@`, asyncpg at the first, and asyncpg reads `a,b` as two hosts).
 """
 
 from __future__ import annotations
 
 import getpass
+import re
 import sys
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any, Final
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
+
+# One exception class for every tool, so each `main` catches the others' errors too.
+from tools.check_api_role import WEAK_SSLMODES
+from tools.check_api_role import ToolError as ToolError
 
 LOCAL_HOSTS: Final = frozenset({"127.0.0.1", "localhost", "::1"})
 TIMEOUT_SECONDS: Final = 30.0
 PUBLISHABLE_PREFIX: Final = "sb_publishable_"
 
 
-class ToolError(Exception):
-    """A failure to report to the operator (exit code 1). Its text never holds a secret."""
+_HOST: Final = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
+
+
+@dataclass(frozen=True, slots=True)
+class PgUrl:
+    """A checked postgresql:// string, in parts. Never printed: the password is hidden."""
+
+    host: str
+    port: int
+    user: str
+    password: str = field(repr=False)
+    database: str
+    sslmode: str
+
+    def connect_kwargs(self) -> dict[str, Any]:
+        return {
+            "host": self.host,
+            "port": self.port,
+            "user": self.user,
+            "password": self.password,
+            "database": self.database,
+        }
+
+
+def split_pg_url(url: str) -> PgUrl:
+    """One user, one host, no options but `sslmode`; errors never contain the string."""
+    url = url.strip()
+    if not url.isascii():
+        raise ToolError(
+            "The connection string must be plain ASCII (percent-encode special characters)."
+        )
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        port = parts.port or 5432
+        user = unquote(parts.username or "")
+        password = unquote(parts.password or "")
+        query = parse_qs(parts.query, keep_blank_values=True, strict_parsing=bool(parts.query))
+    except ValueError:
+        raise ToolError("Not a valid connection string.") from None
+    if parts.scheme not in ("postgres", "postgresql") or not host:
+        raise ToolError("Expected a postgresql:// connection string.")
+    if parts.netloc.count("@") != 1 or "," in parts.netloc:
+        raise ToolError("The connection string must name exactly one user and one host.")
+    if host not in LOCAL_HOSTS and not _HOST.fullmatch(host):
+        raise ToolError("The connection string's host is not a plain host name.")
+    if set(query) - {"sslmode"} or parts.fragment:
+        raise ToolError("The connection string may carry no option except sslmode.")
+    if not user:
+        raise ToolError("The connection string has no user.")
+    if not password:
+        raise ToolError("The connection string has no password.")
+    sslmode = (query.get("sslmode") or [""])[-1].lower()
+    if sslmode in WEAK_SSLMODES:
+        raise ToolError(f"sslmode={sslmode} would allow an unencrypted connection; remove it.")
+    database = unquote(parts.path.removeprefix("/")) or "postgres"
+    if "/" in database or not database.isprintable():
+        raise ToolError("The connection string's database name is not valid.")
+    return PgUrl(host, port, user, password, database, sslmode)
 
 
 def check_origin(url: str, confirm_host: str | None, name: str) -> str:

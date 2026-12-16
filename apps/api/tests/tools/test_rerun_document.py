@@ -420,3 +420,105 @@ def test_a_local_looking_host_is_not_local(host: str, ca_file: str) -> None:
     url = f"postgresql://postgres:{PASSWORD}@{host}:54322/postgres"
     with pytest.raises(ToolError, match="Only the dev project"):
         tool.resolve_target(url, host, ca_file)
+
+
+# --- `sec` PR 16a M1 / M2: one parse, the parts asyncpg gets are the parts checked --------
+
+PROD_DIRECT = "db.abcdefghijklmnopqrst.supabase.co"
+DEV_DIRECT = "db.ynscpsuhflxyklsfhdei.supabase.co"
+
+
+@pytest.mark.parametrize(
+    ("url", "confirm"),
+    [
+        # urlsplit sees the dev host (last @); asyncpg would try the prod host first.
+        (
+            f"postgresql://postgres:{PASSWORD}@{PROD_DIRECT},x@{DEV_DIRECT}:5432/postgres",
+            DEV_DIRECT,
+        ),
+        # urlsplit sees localhost (no TLS, no confirmation); asyncpg would go to prod.
+        (f"postgresql://postgres:{PASSWORD}@{PROD_DIRECT}:5432,x@localhost:54322/postgres", ""),
+        # Two hosts, one of them prod.
+        (f"postgresql://postgres:{PASSWORD}@{DEV_DIRECT},{PROD_DIRECT}:5432/postgres", DEV_DIRECT),
+        # Options asyncpg would honour (a service file, a password file, server options).
+        (DIRECT_URL + "?service=prod", DEV_DIRECT),
+        (DIRECT_URL + "?passfile=x", DEV_DIRECT),
+        (DIRECT_URL + "?options=-c%20role%3Dx", DEV_DIRECT),
+        (DIRECT_URL + "?sslmode=require&host=" + PROD_DIRECT, DEV_DIRECT),
+        (DIRECT_URL + "#frag", DEV_DIRECT),
+        # A percent-encoded or otherwise odd host.
+        (
+            f"postgresql://postgres:{PASSWORD}@db%2Eabc.supabase.co:5432/postgres",
+            "db%2eabc.supabase.co",
+        ),
+    ],
+)
+def test_strings_that_parse_differently_are_refused_and_nothing_connects(
+    url: str, confirm: str, ca_file: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    extra = ["--confirm-host", confirm] if confirm else []
+    code, _conn, targets = run_main(args(*extra, "--ca-file", ca_file), url=url)
+    out, err = capsys.readouterr()
+    assert code == 1 and targets == []
+    assert PASSWORD not in out + err
+
+
+@pytest.mark.parametrize("char", [chr(0xFF20), chr(0xFF1A), chr(0xFF0F), chr(0xE9)])
+def test_a_non_ascii_paste_is_refused_without_a_traceback(
+    char: str, ca_file: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    secret = f"Canary{char}Secret"
+    url = f"postgresql://postgres:{secret}@{DEV_DIRECT}:5432/postgres"
+    code, _conn, targets = run_main(
+        args("--confirm-host", DEV_DIRECT, "--ca-file", ca_file), url=url
+    )
+    out, err = capsys.readouterr()
+    assert code == 1 and targets == []
+    assert "ASCII" in err
+    assert secret not in out + err and "Canary" not in out + err
+
+
+def test_asyncpg_gets_the_checked_parts_not_the_string(
+    monkeypatch: pytest.MonkeyPatch, ca_file: str
+) -> None:
+    seen: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    async def fake_connect(*a: Any, **k: Any) -> Any:
+        seen.append((a, k))
+        raise OSError("stop here")
+
+    monkeypatch.setattr(asyncpg, "connect", fake_connect)
+    target = tool.resolve_target(DIRECT_URL + "?sslmode=verify-full", DEV_DIRECT, ca_file)
+    import asyncio
+
+    with pytest.raises(ToolError, match=r"Could not connect \(OSError\)"):
+        asyncio.run(tool.connect_target(target))
+    positional, kwargs = seen[0]
+    assert positional == ()
+    assert kwargs["host"] == DEV_DIRECT and kwargs["user"] == "postgres"
+    assert kwargs["password"] == PASSWORD and kwargs["database"] == "postgres"
+    assert kwargs["port"] == 5432 and kwargs["ssl"] is target.ssl_context
+    assert "dsn" not in kwargs
+
+
+def test_a_percent_encoded_password_is_decoded_once(ca_file: str) -> None:
+    url = f"postgresql://postgres:a%40b%3Ac@{DEV_DIRECT}:5432/postgres"
+    target = tool.resolve_target(url, DEV_DIRECT, ca_file)
+    assert target.pg.password == "a@b:c"
+
+
+def test_a_surrogate_in_the_reason_is_refused() -> None:
+    with pytest.raises(ToolError, match="control or invisible"):
+        tool.parse_request(str(DOC), "owner@example.com", "retry \udc80 now")
+
+
+def test_an_unexpected_error_prints_its_type_only(capsys: pytest.CaptureFixture[str]) -> None:
+    async def connect(_target: Any) -> Any:
+        raise RuntimeError(f"details with {PASSWORD}")
+
+    code = tool.main(
+        args(), prompt_secret=lambda _p: LOCAL_URL, ask=lambda _p: "y", connect=connect
+    )
+    err = capsys.readouterr().err
+    assert code == 1
+    assert "unexpected failure (RuntimeError)" in err and PASSWORD not in err

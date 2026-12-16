@@ -13,6 +13,7 @@ import asyncio
 import json
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import cast
 from uuid import UUID, uuid4
 
 import asyncpg
@@ -34,7 +35,7 @@ from tests.integration.storage_support import (
 )
 from tests.integration_support import require_env
 from tools import hosted_storage_check as tool
-from tools._operator import client, sign_in
+from tools._operator import ToolError, client, sign_in
 
 pytestmark = pytest.mark.integration
 
@@ -131,7 +132,7 @@ def test_every_storage_check_passes_locally(
     uploader, outsider = _members(stack)
     target = tool.resolve_db_target(stack.env.api_db, set(), None)
     with client(stack.env.supabase_url) as storage:
-        checker = tool.Checker(storage, api, stack.env.publishable_key)
+        checker = tool.Checker(storage, cast(httpx.Client, api), stack.env.publishable_key)
         checker.storage_checks(uploader, outsider, target, tool.FIXTURE.read_bytes())
     failed = [c.line() for c in checker.results if not c.ok]
     assert failed == []
@@ -150,13 +151,13 @@ def test_a_second_run_in_the_same_org_stops_with_a_clear_message(
     target = tool.resolve_db_target(stack.env.api_db, set(), None)
     data = tool.FIXTURE.read_bytes()
     with client(stack.env.supabase_url) as storage:
-        tool.Checker(storage, api, stack.env.publishable_key).storage_checks(
+        tool.Checker(storage, cast(httpx.Client, api), stack.env.publishable_key).storage_checks(
             uploader, outsider, target, data
         )
-        with pytest.raises(tool.ToolError, match="already has the check's file"):
-            tool.Checker(storage, api, stack.env.publishable_key).storage_checks(
-                uploader, outsider, target, data
-            )
+        with pytest.raises(ToolError, match="already has the check's file"):
+            tool.Checker(
+                storage, cast(httpx.Client, api), stack.env.publishable_key
+            ).storage_checks(uploader, outsider, target, data)
 
 
 async def _processed_document_with_parse(stack: Stack, user_id: UUID) -> UUID:
@@ -200,7 +201,7 @@ def test_every_parses_check_passes_locally(stack: Stack, api: TestClient) -> Non
     user_id = UUID(tool.token_claims(uploader.token)["sub"])
     document_id = asyncio.run(_processed_document_with_parse(stack, user_id))
     with client(stack.env.supabase_url) as storage:
-        checker = tool.Checker(storage, api, stack.env.publishable_key)
+        checker = tool.Checker(storage, cast(httpx.Client, api), stack.env.publishable_key)
         checker.parses_checks(uploader, outsider, document_id)
     assert [c.line() for c in checker.results if not c.ok] == []
     assert len(checker.results) == 10

@@ -224,7 +224,7 @@ class Smoke:
         if duplicate and not self._allow_duplicates:
             return outcome(
                 document_id,
-                str(body.get("status") or "-"),
+                _code(body.get("status")) or "-",
                 error_code=None,
                 seconds=None,
                 schema="-",
@@ -383,6 +383,9 @@ def main(
                 print(result.line(), flush=True)
     except ToolError as error:
         print(f"error: {error}", file=sys.stderr)
+        return 1
+    except Exception as error:  # fixed text only (`sec` PR 16a L5): never the details
+        print(f"error: unexpected failure ({type(error).__name__}).", file=sys.stderr)
         return 1
     failed = [o for o in outcomes if o.verdict == "FAIL"]
     warned = [o for o in outcomes if o.verdict == "WARN"]

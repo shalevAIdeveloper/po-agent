@@ -27,16 +27,16 @@ import getpass
 import ssl
 import sys
 import unicodedata
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
 from typing import Any, Final
-from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
 import asyncpg
 
-from tools.check_api_role import LOCAL_HOSTS, ToolError
-from tools.set_api_role_password import describe_url_input, parse_admin_url
+from tools._operator import LOCAL_HOSTS, PgUrl, ToolError, split_pg_url
+from tools.check_api_role import tls_context
+from tools.set_api_role_password import describe_url_input
 
 # The only hosted project this tool may touch (Railway `dev`'s Supabase project).
 DEV_PROJECT_REF: Final = "ynscpsuhflxyklsfhdei"
@@ -47,8 +47,9 @@ CONNECT_TIMEOUT_SECONDS: Final = 15.0
 ACTOR_MAX: Final = 200
 REASON_MIN: Final = 3
 REASON_MAX: Final = 500
-# Control, format and line/paragraph separators keep the audit log readable.
-_REFUSED_CATEGORIES: Final = frozenset({"Cc", "Cf", "Zl", "Zp"})
+# Control, format, line/paragraph separators, surrogates, private-use and unassigned
+# characters: the audit log stays readable and the text encodes (`sec` PR 16a L4).
+_REFUSED_CATEGORIES: Final = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
 
 PREFLIGHT_SQL: Final = (
     "select d.status, d.error_code, d.org_id from public.documents d where d.id = $1"
@@ -74,7 +75,7 @@ ERROR_MESSAGES: Final = {
 
 @dataclass(frozen=True, slots=True)
 class Target:
-    url: str = field(repr=False)
+    pg: PgUrl = field(repr=False)
     host: str
     ssl_context: ssl.SSLContext | None = field(default=None, compare=False, repr=False)
 
@@ -107,29 +108,49 @@ def is_dev_project(host: str, user: str, role: str = "postgres") -> bool:
     return host == DEV_DIRECT_HOST and user in (role, pooler_user)
 
 
+def resolve_pg_target(
+    url: str, role: str, confirmed: Collection[str], ca_file: str | None
+) -> Target:
+    """A `role` connection string for the dev project or a local stack; nothing else.
+    Parsed once (`split_pg_url`); the parts checked here are the parts asyncpg gets.
+    Errors never contain the string, its user or its password."""
+    pg = split_pg_url(url)
+    if pg.user.split(".", 1)[0] != role:
+        raise ToolError(f"Use the project's `{role}` connection string (session pooler).")
+    if pg.host in LOCAL_HOSTS:
+        return Target(pg=pg, host=pg.host)
+    if not is_dev_project(pg.host, pg.user, role=role):
+        raise ToolError(
+            f"Only the dev project ({DEV_PROJECT_REF}) or a local stack is allowed; "
+            "this connection string is for another target. Nothing was sent."
+        )
+    if pg.host not in confirmed:
+        raise ToolError(
+            f"Target is {pg.host}. Re-run with --confirm-host {pg.host} to confirm the project."
+        )
+    if not ca_file:
+        raise ToolError(
+            "Hosted targets need --ca-file <Supabase CA certificate> (verify-full TLS)."
+        )
+    return Target(pg=pg, host=pg.host, ssl_context=tls_context(ca_file))
+
+
+async def connect_target(target: Target) -> Any:
+    """asyncpg with the checked parts only (never the raw string)."""
+    try:
+        return await asyncpg.connect(
+            **target.pg.connect_kwargs(),
+            timeout=CONNECT_TIMEOUT_SECONDS,
+            statement_cache_size=0,
+            ssl=target.ssl_context if target.ssl_context is not None else False,
+        )
+    except Exception as error:  # reported by type only: details can name the user or host
+        raise ToolError(f"Could not connect ({type(error).__name__}).") from None
+
+
 def resolve_target(url: str, confirm_host: str | None, ca_file: str | None) -> Target:
-    """Checks the connection string; errors never contain it (nor its user or password)."""
-    parts = urlsplit(url.strip())
-    host = (parts.hostname or "").lower()
-    if host and host not in LOCAL_HOSTS:
-        user = unquote(parts.username or "")
-        # Refused before parse_admin_url so no TLS context is built for a foreign host.
-        if not is_dev_project(host, user):
-            raise ToolError(
-                f"Only the dev project ({DEV_PROJECT_REF}) or a local stack is allowed; "
-                "this connection string is for another target. Nothing was sent."
-            )
-        if confirm_host != host:
-            raise ToolError(
-                f"Target is {host}. Re-run with --confirm-host {host} to confirm the project."
-            )
-        if not ca_file:
-            raise ToolError(
-                "Hosted targets need --ca-file <Supabase CA certificate> (verify-full TLS)."
-            )
-    # The `postgres` user, a password, no weak sslmode; verify-full TLS when hosted.
-    checked_url, context = parse_admin_url(url, ca_file)
-    return Target(url=checked_url, host=host, ssl_context=context)
+    confirmed = {confirm_host.strip().lower()} if confirm_host else set()
+    return resolve_pg_target(url, "postgres", confirmed, ca_file)
 
 
 def _text(name: str, value: str, low: int, high: int) -> str:
@@ -159,15 +180,7 @@ Connect = Callable[[Target], Awaitable[Any]]
 
 
 async def _connect(target: Target) -> Any:
-    try:
-        return await asyncpg.connect(
-            target.url,
-            timeout=CONNECT_TIMEOUT_SECONDS,
-            statement_cache_size=0,
-            ssl=target.ssl_context if target.ssl_context is not None else False,
-        )
-    except Exception as error:  # reported by type only: details can name the user or host
-        raise ToolError(f"Could not connect ({type(error).__name__}).") from None
+    return await connect_target(target)
 
 
 def _database_error(error: asyncpg.PostgresError) -> ToolError:
@@ -259,6 +272,9 @@ def main(
         answer = asyncio.run(rerun(target, request, lambda p: _ask_yes(p, ask), connect))
     except ToolError as error:
         print(f"error: {error}", file=sys.stderr)
+        return 1
+    except Exception as error:  # fixed text only (`sec` PR 16a L5): never the details
+        print(f"error: unexpected failure ({type(error).__name__}).", file=sys.stderr)
         return 1
     if answer is None:
         print("Not re-run (declined).")
