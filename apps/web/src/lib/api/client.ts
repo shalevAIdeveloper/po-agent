@@ -1,5 +1,15 @@
 import { z } from "zod";
 
+import {
+  type DocumentList,
+  type DocumentView,
+  type ExtractionResult,
+  type UploadResult,
+  documentListSchema,
+  documentSchema,
+  extractionSchema,
+  uploadResponseSchema,
+} from "@/lib/api/document-schemas";
 import type { components } from "@/lib/api/schema";
 import { env } from "@/lib/env";
 
@@ -65,6 +75,8 @@ export class ApiError extends Error {
 }
 
 const DEFAULT_TIMEOUT_MS = 5_000;
+// The API's body deadline is 120 s; then Storage and confirm (PR 15 plan D1).
+export const UPLOAD_TIMEOUT_MS = 150_000;
 const MAX_RETRY_AFTER_SECONDS = 300;
 
 type Fetch = typeof fetch;
@@ -106,6 +118,18 @@ type RequestOptions = {
   method?: "GET" | "POST" | "PATCH";
   /** Sent as JSON. */
   body?: unknown;
+  /** The organization the call is for (`X-Org-Id`); the API checks membership. */
+  orgId?: string;
+  /** A request body passed through as a stream, never buffered (uploads). */
+  stream?: StreamBody;
+  timeoutMs?: number;
+};
+
+export type StreamBody = {
+  body: ReadableStream<Uint8Array>;
+  contentType: string;
+  /** Forwarded so the API can refuse an oversized file before reading it. */
+  contentLength?: string;
 };
 
 export type OrganizationCreate = Schemas["OrganizationCreate"];
@@ -114,25 +138,48 @@ export function createApiClient(baseUrl: string, fetchImpl: Fetch = fetch) {
   async function request<T>(
     path: string,
     schema: z.ZodType<T>,
-    { accessToken, method = "GET", body: requestBody }: RequestOptions = {},
+    {
+      accessToken,
+      method = "GET",
+      body: requestBody,
+      orgId,
+      stream,
+      timeoutMs = DEFAULT_TIMEOUT_MS,
+    }: RequestOptions = {},
   ): Promise<T> {
     const headers: Record<string, string> = { accept: "application/json" };
     if (accessToken !== undefined) {
       headers.authorization = `Bearer ${accessToken}`;
     }
-    if (requestBody !== undefined) {
+    if (orgId !== undefined) {
+      headers["x-org-id"] = orgId;
+    }
+    let body: BodyInit | undefined;
+    if (stream !== undefined) {
+      headers["content-type"] = stream.contentType;
+      if (stream.contentLength !== undefined) {
+        headers["content-length"] = stream.contentLength;
+      }
+      body = stream.body;
+    } else if (requestBody !== undefined) {
       headers["content-type"] = "application/json";
+      body = JSON.stringify(requestBody);
     }
 
     let response: Response;
     try {
-      response = await fetchImpl(resolveApiUrl(baseUrl, path), {
+      const init: RequestInit & { duplex?: "half" } = {
         method,
         headers,
-        body: requestBody === undefined ? undefined : JSON.stringify(requestBody),
+        body,
         cache: "no-store",
-        signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
-      });
+        signal: AbortSignal.timeout(timeoutMs),
+      };
+      if (stream !== undefined) {
+        // Node's fetch streams a ReadableStream body only in half-duplex mode.
+        init.duplex = "half";
+      }
+      response = await fetchImpl(resolveApiUrl(baseUrl, path), init);
     } catch {
       throw new ApiError("network");
     }
@@ -141,14 +188,14 @@ export function createApiClient(baseUrl: string, fetchImpl: Fetch = fetch) {
       throw await errorFromResponse(response);
     }
 
-    let body: unknown;
+    let responseBody: unknown;
     try {
-      body = await response.json();
+      responseBody = await response.json();
     } catch {
       throw new ApiError("invalid_response", { status: response.status });
     }
 
-    const parsed = schema.safeParse(body);
+    const parsed = schema.safeParse(responseBody);
     if (!parsed.success) {
       throw new ApiError("invalid_response", { status: response.status });
     }
@@ -161,6 +208,31 @@ export function createApiClient(baseUrl: string, fetchImpl: Fetch = fetch) {
     // Not retried: a timeout after the API committed would otherwise create a second org.
     createOrganization: (accessToken: string, body: OrganizationCreate) =>
       request("/orgs", organizationSchema, { accessToken, method: "POST", body }),
+    listDocuments: (accessToken: string, orgId: string): Promise<DocumentList> =>
+      request("/documents", documentListSchema, { accessToken, orgId }),
+    getDocument: (accessToken: string, orgId: string, id: string): Promise<DocumentView> =>
+      request(`/documents/${encodeURIComponent(id)}`, documentSchema, { accessToken, orgId }),
+    getExtraction: (accessToken: string, orgId: string, id: string): Promise<ExtractionResult> =>
+      request(`/documents/${encodeURIComponent(id)}/extraction`, extractionSchema, {
+        accessToken,
+        orgId,
+      }),
+    // Server-only (the /upload Route Handler). Not retried here: the caller decides, and
+    // a resend of the same file deduplicates by SHA-256 (PR 13).
+    uploadDocument: async (
+      accessToken: string,
+      orgId: string,
+      stream: StreamBody,
+    ): Promise<UploadResult> => {
+      const { id, duplicate } = await request("/documents", uploadResponseSchema, {
+        accessToken,
+        orgId,
+        method: "POST",
+        stream,
+        timeoutMs: UPLOAD_TIMEOUT_MS,
+      });
+      return { id, duplicate };
+    },
   };
 }
 
