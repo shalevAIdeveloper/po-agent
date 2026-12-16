@@ -52,6 +52,14 @@ so the tests open the same `/auth/confirm?...` path on port 3100.
 Without `E2E_AUTH` the auth specs are skipped (that is what the `web` CI job runs; the
 `e2e-auth` job runs them).
 
+**Documents e2e (M1 PR 15):** `e2e/documents.spec.ts` also needs `$env:E2E_WORKER = "1"`.
+Playwright then starts the worker (`uv run python -m app.worker` as `po_worker`) with
+`LLM_PROVIDER=fake` and the script `e2e/fixtures/fake-llm.json`: no LLM key, no live
+call. Stop any other worker on the same database first: it could claim the test's jobs.
+A local worker with a real provider refuses to start unless `ALLOW_LIVE_LLM=1` is set
+(exit 8), so it can't call the provider by accident. The spec deletes its storage
+objects and orgs, and fails if any object is left.
+
 **Stale servers (W3):** locally Playwright reuses anything already listening on ports
 3100 (web) and 8000 (API), even an old build or an API with other settings. If results
 look stale, stop leftovers first:

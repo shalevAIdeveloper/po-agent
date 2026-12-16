@@ -134,16 +134,20 @@ jobs:
       NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:54321
       NEXT_TELEMETRY_DISABLED: "1"
       E2E_AUTH: "1"
+      # M1 PR 15 (explicit CI change): Playwright also starts the worker, with
+      # LLM_PROVIDER=fake and the e2e script (no LLM key in this job).
+      E2E_WORKER: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { persist-credentials: false }
       - uses: supabase/setup-cli@1dedf2c611547ede7232d26866dd3c56ab903bbb # v1.7.3
         with: { version: "2.117.0" }
-      # Mailpit stays: invite and reset e2e read their links from it.
+      # Mailpit stays: invite and reset e2e read their links from it. storage-api runs
+      # for the documents e2e (M1 PR 15, explicit CI change).
       - working-directory: .
         run: >-
           supabase start
-          -x realtime,storage-api,imgproxy,postgres-meta,studio,edge-runtime,logflare,vector,supavisor
+          -x realtime,imgproxy,postgres-meta,studio,edge-runtime,logflare,vector,supavisor
       # Local-only, well-known keys of the throwaway stack (not secrets).
       - name: Export local Supabase keys
         working-directory: .
