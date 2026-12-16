@@ -52,6 +52,8 @@ export default defineConfig({
               // The API uploads to Storage with the caller's JWT and this public key
               // (PR 13); without it POST /documents answers 500. Never the secret key.
               ...(publishableKey ? { SUPABASE_PUBLISHABLE_KEY: publishableKey } : {}),
+              // Never the secret key, even if the shell exports one (`sec` Info, D2a).
+              SUPABASE_SECRET_KEY: "",
               WEB_ORIGIN: `http://localhost:${PORT}`,
             },
           },

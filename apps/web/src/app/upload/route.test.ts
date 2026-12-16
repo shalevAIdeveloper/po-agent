@@ -74,6 +74,8 @@ describe("POST /upload: refusals before the body is read", () => {
     ["another origin", { origin: "http://evil.test" }],
     ["no Origin header", { origin: "" }],
     ["a malformed Origin", { origin: "not a url" }],
+    ["the opaque null Origin", { origin: "null" }],
+    ["an https Origin to an http host", { origin: "https://web.test" }],
   ])("refuses %s with 403", async (_name, options) => {
     const { request, read } = upload(options);
 
@@ -151,9 +153,17 @@ describe("POST /upload: passing the file on", () => {
   it("uses the forwarded host behind a proxy", () => {
     const { request } = upload({
       origin: "https://app.example.com",
-      extraHeaders: { "x-forwarded-host": "app.example.com" },
+      extraHeaders: { "x-forwarded-host": "app.example.com", "x-forwarded-proto": "https" },
     });
     expect(isSameOrigin(request)).toBe(true);
+  });
+
+  it("refuses an http Origin behind an https edge (scheme checked)", () => {
+    const { request } = upload({
+      origin: "http://app.example.com",
+      extraHeaders: { "x-forwarded-host": "app.example.com", "x-forwarded-proto": "https" },
+    });
+    expect(isSameOrigin(request)).toBe(false);
   });
 });
 

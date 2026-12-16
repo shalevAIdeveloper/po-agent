@@ -340,6 +340,8 @@ describe("createApiClient() documents", () => {
     expect(headers.get("x-org-id")).toBe(ORG);
     expect(headers.get("authorization")).toBe("Bearer tok");
     expect(init?.body).toBeUndefined();
+    // A redirect would resend the token elsewhere: refused, never followed.
+    expect(init?.redirect).toBe("error");
   });
 
   it("gets one document, path-encoding the id", async () => {

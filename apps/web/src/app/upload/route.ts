@@ -35,13 +35,21 @@ export function isSameOrigin(request: Request): boolean {
     return false;
   }
   const host = request.headers.get("x-forwarded-host") ?? request.headers.get("host");
-  let originHost: string;
+  const proto =
+    request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim() ??
+    new URL(request.url).protocol.replace(/:$/, "");
+  let parsed: URL;
   try {
-    originHost = new URL(origin).host;
+    parsed = new URL(origin);
   } catch {
     return false;
   }
-  return host !== null && originHost === host.split(",")[0]?.trim();
+  // Scheme too (`sec` L-2): an http page on the same host is another origin.
+  return (
+    host !== null &&
+    parsed.host === host.split(",")[0]?.trim() &&
+    parsed.protocol === `${proto}:`
+  );
 }
 
 export async function POST(request: Request): Promise<Response> {

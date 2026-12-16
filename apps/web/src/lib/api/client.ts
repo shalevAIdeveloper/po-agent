@@ -173,6 +173,8 @@ export function createApiClient(baseUrl: string, fetchImpl: Fetch = fetch) {
         headers,
         body,
         cache: "no-store",
+        // The API never redirects; a redirect would resend the token elsewhere (`sec` Info).
+        redirect: "error",
         signal: AbortSignal.timeout(timeoutMs),
       };
       if (stream !== undefined) {
