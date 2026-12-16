@@ -204,6 +204,12 @@ class Settings(BaseSettings):
     # Non-streaming requests: kept well under what a single HTTP response can carry.
     llm_max_output_tokens: int = Field(default=16000, ge=1, le=32000)
     llm_effort: LLMEffort = "medium"
+    # Local e2e only (M1 PR 15, D4): the fake's answers per prompt name. Refused unless
+    # the provider is `fake`, which is itself refused outside local / when deployed.
+    llm_fake_script: Path | None = None
+    # OD-PR15-2: a local worker never calls a real provider by accident (e.g. claiming a
+    # web e2e job). Ignored outside local, where the real provider is the point.
+    allow_live_llm: bool = False
 
     @classmethod
     def settings_customise_sources(
@@ -291,6 +297,12 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
+    def _fake_script_only_with_the_fake(self) -> Self:
+        if self.llm_fake_script is not None and self.llm_provider != "fake":
+            raise ValueError("LLM_FAKE_SCRIPT is allowed only with LLM_PROVIDER=fake")
+        return self
+
+    @model_validator(mode="after")
     def _require_cloud_settings(self) -> Self:
         if self.app_env is AppEnv.LOCAL:
             if is_deployed():
@@ -356,6 +368,19 @@ def missing_worker_settings(settings: Settings) -> tuple[str, ...]:
         elif model not in PRICES:
             missing.append(f"{name.upper()} (no price)")
     return tuple(missing)
+
+
+def live_llm_refused(settings: Settings) -> bool:
+    """True when a local worker would call a real provider without ALLOW_LIVE_LLM=1.
+
+    Owner decision OD-PR15-2 (M1 PR 15): only the worker checks it; `evals --live` has its
+    own gates (`--yes`, `--max-cost-usd`).
+    """
+    return (
+        settings.app_env is AppEnv.LOCAL
+        and settings.llm_provider != "fake"
+        and not settings.allow_live_llm
+    )
 
 
 def database_ssl_context(settings: Settings) -> ssl.SSLContext | None:

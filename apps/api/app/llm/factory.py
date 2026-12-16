@@ -12,6 +12,11 @@ from app.llm.fake import FakeLLMClient
 def create_llm_client(settings: Settings) -> LLMClient:
     if settings.llm_provider == "fake":
         # Settings already refuses `fake` outside local / in a deployed image.
+        if settings.llm_fake_script is not None:
+            # Imported here: only a local e2e worker loads the script (PR 15, D4).
+            from app.llm.scripted import ScriptedFakeLLMClient, load_script
+
+            return ScriptedFakeLLMClient(load_script(settings.llm_fake_script))
         return FakeLLMClient()
     key = settings.llm_api_key
     missing = []

@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { ApiError, createApiClient, parseRetryAfter, resolveApiUrl } from "@/lib/api/client";
+import {
+  ApiError,
+  UPLOAD_TIMEOUT_MS,
+  createApiClient,
+  parseRetryAfter,
+  resolveApiUrl,
+} from "@/lib/api/client";
 import { describeApiError } from "@/lib/api/errors";
 
 const ME = {
@@ -249,5 +255,190 @@ describe("createApiClient().getHealth", () => {
     await expect(createApiClient(BASE_URL, fetchMock).getHealth()).rejects.toMatchObject({
       kind: "invalid_response",
     });
+  });
+});
+
+// ===== M1 PR 15: documents (plan D2) =====
+const ORG = "22222222-2222-4222-8222-222222222222";
+const DOC_ID = "33333333-3333-4333-8333-333333333333";
+const DOCUMENT = {
+  id: DOC_ID,
+  status: "extracted",
+  error_code: null,
+  error_message: null,
+  mime: "application/pdf",
+  size_bytes: 1234,
+  original_filename: "po <b>1</b>.pdf",
+  page_count: 1,
+  source: "upload",
+  received_at: "2026-12-16T10:00:00.123456Z",
+  created_at: "2026-12-16T10:00:00.123456Z",
+  updated_at: "2026-12-16T10:00:01+00:00",
+};
+const PARSED = {
+  schema_version: "po_extraction.v1",
+  document_type: "purchase_order",
+  header: {
+    customer_name: "Acme",
+    customer_po_number: "PO-1",
+    po_date_raw: null,
+    po_date: null,
+    requested_ship_date_raw: null,
+    requested_ship_date: null,
+    ship_to: null,
+    bill_to: null,
+    order_total: "10.50",
+    currency: "USD",
+    payment_terms: null,
+    notes: null,
+  },
+  header_confidence: 0.9,
+  lines: [
+    {
+      raw_text: "1 WID-1 Widget 2 EA 5.25",
+      line_no: 1,
+      line_type: "product",
+      customer_part_number: "WID-1",
+      vendor_part_number: null,
+      description: "Widget",
+      qty: "2",
+      uom: "EA",
+      unit_price: "5.25",
+      price_per: null,
+      extended_price: null,
+      page: 1,
+      confidence: 0.8,
+    },
+  ],
+};
+const EXTRACTION = {
+  id: "44444444-4444-4444-8444-444444444444",
+  status: "succeeded",
+  error_code: null,
+  error_message: null,
+  schema_version: "po_extraction.v1",
+  prompt_version: "extract_po/v2",
+  model: "claude-sonnet-5-5",
+  parsed: PARSED,
+  warnings: [{ code: "ungrounded", path: "lines.0.qty", details: { texts: ["secret cell"] } }],
+  sources: [{ path: "header.customer_name", sheet: "S", cell: "A1" }],
+  grounding_checked: true,
+  created_at: "2026-12-16T10:00:00Z",
+  finished_at: "2026-12-16T10:00:02Z",
+};
+
+describe("createApiClient() documents", () => {
+  it("lists documents for the org with X-Org-Id and the token", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({ documents: [DOCUMENT] }));
+
+    const list = await createApiClient("http://api.test", fetchMock).listDocuments("tok", ORG);
+
+    expect(list.documents[0]?.original_filename).toBe("po <b>1</b>.pdf");
+    const [url, init] = fetchMock.mock.calls[0] ?? [];
+    expect(String(url)).toBe("http://api.test/documents");
+    const headers = new Headers(init?.headers);
+    expect(headers.get("x-org-id")).toBe(ORG);
+    expect(headers.get("authorization")).toBe("Bearer tok");
+    expect(init?.body).toBeUndefined();
+    // A redirect would resend the token elsewhere: refused, never followed.
+    expect(init?.redirect).toBe("error");
+  });
+
+  it("gets one document, path-encoding the id", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(DOCUMENT));
+
+    await createApiClient("http://api.test", fetchMock).getDocument("tok", ORG, "a/../b");
+
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe("http://api.test/documents/a%2F..%2Fb");
+  });
+
+  it("rejects an unknown status", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(jsonResponse({ ...DOCUMENT, status: "approved" }));
+
+    await expect(
+      createApiClient("http://api.test", fetchMock).getDocument("t", ORG, DOC_ID),
+    ).rejects.toMatchObject({ kind: "invalid_response" });
+  });
+
+  it("keeps only the fields the JSON view shows", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(EXTRACTION));
+
+    const extraction = await createApiClient("http://api.test", fetchMock).getExtraction(
+      "t",
+      ORG,
+      DOC_ID,
+    );
+
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
+      `http://api.test/documents/${DOC_ID}/extraction`,
+    );
+    expect(Object.keys(extraction).sort()).toEqual(
+      ["error_code", "error_message", "grounding_checked", "id", "parsed", "status", "warnings"].sort(),
+    );
+    expect(extraction.warnings).toEqual([{ code: "ungrounded", path: "lines.0.qty" }]);
+    expect(JSON.stringify(extraction)).not.toContain("secret cell");
+    expect(extraction.parsed).toEqual(PARSED);
+  });
+
+  it.each([
+    ["an extra field in parsed", { ...PARSED, approve: true }],
+    ["a float price", { ...PARSED, header: { ...PARSED.header, order_total: 10.5 } }],
+    ["another schema version", { ...PARSED, schema_version: "po_extraction.v2" }],
+  ])("rejects %s", async (_name, parsed) => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({ ...EXTRACTION, parsed }));
+
+    await expect(
+      createApiClient("http://api.test", fetchMock).getExtraction("t", ORG, DOC_ID),
+    ).rejects.toMatchObject({ kind: "invalid_response" });
+  });
+
+  it("streams an upload unbuffered with its own timeout and returns id + duplicate", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(jsonResponse({ ...DOCUMENT, status: "received", duplicate: true }, 200));
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    const body = new ReadableStream<Uint8Array>();
+
+    const result = await createApiClient("http://api.test", fetchMock).uploadDocument("tok", ORG, {
+      body,
+      contentType: "multipart/form-data; boundary=x",
+      contentLength: "999",
+    });
+
+    expect(result).toEqual({ id: DOC_ID, duplicate: true });
+    const [url, init] = fetchMock.mock.calls[0] ?? [];
+    expect(String(url)).toBe("http://api.test/documents");
+    expect(init?.method).toBe("POST");
+    expect(init?.body).toBe(body);
+    expect((init as { duplex?: string }).duplex).toBe("half");
+    const headers = new Headers(init?.headers);
+    expect(headers.get("content-type")).toBe("multipart/form-data; boundary=x");
+    expect(headers.get("content-length")).toBe("999");
+    expect(headers.get("x-org-id")).toBe(ORG);
+    expect(timeout).toHaveBeenCalledWith(UPLOAD_TIMEOUT_MS);
+    timeout.mockRestore();
+  });
+
+  it("does not retry a failed upload and keeps only the code", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(
+        new Response(JSON.stringify({ detail: "daily_limit_reached" }), {
+          status: 429,
+          headers: { "retry-after": "3600" },
+        }),
+      );
+
+    await expect(
+      createApiClient("http://api.test", fetchMock).uploadDocument("t", ORG, {
+        body: new ReadableStream<Uint8Array>(),
+        contentType: "multipart/form-data; boundary=x",
+      }),
+    ).rejects.toMatchObject({ kind: "http", status: 429, code: "daily_limit_reached" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    // The upload itself never follows a redirect (`qa` T10 C2).
+    expect(fetchMock.mock.calls[0]?.[1]?.redirect).toBe("error");
   });
 });

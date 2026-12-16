@@ -21,6 +21,18 @@ export type SignedInUser = {
  * page and Server Action: proxy.ts redirects too, but is not the boundary.
  */
 export async function requireUser(): Promise<SignedInUser> {
+  const user = await findUser();
+  if (user === null) {
+    redirect(LOGIN_PATH);
+  }
+  return user;
+}
+
+/**
+ * The verified current user, or null. For Route Handlers that must answer a status
+ * instead of redirecting (the /upload route is called by fetch, M1 PR 15).
+ */
+export async function findUser(): Promise<SignedInUser | null> {
   // Only at request time: never during a prerender or a prefetch. Token verification
   // reads the clock (Date.now), and session-bound data must not be prefetched/cached.
   await connection();
@@ -34,11 +46,11 @@ export async function requireUser(): Promise<SignedInUser> {
   } = await supabase.auth.getSession();
   const accessToken = session?.access_token;
   if (!accessToken) {
-    redirect(LOGIN_PATH);
+    return null;
   }
 
   // getClaims() rethrows non-auth errors (e.g. an unknown `alg`): treat any failure
-  // as signed out instead of a 500. redirect() stays outside the try (it throws too).
+  // as signed out instead of a 500.
   let sub: string | undefined;
   let email: unknown;
   let amr: unknown;
@@ -51,7 +63,7 @@ export async function requireUser(): Promise<SignedInUser> {
     sub = undefined;
   }
   if (!sub) {
-    redirect(LOGIN_PATH);
+    return null;
   }
 
   return {

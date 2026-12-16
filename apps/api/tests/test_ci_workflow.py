@@ -78,13 +78,17 @@ def test_db_job_starts_storage_and_nothing_else_new(workflow: str) -> None:
     }
 
 
+def _e2e_auth_job(workflow: str) -> str:
+    return workflow.split("\n  e2e-auth:\n", 1)[1].split("\n  db:\n", 1)[0]
+
+
 def test_e2e_auth_job_starts_the_stack_it_needs(workflow: str) -> None:
-    # Mailpit stays for the invite/reset e2e.
-    e2e_job = workflow.split("\n  e2e-auth:\n", 1)[1].split("\n  db:\n", 1)[0]
+    # Mailpit stays for the invite/reset e2e. M1 PR 15 (explicit CI change): storage-api
+    # runs for the documents e2e (upload → worker → JSON). Nothing else was added.
+    e2e_job = _e2e_auth_job(workflow)
 
     assert _started_without(e2e_job) == {
         "realtime",
-        "storage-api",
         "imgproxy",
         "postgres-meta",
         "studio",
@@ -93,6 +97,16 @@ def test_e2e_auth_job_starts_the_stack_it_needs(workflow: str) -> None:
         "vector",
         "supavisor",
     }
+
+
+def test_e2e_auth_job_starts_the_worker(workflow: str) -> None:
+    # M1 PR 15 (explicit CI change): Playwright starts the worker with the scripted fake
+    # only when E2E_WORKER=1, which this job sets. No LLM key is given to the job.
+    e2e_job = _e2e_auth_job(workflow)
+
+    assert re.search(r'^      E2E_WORKER: "1"$', e2e_job, re.MULTILINE)
+    assert "LLM_API_KEY" not in e2e_job
+    assert "ALLOW_LIVE_LLM" not in e2e_job
 
 
 def test_every_job_is_covered_by_ci_ok(workflow: str) -> None:

@@ -527,3 +527,41 @@ def test_the_fake_provider_needs_no_key() -> None:
     from app.config import missing_worker_settings
 
     assert missing_worker_settings(_worker(llm_provider="fake", llm_api_key=None)) == ()
+
+
+# ===== OD-PR15-2: a local worker calls a real provider only with ALLOW_LIVE_LLM=1 =====
+def test_a_local_real_provider_is_refused_without_the_flag() -> None:
+    from app.config import live_llm_refused
+
+    assert live_llm_refused(_worker(app_env=AppEnv.LOCAL)) is True
+    assert live_llm_refused(_worker(app_env=AppEnv.LOCAL, allow_live_llm=False)) is True
+
+
+def test_the_flag_allows_a_local_real_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.config import live_llm_refused
+
+    monkeypatch.setenv("ALLOW_LIVE_LLM", "1")
+    assert live_llm_refused(_worker(app_env=AppEnv.LOCAL)) is False
+
+
+def test_the_fake_never_needs_the_flag() -> None:
+    from app.config import live_llm_refused
+
+    assert live_llm_refused(_worker(app_env=AppEnv.LOCAL, llm_provider="fake")) is False
+
+
+@pytest.mark.parametrize("env", ["dev", "prod"])
+@pytest.mark.parametrize("flag", [False, True])
+def test_the_flag_has_no_effect_outside_local(
+    monkeypatch: pytest.MonkeyPatch, env: str, flag: bool
+) -> None:
+    from app.config import live_llm_refused
+
+    _cloud_env(monkeypatch, env)
+    settings = _worker(allow_live_llm=flag, supabase_url="https://example.supabase.co")
+    assert settings.llm_provider == "anthropic"
+    assert live_llm_refused(settings) is False
+
+
+def test_the_flag_is_off_by_default() -> None:
+    assert Settings(_env_file=None).allow_live_llm is False

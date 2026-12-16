@@ -84,7 +84,8 @@ test.describe("auth (real Supabase + API)", () => {
     await expect(page.getByRole("listitem").filter({ hasText: ORG_NAME })).toContainText("owner");
 
     await page.reload();
-    await expect(page.getByText(ORG_NAME)).toBeVisible();
+    // Exact: the org's Documents link also says "of <org>" to screen readers (M1 PR 15).
+    await expect(page.getByText(ORG_NAME, { exact: true })).toBeVisible();
 
     // A signed-in user never sees the login page.
     await page.goto("/login");

@@ -184,6 +184,23 @@ grep -qE '"worker\.(started|disabled)"' /tmp/worker-p4.log && fail "worker start
 echo "--- api: APP_ENV=prod refuses SUPABASE_SECRET_KEY, names only"
 expect_refused_start api /tmp/api-p4.log "" -- "${PROD_ENV[@]}" "$API_IMAGE"
 
+# M1 PR 15 (`sec` L-1): the scripted fake LLM ships in the image (app/llm/scripted.py), so
+# the image itself must refuse it: APP_ENV=dev, and APP_ENV=local in the deployed image
+# (PO_DEPLOYED=1). A worker on the fake would turn real POs into made-up data.
+echo "--- worker: LLM_PROVIDER=fake with LLM_FAKE_SCRIPT is refused in the image"
+for fake_env in dev local; do
+  set +e
+  docker run --rm "${CLOUD_BASE_ENV[@]}" -e "APP_ENV=${fake_env}" -e EXTRACTION_ENABLED=true \
+    -e LLM_PROVIDER=fake -e LLM_FAKE_SCRIPT=/tmp/fake-llm.json \
+    "$API_IMAGE" python -m app.worker >/tmp/worker-fake.log 2>&1
+  code=$?
+  set -e
+  test "$code" != 0 || fail "worker started on the fake LLM (APP_ENV=${fake_env})"
+  grep -qE '"worker\.(started|disabled)"' /tmp/worker-fake.log \
+    && fail "worker ran on the fake LLM (APP_ENV=${fake_env})"
+  grep -q "$LEAK" /tmp/worker-fake.log && fail "secret in worker logs (fake LLM refusal)"
+done
+
 echo "::group::build web"
 docker build -t "$WEB_IMAGE" \
   --build-arg NEXT_PUBLIC_API_URL=https://api.example.test \
