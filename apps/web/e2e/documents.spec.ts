@@ -72,7 +72,8 @@ test.describe("documents: upload, status, JSON (real Supabase + API + worker)", 
     await upload(page, SOURCE);
     await expect(page).toHaveURL(new RegExp(`/app/documents/[0-9a-f-]{36}\\?org=${orgId}$`));
     const documentUrl = page.url();
-    await expect(page.getByText("Read", { exact: true })).toBeVisible({ timeout: 60_000 });
+    // The visible status (the poller also announces "Read" in a screen-reader-only region).
+    await expect(page.locator('[data-status="extracted"]')).toHaveText("Read", { timeout: 60_000 });
 
     const json = await page.locator("pre").textContent();
     expect(JSON.parse(json ?? "null")).toEqual(SCRIPT.extract_po);
