@@ -91,12 +91,16 @@ export async function DocumentDetail({ id, org, duplicate }: Props) {
         {document.error_message && (view === "failed" || view === "paused") ? (
           <p className="text-sm">{document.error_message}</p>
         ) : null}
+        {view === "awaiting_upload" ? (
+          // `ux-ui` L-4: the same file deduplicates and resumes by SHA-256 (PR 13).
+          <p className="text-sm">The file didn&apos;t finish uploading. Upload it again to continue.</p>
+        ) : null}
         <StatusPoller active={active} statusText={STATUS_LABELS[view]} checkAgainHref={here} />
       </section>
       {extractionError ? <RetryError message={extractionError} retryPath={here} /> : null}
       {extraction ? <ExtractionJson extraction={extraction} /> : null}
       <p className="text-sm">
-        <a href={documentsPath(orgId)} className="text-primary underline-offset-4 hover:underline">
+        <a href={documentsPath(orgId)} className="rounded-sm text-primary underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
           All documents
         </a>
       </p>

@@ -76,8 +76,8 @@ export function StatusPoller({
       </p>
       {active && gaveUp ? (
         <p className="text-sm text-muted-foreground">
-          Still being read.{" "}
-          <a href={checkAgainHref} className="font-medium text-primary underline-offset-4 hover:underline">
+          Not finished yet.{" "}
+          <a href={checkAgainHref} className="rounded-sm font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
             Check again
           </a>
         </p>

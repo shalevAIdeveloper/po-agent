@@ -1,3 +1,4 @@
+import { SignOutButton } from "@/components/auth/sign-out-button";
 import { ErrorState } from "@/components/states/error-state";
 import { Button } from "@/components/ui/button";
 import type { ErrorMessage } from "@/lib/api/errors";
@@ -25,7 +26,7 @@ export function OrgContextState({
           <ul className="flex flex-col gap-2">
             {context.organizations.map((org) => (
               <li key={org.id}>
-                <a className="font-medium text-primary underline-offset-4 hover:underline" href={pickPath(org.id)}>
+                <a className="rounded-sm font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring" href={pickPath(org.id)}>
                   {org.name}
                 </a>
               </li>
@@ -50,11 +51,7 @@ export function OrgContextState({
         <ErrorState
           title="Your session has ended"
           description="Sign in again to continue."
-          action={
-            <Button variant="outline" nativeButton={false} render={<a href="/login" />}>
-              Sign in again
-            </Button>
-          }
+          action={<SignOutButton label="Sign in again" />}
         />
       );
     case "error":

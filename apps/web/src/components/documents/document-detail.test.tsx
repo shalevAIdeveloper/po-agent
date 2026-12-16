@@ -85,7 +85,7 @@ describe("DocumentDetail", () => {
     expect(getExtraction).toHaveBeenCalledWith("tok", ORG.id, ID);
     expect(screen.getByText("Read")).toBeInTheDocument();
     expect(container.querySelector("pre")?.textContent).toBe(JSON.stringify(EXTRACTION.parsed, null, 2));
-    expect(screen.queryByText("Still being read")).toBeNull();
+    expect(screen.queryByText(/Not finished yet/)).toBeNull();
   });
 
   it("shows a failed document with the API's sentence and no extraction call", async () => {
@@ -100,6 +100,15 @@ describe("DocumentDetail", () => {
     expect(screen.getByText("This PDF has more than 20 pages.")).toBeInTheDocument();
     expect(getExtraction).not.toHaveBeenCalled();
     expect(container.querySelector("pre")).toBeNull();
+  });
+
+  it("says how to finish a document whose upload didn't finish, and doesn't poll", async () => {
+    vi.spyOn(api, "getDocument").mockResolvedValue(doc({ status: "awaiting_upload" }));
+
+    render(await DocumentDetail({ id: ID, org: ORG.id, duplicate: false }));
+
+    expect(screen.getByText("Upload not finished")).toBeInTheDocument();
+    expect(screen.getByText("The file didn't finish uploading. Upload it again to continue.")).toBeInTheDocument();
   });
 
   it("shows a spend-capped document as paused with its sentence", async () => {

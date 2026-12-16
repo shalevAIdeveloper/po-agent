@@ -83,7 +83,7 @@ describe("StatusPoller", () => {
     await advance(GIVE_UP_MS);
 
     expect(refresh).toHaveBeenCalledTimes(calls);
-    expect(screen.getByText(/Still being read/)).toBeInTheDocument();
+    expect(screen.getByText(/Not finished yet\./)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Check again" })).toHaveAttribute("href", props.checkAgainHref);
   });
 

@@ -57,7 +57,7 @@ export async function DocumentsWorkspace({ org }: { org: string | string[] | und
               <li key={document.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-4">
                 <a
                   href={documentPath(orgId, document.id)}
-                  className="min-w-0 font-medium break-all text-primary underline-offset-4 hover:underline"
+                  className="rounded-sm min-w-0 font-medium break-all text-primary underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                 >
                   <bdi>{document.original_filename}</bdi>
                 </a>

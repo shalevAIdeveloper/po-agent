@@ -88,7 +88,8 @@ describe("ExtractionJson", () => {
 
   it("is a labelled, focusable region", () => {
     render(<ExtractionJson extraction={extraction()} />);
-    const pre = screen.getAllByLabelText("Extracted data").find((element) => element.tagName === "PRE");
+    const pre = screen.getByRole("region", { name: "Extracted data as JSON" });
+    expect(pre.tagName).toBe("PRE");
     expect(pre).toHaveAttribute("tabindex", "0");
   });
 
@@ -116,9 +117,10 @@ describe("ExtractionJson", () => {
     ["a failed extraction", { status: "failed" as const }],
     ["a running extraction", { status: "running" as const, parsed: null }],
     ["no parsed value", { parsed: null }],
-  ])("shows nothing for %s", (_name, overrides) => {
+  ])("says the data isn't available for %s", (_name, overrides) => {
     const { container } = render(<ExtractionJson extraction={extraction(overrides)} />);
-    expect(container).toBeEmptyDOMElement();
+    expect(container.querySelector("pre")).toBeNull();
+    expect(screen.getByText("The extracted data isn't available.")).toBeInTheDocument();
   });
 });
 

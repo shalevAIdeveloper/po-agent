@@ -54,6 +54,7 @@ export function UploadForm({ orgId }: { orgId: string }) {
   const router = useRouter();
   const inputId = useId();
   const hintId = useId();
+  const errorId = useId();
   const errorRef = useRef<HTMLParagraphElement>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<{ message: string; attempt: number } | null>(null);
@@ -103,6 +104,7 @@ export function UploadForm({ orgId }: { orgId: string }) {
   }
 
   return (
+    <>
     <form onSubmit={onSubmit} aria-busy={pending} className="flex flex-col gap-3" noValidate>
       <div className="flex flex-col gap-1">
         <label htmlFor={inputId} className="text-sm font-medium">
@@ -115,7 +117,9 @@ export function UploadForm({ orgId }: { orgId: string }) {
           accept={ACCEPT}
           required
           disabled={pending}
-          aria-describedby={hintId}
+          // `ux-ui` L-6: back on the input after a refusal, the reason is read with it.
+          aria-invalid={error ? true : undefined}
+          aria-describedby={error ? `${hintId} ${errorId}` : hintId}
           className="text-sm file:mr-3 file:rounded-md file:border file:bg-background file:px-2 file:py-1"
         />
         <p id={hintId} className="text-sm text-muted-foreground">
@@ -125,6 +129,7 @@ export function UploadForm({ orgId }: { orgId: string }) {
       {error ? (
         <p
           key={error.attempt}
+          id={errorId}
           ref={errorRef}
           role="alert"
           tabIndex={-1}
@@ -134,11 +139,15 @@ export function UploadForm({ orgId }: { orgId: string }) {
         </p>
       ) : null}
       <div>
-        <Button type="submit" disabled={pending}>
+        {/* aria-disabled, not disabled: focus stays on the button while it uploads
+            (`ux-ui` L-8); onSubmit ignores a second submit while pending. */}
+        <Button type="submit" aria-disabled={pending}>
           {pending ? "Uploading…" : "Upload"}
         </Button>
       </div>
-      <PendingStatus pending={pending} label="Uploading the file" />
     </form>
+    {/* Outside the aria-busy form, which can mute a live region inside it (`ux-ui` L-7). */}
+    <PendingStatus pending={pending} label="Uploading the file" />
+    </>
   );
 }

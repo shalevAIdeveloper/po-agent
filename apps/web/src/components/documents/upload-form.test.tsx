@@ -81,7 +81,8 @@ describe("UploadForm", () => {
     submit();
 
     const button = await screen.findByRole("button", { name: "Uploading…" });
-    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    expect(button).not.toBeDisabled();
     expect(button.closest("form")).toHaveAttribute("aria-busy", "true");
     expect(screen.getByText("Uploading the file")).toBeInTheDocument();
     await act(async () => finish(reply({ id: DOC, duplicate: false }, 201)));
@@ -107,7 +108,10 @@ describe("UploadForm", () => {
     await waitFor(() => expect(alert).toHaveFocus());
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(push).not.toHaveBeenCalled();
-    expect(screen.getByRole("button", { name: "Upload" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Upload" })).not.toHaveAttribute("aria-disabled", "true");
+    const input = screen.getByLabelText("Purchase order file");
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    expect(input).toHaveAccessibleDescription(expect.stringContaining(uploadMessage(code)));
   });
 
   it("refuses a file over 20 MiB before sending anything", async () => {

@@ -10,7 +10,7 @@ export default function DocumentPage({ params, searchParams }: PageProps<"/app/d
   return (
     <main className="mx-auto flex max-w-3xl flex-col gap-6 p-8">
       <nav aria-label="Breadcrumb" className="text-sm">
-        <a href="/app" className="text-primary underline-offset-4 hover:underline">
+        <a href="/app" className="rounded-sm text-primary underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
           Your organizations
         </a>
       </nav>
