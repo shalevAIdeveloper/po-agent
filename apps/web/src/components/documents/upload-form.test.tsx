@@ -103,7 +103,8 @@ describe("UploadForm", () => {
 
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent(uploadMessage(code));
-    expect(alert).toHaveFocus();
+    // Focus moves in an effect after the alert renders.
+    await waitFor(() => expect(alert).toHaveFocus());
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(push).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "Upload" })).toBeEnabled();

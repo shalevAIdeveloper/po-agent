@@ -35,9 +35,7 @@ def test_the_e2e_script_answers_with_the_cases_expected_output() -> None:
 
 def test_the_e2e_worker_uses_the_baseline_models() -> None:
     # Priced models, so the worker's settings check (exit 7) passes with the fake.
-    baseline = json.loads(
-        (E2E_CASE.parents[1] / "baseline.json").read_text(encoding="utf-8")
-    )
+    baseline = json.loads((E2E_CASE.parents[1] / "baseline.json").read_text(encoding="utf-8"))
     config = PLAYWRIGHT_CONFIG.read_text(encoding="utf-8")
     assert f'LLM_EXTRACTION_MODEL: "{baseline["models"]["extraction"]}"' in config
     assert f'LLM_MAPPING_MODEL: "{baseline["models"]["mapping"]}"' in config
