@@ -318,7 +318,7 @@ Not needed before the merge (16b): the `po_worker` password (the role doesn't ex
 6. `check_api_role --role po_worker` all PASS (§4b.3).
 7. Hosted checks with extraction off (§4c): `parses` / `documents` bucket rows and policies (SQL editor, read-only); `private` not exposed; `hosted_storage_check` (R9 cross-org, member refusals, M1-STORAGE-DRIFT resume, signed-upload lifetime = 7200 s; if not, revisit the 45-minute / 3-hour rules **before** the smoke).
 8. Checklist: worker `LLM_EXTRACTION_MODEL` / `LLM_MAPPING_MODEL` / `LLM_EFFORT` / `LLM_MAX_OUTPUT_TOKENS` equal `baseline.json` / `run.json` (read in the dashboard).
-9. 16b PR flips `EXTRACTION_ENABLED` to `"true"` → owner merges → plan → apply; worker logs `worker.started`, no `worker.config_missing` / `wrong_db_user` / `live_llm_refused`.
+9. 16b PR flips `EXTRACTION_ENABLED` to `"true"` → owner merges → plan → apply; worker logs `worker.started`, no `worker.config_missing` / `wrong_db_user` / `live_llm_refused`. Then wait until the storage check's "Smoke B" document is processed (one live call) before the smoke.
 10. `deployed_smoke` in "Smoke A": six types, each final within 120 s, schema valid (acceptance criterion 1); one manual browser upload through the deployed web (ADR 0018 path, R6).
-11. `hosted_storage_check` `parses` member refusals again (M1-PARSES-HOSTED); M1-PARSE-NET `railway ssh` snippet (no fork, no `/proc/<pid>/environ`, PID 1 Python).
+11. `hosted_storage_check --parses-document` on the storage check's "Smoke B" document, after a read-only check that its parse record exists (M1-PARSES-HOSTED; `supabase-project.md` §4c step 4); M1-PARSE-NET `railway ssh` snippet (no fork, no `/proc/<pid>/environ`, PID 1 Python).
 12. Evidence in `progress.md`; close M1-DEPLOY-VARS, M1-STORAGE-DRIFT, M1-PARSES-HOSTED, the M1-PARSE-NET smoke part, R9; **M1 closed** (OD2). Then M1-EXEC-ALLOW can use the observed parent.

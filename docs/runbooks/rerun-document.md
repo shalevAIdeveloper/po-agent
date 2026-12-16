@@ -2,7 +2,7 @@
 
 `private.admin_rerun_document` (ADR 0014; M3-RERUN, M1 part) puts a **failed** document back in the queue: a new extraction job, one audit row (`actor`, `reason`). No client role can call it, `service_role` included; it runs as its owner `postgres`. The tool `apps/api/tools/rerun_document.py` (M1 PR 16a) is the only supported way.
 
-**Who:** the owner only, in their own terminal (it needs the `postgres` connection string). Agents are denied the tool. **Where:** the dev project `po-agent-dev` (`ynscpsuhflxyklsfhdei`) or a local stack. The tool refuses any other hosted project, even with `--confirm-host`, before it parses the string or connects.
+**Who:** the owner only, in their own terminal (it needs the `postgres` connection string). Agents are denied the tool. **Where:** the dev project `po-agent-dev` (`ynscpsuhflxyklsfhdei`) or a local stack. The tool refuses any other hosted project, even with `--confirm-host`, before it connects. It parses the string once and strictly (plain ASCII, one user and one host, no option but `sslmode`) and connects with exactly the parts it checked.
 
 ## When
 - A document failed for a reason that may not repeat (e.g. `llm_timeout`, `llm_unavailable`, `llm_rate_limited`), and the user asks for it to be processed again.
@@ -31,6 +31,7 @@ A re-run makes a new extraction: **a live model call** (cost) unless the code is
 | `Refused by the database: actor or reason out of bounds` (P0400) | Shorten or fix `--actor` / `--reason` |
 | `…not deployed on this project (migrations not applied?)` | `migrate` hasn't applied M1's migrations there |
 | `Permission denied: use the project's postgres connection string` | A string for `po_api` or `po_worker` was pasted |
-| `Could not connect (<type>)` / `Database error (<type>)` | Only the error type is shown, never the host's or the string's details |
+| `must be plain ASCII` / `exactly one user and one host` / `no option except sslmode` | Not the string from the dashboard: paste it again (percent-encode special characters in the password) |
+| `Could not connect (<type>)` / `Database error (<type>)` / `unexpected failure (<type>)` | Only the error type is shown, never the host's or the string's details |
 
 Local stack (no `--confirm-host` / `--ca-file`): the `postgres` string from `supabase status`.

@@ -93,7 +93,7 @@ Migrations create `po_api` **without a password**, so it can't log in until you 
 4. **Never run `private.claim_job` by hand** on a hosted project (the tool doesn't either): it sweeps and claims real jobs.
 
 ## 4c. M1 hosted checks (PR 16b; tools from M1 PR 16a)
-**When:** 16b, in the order of `railway.md` §8.2 (steps 1–3 at §8.2 step 7, with extraction off; step 4 at §8.2 step 11, after the smoke). **Who:** the owner, in their own terminal. The tools are owner-only (agents are denied them); they never print a password, token or connection string, and refuse any hosted project except dev (`ynscpsuhflxyklsfhdei`).
+**When:** 16b, in the order of `railway.md` §8.2 (steps 1–3 at §8.2 step 7, with extraction off; step 4 at §8.2 step 11, after the smoke). **Who:** the owner, in their own terminal. Emails passed as arguments stay in PowerShell's history file (`(Get-PSReadLineOption).HistorySavePath`); no secret is ever an argument. The tools are owner-only (agents are denied them); they never print a password, token or connection string, and refuse any hosted project except dev (`ynscpsuhflxyklsfhdei`).
 
 1. **Bucket rows** (SQL editor, read-only; a SELECT changes nothing):
    ```sql
@@ -111,7 +111,11 @@ Migrations create `po_api` **without a password**, so it can't log in until you 
    - Pass: every line `PASS`, `Result: N/N passed`, exit 0. The lines cover: lifetime `exp - iat = 7200 s`; upload through the signed URL; own pending object reads back and can't be signed; cross-org writes refused both ways; the outsider can't read, sign, list or open a public URL; the API's resume confirms the upload (`received`, not 409 `upload_incomplete`); after that no member reads the object; the API answers 404 across orgs.
    - The document it makes stays in "Smoke B", queued. It is extracted (one live call) once extraction is on; `railway.md` §8.2 step 9 waits for it. A second run in the same org stops with "already has the check's file": that's expected, the check needs a fresh pending document (use another org, or skip the re-run).
    - A `FAIL` on the lifetime: stop before the smoke (the upload windows of ADR 0018 assume 2 h). Any other `FAIL`: stop and have it reviewed before extraction is turned on.
-4. **`parses` refusals** (M1-PARSES-HOSTED, after the smoke): pick one of the smoke's document ids (from its output) and run the same command with `--parses-document <id>` and without the pooler host / CA (no database step, no `po_api` prompt; both passwords are asked). Pass: every line `PASS` (read, sign, list, public URL refused for both members; a member's write refused by policy, not by the type filter).
+4. **`parses` refusals** (M1-PARSES-HOSTED, after extraction is on): use the document step 3 created in "Smoke B" (its id is on the `pending document registered` line; `railway.md` §8.2 step 9 waits until it is processed). The uploader in the command must be the member of that document's org, so it is the same command. First check that its parse record exists (SQL editor, read-only), otherwise every refusal would pass on a missing object:
+   ```sql
+   select count(*) from storage.objects where bucket_id = 'parses' and name = '<Smoke B org id>/<document id>/parse.v1.json';
+   ```
+   It must be `1`. (`0` with a `failed` document means the file was refused before parsing: pick another processed document of "Smoke B", e.g. upload one PDF there through the web.) Then run the step 3 command with `--parses-document <document id>` added and without `--confirm-host <pooler host>` / `--ca-file` (no database step, no `po_api` prompt; both passwords are asked). Pass: every line `PASS` (read, sign, list, public URL refused for both members; a member's write refused by policy, not by the type filter).
 
 ## 5. Auth settings (A14, D6)
 `supabase/config.toml` holds the Auth settings: sign-up off, confirmations on, minimum 12, `secure_password_change`, `otp_length = 8`, TOTP enabled, the invite / recovery / magic-link templates. **`supabase config push` only for a project that has a `[remotes.<env>]` block** (`sec` M4):

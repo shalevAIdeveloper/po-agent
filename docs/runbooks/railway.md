@@ -207,7 +207,7 @@ Not before the merge: the `po_worker` password (the role exists only after `migr
     uv run python -m tools.deployed_smoke --api-url https://<api-domain> --supabase-url https://ynscpsuhflxyklsfhdei.supabase.co --publishable-key <sb_publishable_…> --email <your email> --org <Smoke A org id> --confirm-host <api-domain> --confirm-host ynscpsuhflxyklsfhdei.supabase.co
     ```
     It asks for your password (hidden), prints the plan (six files, about 6–8 live calls, ≤ $0.50) and asks `y/N`. Pass: six lines, each final within 120 s with `schema: valid` (or `failed` with a known code, printed as WARN), exit 0. A duplicate means the org isn't fresh: use a new org. Then **one upload by hand** through the deployed web (the browser path of ADR 0018, which the script can't see): it must reach `extracted` or a known `failed`, not a 403.
-11. **After the smoke:** `supabase-project.md` §4c step 4 (the `parses` checks) on one of the smoke's documents, then the parse-sandbox check (M1-PARSE-NET):
+11. **After the smoke:** `supabase-project.md` §4c step 4 (the `parses` checks, on the storage check's "Smoke B" document), then the parse-sandbox check (M1-PARSE-NET):
     ```bash
     railway ssh --service worker --environment dev
     # inside: paste the whole block, nothing else (no env, printenv or set)
