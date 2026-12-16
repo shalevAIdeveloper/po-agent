@@ -125,6 +125,12 @@ Verified from the code and the workflows; what is not verified is marked.
 | P3 | In the built API image (`docker run`, uid 10001, local only): the M1-PARSE-NET snippet (fork refused under the child's `RLIMIT_NPROC` 0; a non-dumpable parent's `/proc/<pid>/environ` unreadable from a child; `/proc/1/comm`) prints the expected booleans and nothing else | Q-PR16a-10 | rework the snippet before it goes into the runbook |
 | P4 | Local storage-api: a signed upload token is a JWT with `exp`/`iat`; a TUS create answers `Upload-Expires` | §4 | lifetime check stays manual |
 
+### Probe results (T1, 2026-12-16, local stack after `supabase db reset`)
+- **P1** `cd .railway; pnpm test`: 17/17 green before any change (the new literals are T2's).
+- **P2 passed.** As `po_api` with `set_config('role','authenticated')` and the user's own token claims (filtered like `app/db.py` `RLS_CLAIMS`), `private.register_document` returned `awaiting_upload`, `duplicate=false`. The user then signed an upload (200, `{url, token}`), PUT the bytes through the signed URL (200), read the pending object back through `/object/authenticated` (200, same SHA-256), was refused a download signature (400 with `statusCode` 404), and `POST /documents` through the in-process API resumed and confirmed the same id (201 `received`). Q-PR16a-9's `po_api` path works; no `postgres` needed for the storage check.
+- **P4 partly.** The signed upload token is a JWT with `exp`/`iat` (claims `exp, iat, owner, scope, upsert, url`); locally `exp − iat` = **7200** (2 h). A TUS create without a matching pending path answered 403 with no `Upload-Expires`, so the TUS expiry stays a manual note (not scripted).
+- **P3 passed** in `po-agent-api:ci` with a stand-in worker as PID 1 (`python`, PPid 0) holding a canary variable. The snippet (below; in `railway.md` §8.2 by T10) forks a child that drops to `app` (uid 10001) when started as root, sets `RLIMIT_NPROC` 0 and prints booleans only. With the worker non-dumpable (`isolate._make_parent_undumpable()`): `child_reads_worker_environ=False child_fork_refused=True`, as `app` and as root. Control without the call: `child_reads_worker_environ=True` (the check isn't vacuous). The canary never appeared. Run it only **after** at least one parse on Railway (the worker turns non-dumpable before its first parse child). It emulates the child's `RLIMIT_NPROC`; it does not run the real parse child (no probe parser ships in the image, and 16a adds no production code).
+
 ## Files
 | File | Change |
 |---|---|
