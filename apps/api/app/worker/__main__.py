@@ -10,6 +10,10 @@ registered (exit 5; unreachable since PR 14), and only then the queue loop.
 PR 14 (plan Q-PR14-6): before any connection, every setting an enabled worker needs must
 be set (exit 7, `worker.config_missing` with the names only); the storage and LLM clients
 are then built once and shared by every job.
+
+PR 15 (owner decision OD-PR15-2): with APP_ENV=local, a real provider also needs an
+explicit ALLOW_LIVE_LLM=1, checked right after the settings (exit 8,
+`worker.live_llm_refused`), so a developer's worker never makes a live call by accident.
 """
 
 import asyncio
@@ -20,7 +24,7 @@ from types import FrameType
 import structlog
 from sqlalchemy.exc import DBAPIError
 
-from app.config import Settings, get_settings, missing_worker_settings
+from app.config import Settings, get_settings, live_llm_refused, missing_worker_settings
 from app.db import dispose_engine, get_engine
 from app.extraction.pipeline import pipeline_settings
 from app.llm.factory import create_llm_client
@@ -40,6 +44,7 @@ EXIT_WRONG_DB_USER = 4
 EXIT_NO_STEP = 5
 EXIT_DB_UNREACHABLE = 6
 EXIT_CONFIG_MISSING = 7
+EXIT_LIVE_LLM_REFUSED = 8
 
 
 def install_stop_handlers(stop: asyncio.Event) -> None:
@@ -101,6 +106,10 @@ async def _run_queue(settings: Settings, stop: asyncio.Event) -> None:
         # Names only, never a value; nothing is claimed or connected.
         log.error("worker.config_missing", missing=list(missing))
         raise SystemExit(EXIT_CONFIG_MISSING)
+    if live_llm_refused(settings):
+        # Before any connection or LLM client (OD-PR15-2): no claim, so no live call.
+        log.error("worker.live_llm_refused", needs="ALLOW_LIVE_LLM")
+        raise SystemExit(EXIT_LIVE_LLM_REFUSED)
     url = settings.database_url.get_secret_value() if settings.database_url else None
     if not url_user_is_worker(url):
         # A leftover po_api URL never logs in (Q-PR11-11). No user name, no URL.

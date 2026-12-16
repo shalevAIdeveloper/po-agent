@@ -428,6 +428,62 @@ def test_a_missing_worker_setting_exits_7_before_connecting(
     assert SECRET_VALUE not in stream.getvalue()
 
 
+def _real_provider(recorder: "_Recorder") -> None:
+    recorder.worker_settings.update(llm_provider="anthropic", llm_api_key=SecretStr("sk-ant-x"))
+
+
+def test_a_local_real_provider_exits_8_before_connecting(monkeypatch: pytest.MonkeyPatch) -> None:
+    # OD-PR15-2: no connection, no claim, no LLM client, so no live call.
+    monkeypatch.delenv("ALLOW_LIVE_LLM", raising=False)
+    recorder = _Recorder(monkeypatch)
+    _real_provider(recorder)
+    stream = _log_stream()
+
+    with pytest.raises(SystemExit) as exited:
+        recorder.entry.main()
+
+    assert exited.value.code == recorder.entry.EXIT_LIVE_LLM_REFUSED == 8
+    assert recorder.calls == ["scan", "settings", "logging", "exec", "dispose"]
+    events = _events(stream)
+    assert [(e["event"], e["needs"]) for e in events] == [
+        ("worker.live_llm_refused", "ALLOW_LIVE_LLM")
+    ]
+    assert "sk-ant-x" not in stream.getvalue()
+
+
+def test_allow_live_llm_lets_a_local_real_provider_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorder = _Recorder(monkeypatch)
+    _real_provider(recorder)
+    recorder.worker_settings["allow_live_llm"] = True
+
+    recorder.entry.main()
+
+    assert "run" in recorder.calls
+
+
+def test_the_fake_runs_locally_without_allow_live_llm(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ALLOW_LIVE_LLM", raising=False)
+    recorder = _Recorder(monkeypatch)
+
+    recorder.entry.main()
+
+    assert "run" in recorder.calls
+
+
+def test_a_disabled_worker_never_checks_the_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The kill switch wins: a disabled worker idles whatever the provider.
+    monkeypatch.delenv("ALLOW_LIVE_LLM", raising=False)
+    recorder = _Recorder(monkeypatch, enabled=False)
+    _real_provider(recorder)
+    monkeypatch.setattr(recorder.entry, "install_stop_handlers", lambda stop: stop.set())
+    stream = _log_stream()
+
+    recorder.entry.main()
+
+    assert recorder.calls == ["scan", "settings", "logging", "exec", "dispose"]
+    assert [e["event"] for e in _events(stream)] == ["worker.disabled", "worker.stopped"]
+
+
 def test_the_real_deps_leave_the_salt_unset_and_share_one_storage() -> None:
     from app.worker import __main__ as entry
 
