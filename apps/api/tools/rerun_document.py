@@ -40,7 +40,6 @@ from tools.set_api_role_password import describe_url_input, parse_admin_url
 
 # The only hosted project this tool may touch (Railway `dev`'s Supabase project).
 DEV_PROJECT_REF: Final = "ynscpsuhflxyklsfhdei"
-DEV_POOLER_USER: Final = f"postgres.{DEV_PROJECT_REF}"
 DEV_DIRECT_HOST: Final = f"db.{DEV_PROJECT_REF}.supabase.co"
 POOLER_DOMAIN: Final = ".pooler.supabase.com"
 CONNECT_TIMEOUT_SECONDS: Final = 15.0
@@ -98,12 +97,14 @@ class Preflight:
     org_id: UUID
 
 
-def is_dev_project(host: str, user: str) -> bool:
-    """The dev project through its pooler (`postgres.<ref>` @ `*.pooler.supabase.com`) or
-    its direct host (`postgres` @ `db.<ref>.supabase.co`). Nothing else that is hosted."""
+def is_dev_project(host: str, user: str, role: str = "postgres") -> bool:
+    """The dev project through its pooler (`<role>.<ref>` @ `*.pooler.supabase.com`) or
+    its direct host (`<role>` @ `db.<ref>.supabase.co`). Nothing else that is hosted.
+    `hosted_storage_check` uses it for `po_api`."""
+    pooler_user = f"{role}.{DEV_PROJECT_REF}"
     if host.endswith(POOLER_DOMAIN) and host.count(".") == 3:
-        return user == DEV_POOLER_USER
-    return host == DEV_DIRECT_HOST and user in ("postgres", DEV_POOLER_USER)
+        return user == pooler_user
+    return host == DEV_DIRECT_HOST and user in (role, pooler_user)
 
 
 def resolve_target(url: str, confirm_host: str | None, ca_file: str | None) -> Target:
