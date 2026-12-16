@@ -4,6 +4,7 @@ The `documents` bucket row, the `documents` table check, `register_document`,
 `confirm_upload` and the storage INSERT policy each repeat the six MIME types and the
 20971520-byte cap as literals. These tests read the migrations (unit) and the live bucket
 row (integration) and compare them with the Python constants, so the two can't drift.
+The `parses` bucket (M1 PR 14) is pinned the same way to `app/worker/storage.py`.
 """
 
 import re
@@ -15,6 +16,7 @@ import pytest
 
 from app.extraction.inputs.detect import DocumentKind
 from app.extraction.inputs.limits import ALLOWED_MIME_TYPES, MAX_FILE_BYTES, UPLOAD_MIME_BY_KIND
+from app.worker.storage import PARSE_BUCKET, PARSE_RECORD_MAX_BYTES, PARSE_RECORD_MIME
 from tests.integration_support import require_env
 
 MIGRATIONS = Path(__file__).resolve().parents[4] / "supabase" / "migrations"
@@ -100,3 +102,39 @@ async def test_live_documents_bucket_equals_the_constants() -> None:
     assert row["file_size_limit"] == MAX_FILE_BYTES
     assert sorted(row["allowed_mime_types"]) == sorted(ALLOWED_MIME_TYPES)
     assert len(row["allowed_mime_types"]) == len(ALLOWED_MIME_TYPES)
+
+
+# ===== the parses bucket (M1 PR 14, Q-PR14-2 (b); owner: private, with limits) =====
+_PARSES_ROW = re.compile(
+    r"insert into storage\.buckets \(id, name, public, file_size_limit, allowed_mime_types\)"
+    r"\s*values \('(\w+)', '(\w+)', (\w+), (\d+), array\[([^\]]*)\]\);"
+)
+
+
+def test_the_parses_migration_is_the_worker_constants_and_nothing_else() -> None:
+    sql = _migration("_parses_bucket.sql")
+    rows = _PARSES_ROW.findall(sql)
+
+    assert rows == [
+        (PARSE_BUCKET, PARSE_BUCKET, "false", str(PARSE_RECORD_MAX_BYTES), f"'{PARSE_RECORD_MIME}'")
+    ]
+    # One statement only: no policy, no grant, nothing else for this bucket.
+    assert sql.count(";") == 1
+    assert "policy" not in sql.lower() and "grant" not in sql.lower()
+
+
+@pytest.mark.integration
+async def test_live_parses_bucket_equals_the_constants() -> None:
+    conn = await asyncpg.connect(require_env("INTEGRATION_DATABASE_URL"))
+    try:
+        row = await conn.fetchrow(
+            "select public, file_size_limit, allowed_mime_types from storage.buckets where id = $1",
+            PARSE_BUCKET,
+        )
+    finally:
+        await conn.close()
+
+    assert row is not None, "bucket `parses` is missing"
+    assert row["public"] is False
+    assert row["file_size_limit"] == PARSE_RECORD_MAX_BYTES
+    assert list(row["allowed_mime_types"]) == [PARSE_RECORD_MIME]

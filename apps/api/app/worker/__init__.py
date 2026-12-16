@@ -11,7 +11,6 @@ from app.db import sqlstate
 from app.worker.errors import CLASSES, DB_UNAVAILABLE, INTERNAL_ERROR, JobError
 from app.worker.queue import (
     Claim,
-    ExtraFailedError,
     FencedError,
     claim,
     finish_with_code,
@@ -73,16 +72,12 @@ def make_queue_tick(
         if outcome is None:
             return True  # fenced: this run writes nothing more
         try:
-            try:
-                if outcome.code is None:
-                    await succeed(engine, claimed, extra=outcome.extra)
-                else:
-                    await finish_with_code(
-                        engine, claimed, outcome.code, rng=rng, extra=outcome.extra
-                    )
-            except ExtraFailedError:
-                # Rolled back; end the run final in a fresh fenced transaction (`sec` M-2).
-                await finish_with_code(engine, claimed, INTERNAL_ERROR, rng=rng)
+            # A failing hook is rolled back to its savepoint and the run ends
+            # `internal_error` in the same fenced transaction (plan D1).
+            if outcome.code is None:
+                await succeed(engine, claimed, extra=outcome.extra)
+            else:
+                await finish_with_code(engine, claimed, outcome.code, rng=rng, extra=outcome.extra)
         except FencedError:
             pass  # logged by the fence
         except Exception as error:

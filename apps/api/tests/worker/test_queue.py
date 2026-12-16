@@ -23,6 +23,7 @@ from app.logging import configure_logging
 from app.worker import make_queue_tick, queue
 from app.worker.db import _SET_ORG
 from app.worker.errors import ErrorClass, JobError, UnknownErrorCodeError
+from app.worker.hook import HookSession, HookSessionClosedError, hook_statement
 from app.worker.queue import Claim, FencedError
 from app.worker.steps import Outcome
 
@@ -45,9 +46,31 @@ class Row:
 class Result:
     rowcount: int = 1
     row: Any = None
+    scalar: Any = None
+    returns_rows: bool = False
 
     def first(self) -> Any:
         return self.row
+
+    def scalar_one(self) -> Any:
+        return self.scalar
+
+    def all(self) -> list[Any]:
+        return []
+
+
+@dataclass
+class FakeSavepoint:
+    conn: "FakeConn"
+    is_active: bool = True
+
+    async def rollback(self) -> None:
+        self.conn.log.append(("rollback_to", {}))
+        self.is_active = False
+
+    async def commit(self) -> None:
+        self.conn.log.append(("release", {}))
+        self.is_active = False
 
 
 @dataclass
@@ -57,15 +80,25 @@ class FakeConn:
     doc_rowcount: int = 1
     log: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     open: bool = True
+    xids: list[str] = field(default_factory=lambda: ["100"])
+    savepoints: list[FakeSavepoint] = field(default_factory=list)
 
     def in_transaction(self) -> bool:
         return self.open
+
+    async def begin_nested(self) -> FakeSavepoint:
+        self.log.append(("savepoint", {}))
+        self.savepoints.append(FakeSavepoint(self))
+        return self.savepoints[-1]
 
     async def execute(self, statement: TextClause, params: dict[str, Any] | None = None) -> Result:
         name = _name(statement)
         self.log.append((name, dict(params or {})))
         if statement is queue._FENCE:
             return Result(row=self.fence)
+        if statement is queue._XID:
+            # The first read is the hook's start; a later one may differ (a test's choice).
+            return Result(scalar=self.xids.pop(0) if len(self.xids) > 1 else self.xids[0])
         if name.startswith("_JOB_"):
             return Result(rowcount=self.job_rowcount)
         if name.startswith("_DOC_"):
@@ -230,15 +263,31 @@ async def test_a_job_update_that_changes_no_row_is_fenced_and_rolled_back() -> N
     assert engine.rolled_back == 1
 
 
-async def test_extra_runs_after_the_fence_and_before_the_job_update() -> None:
-    engine = _engine()
+_HOOK_SELECT = hook_statement("select 1")
 
-    async def extra(conn: Any) -> None:
-        await conn.execute(TextClause("select 1"))
+
+async def test_extra_runs_in_a_savepoint_after_the_fence_and_before_the_job_update() -> None:
+    engine = _engine()
+    seen: list[object] = []
+
+    async def extra(session: Any) -> None:
+        seen.append(session)
+        await session.execute(_HOOK_SELECT)
 
     await queue.succeed(engine, _claim(), extra=extra)  # type: ignore[arg-type]
 
-    assert engine.conn.names == ["set_org", "_FENCE", "extra", "_JOB_SUCCEEDED"]
+    assert engine.conn.names == [
+        "set_org",
+        "_FENCE",
+        "_XID",
+        "savepoint",
+        "extra",
+        "_XID",
+        "release",
+        "_JOB_SUCCEEDED",
+    ]
+    assert [type(s) for s in seen] == [HookSession]  # never the connection
+    assert engine.committed == 1
 
 
 async def test_start_needs_a_received_or_extracting_document() -> None:
@@ -276,9 +325,14 @@ async def test_transient_with_an_attempt_left_requeues_with_the_backoff() -> Non
     applied = await _finish(engine, "llm_unavailable", rng=_seeded(5))
 
     assert applied is ErrorClass.TRANSIENT
-    assert engine.conn.names == ["set_org", "_FENCE", "_JOB_REQUEUE_TRANSIENT"]
-    params = engine.conn.log[-1][1]
-    assert params["code"] == "llm_unavailable"
+    assert engine.conn.names == [
+        "set_org",
+        "_FENCE",
+        "_JOB_REQUEUE_TRANSIENT",
+        "_EXTRACTION_FAILED",
+    ]
+    params = engine.conn.log[2][1]
+    assert params["code"] == engine.conn.log[3][1]["code"] == "llm_unavailable"
     assert params["delay"] == pytest.approx(queue.backoff_seconds(2, _seeded(5)))
 
 
@@ -288,8 +342,14 @@ async def test_transient_at_the_last_attempt_is_final_with_that_code() -> None:
     applied = await _finish(engine, "llm_rate_limited")
 
     assert applied is ErrorClass.FINAL
-    assert engine.conn.names == ["set_org", "_FENCE", "_JOB_FAILED", "_DOC_FAILED"]
-    assert [p.get("code") for _, p in engine.conn.log[2:]] == ["llm_rate_limited"] * 2
+    assert engine.conn.names == [
+        "set_org",
+        "_FENCE",
+        "_JOB_FAILED",
+        "_DOC_FAILED",
+        "_EXTRACTION_FAILED",
+    ]
+    assert [p.get("code") for _, p in engine.conn.log[2:]] == ["llm_rate_limited"] * 3
 
 
 async def test_final_fails_the_job_and_the_document() -> None:
@@ -298,7 +358,13 @@ async def test_final_fails_the_job_and_the_document() -> None:
     applied = await _finish(engine, "source_mismatch")
 
     assert applied is ErrorClass.FINAL
-    assert engine.conn.names == ["set_org", "_FENCE", "_JOB_FAILED", "_DOC_FAILED"]
+    assert engine.conn.names == [
+        "set_org",
+        "_FENCE",
+        "_JOB_FAILED",
+        "_DOC_FAILED",
+        "_EXTRACTION_FAILED",
+    ]
 
 
 async def test_configuration_requeues_and_logs_the_code_only() -> None:
@@ -309,7 +375,12 @@ async def test_configuration_requeues_and_logs_the_code_only() -> None:
     applied = await _finish(engine, "llm_auth")
 
     assert applied is ErrorClass.CONFIGURATION
-    assert engine.conn.names == ["set_org", "_FENCE", "_JOB_REQUEUE_CONFIGURATION"]
+    assert engine.conn.names == [
+        "set_org",
+        "_FENCE",
+        "_JOB_REQUEUE_CONFIGURATION",
+        "_EXTRACTION_FAILED",
+    ]
     lines = [json.loads(line) for line in stream.getvalue().splitlines()]
     assert [(line["event"], line["code"]) for line in lines] == [
         ("worker.config_error", "llm_auth")
@@ -322,7 +393,13 @@ async def test_deferred_requeues_and_marks_the_document() -> None:
     applied = await _finish(engine, "spend_limit_reached")
 
     assert applied is ErrorClass.DEFERRED
-    assert engine.conn.names == ["set_org", "_FENCE", "_JOB_REQUEUE_DEFERRED", "_DOC_DEFERRED"]
+    assert engine.conn.names == [
+        "set_org",
+        "_FENCE",
+        "_JOB_REQUEUE_DEFERRED",
+        "_DOC_DEFERRED",
+        "_EXTRACTION_FAILED",
+    ]
     assert engine.conn.log[-1][1]["code"] == "spend_limit_reached"
 
 
@@ -333,7 +410,13 @@ async def test_at_the_requeue_cap_the_run_is_final(code: str) -> None:
     applied = await _finish(engine, code)
 
     assert applied is ErrorClass.FINAL
-    assert engine.conn.names == ["set_org", "_FENCE", "_JOB_FAILED", "_DOC_FAILED"]
+    assert engine.conn.names == [
+        "set_org",
+        "_FENCE",
+        "_JOB_FAILED",
+        "_DOC_FAILED",
+        "_EXTRACTION_FAILED",
+    ]
     assert {p.get("code") for _, p in engine.conn.log[2:]} == {"requeue_limit_reached"}
 
 
@@ -528,42 +611,107 @@ async def test_a_failed_final_write_is_logged_by_class_and_left_to_the_lease(
     assert "ACME" not in stream.getvalue()
 
 
-# ===== `sec` PR 12 M-2: the extra hook fails closed =====
+# ===== `sec` PR 12 M-2 + M1-EXTRA-COMMIT: the extra hook fails closed (plan D1) =====
 @pytest.mark.parametrize(
     "raised",
     [ValueError("ACME 123 Main St"), DBAPIError("insert", {}, Exception("ACME 123 Main St"))],
     ids=["bug", "db-error"],
 )
 @pytest.mark.parametrize("ending", ["succeed", "finish"])
-async def test_a_failing_extra_rolls_back_and_writes_no_job_update(
+async def test_a_failing_extra_rolls_back_alone_and_the_run_ends_internal_error(
     raised: BaseException, ending: str
 ) -> None:
     stream = io.StringIO()
     configure_logging(stream=stream)
     engine = _engine()
 
-    async def extra(_conn: Any) -> None:
+    async def extra(session: Any) -> None:
+        await session.execute(_HOOK_SELECT)
         raise raised
 
-    with pytest.raises(queue.ExtraFailedError) as error:
-        if ending == "succeed":
-            await queue.succeed(engine, _claim(), extra=extra)  # type: ignore[arg-type]
-        else:
-            await _finish(engine, "llm_refusal", extra=extra)
+    if ending == "succeed":
+        await queue.succeed(engine, _claim(), extra=extra)  # type: ignore[arg-type]
+    else:
+        assert await _finish(engine, "llm_refusal", extra=extra) is ErrorClass.FINAL
 
-    assert engine.conn.names == ["set_org", "_FENCE"]
-    assert (engine.committed, engine.rolled_back) == (0, 1)
-    assert str(error.value) == type(raised).__name__
+    # Same transaction, same fence: the savepoint is rolled back, then internal_error
+    # for the job, the document and the running extraction (lock order).
+    assert engine.conn.names == [
+        "set_org",
+        "_FENCE",
+        "_XID",
+        "savepoint",
+        "extra",
+        "rollback_to",
+        "_XID",
+        "_JOB_FAILED",
+        "_DOC_FAILED",
+        "_EXTRACTION_FAILED",
+    ]
+    codes = [params.get("code") for name, params in engine.conn.log if name.endswith("FAILED")]
+    assert codes == ["internal_error"] * 3
+    assert (engine.committed, engine.rolled_back) == (1, 0)
     assert "ACME" not in stream.getvalue()
-    assert "worker.extra_failed" in stream.getvalue()
+    lines = [json.loads(line) for line in stream.getvalue().splitlines()]
+    assert [(line["event"], line.get("error")) for line in lines] == [
+        ("worker.extra_failed", type(raised).__name__)
+    ]
+
+
+@pytest.mark.parametrize("bad", [TextClause("commit"), "commit", "end"], ids=repr)
+async def test_a_hook_can_run_only_hook_statements(bad: object) -> None:
+    engine = _engine()
+
+    async def extra(session: Any) -> None:
+        await session.execute(bad)
+
+    await queue.succeed(engine, _claim(), extra=extra)  # type: ignore[arg-type]
+
+    assert "extra" not in engine.conn.names  # nothing reached the connection
+    assert engine.conn.names[-3:] == ["_JOB_FAILED", "_DOC_FAILED", "_EXTRACTION_FAILED"]
+
+
+@pytest.mark.parametrize("attribute", ["commit", "rollback", "begin", "begin_nested", "close"])
+async def test_a_hook_session_has_no_transaction_control(attribute: str) -> None:
+    engine = _engine()
+
+    async def extra(session: Any) -> None:
+        await getattr(session, attribute)()
+
+    await queue.succeed(engine, _claim(), extra=extra)  # type: ignore[arg-type]
+
+    assert engine.conn.names[-3:] == ["_JOB_FAILED", "_DOC_FAILED", "_EXTRACTION_FAILED"]
+
+
+async def test_a_kept_session_is_dead_after_the_hook_returns() -> None:
+    engine = _engine()
+    kept: list[Any] = []
+
+    async def extra(session: Any) -> None:
+        kept.append(session)
+
+    await queue.succeed(engine, _claim(), extra=extra)  # type: ignore[arg-type]
+    before = list(engine.conn.names)
+
+    with pytest.raises(HookSessionClosedError):
+        await kept[0].execute(_HOOK_SELECT)
+    assert engine.conn.names == before
 
 
 @pytest.mark.parametrize("ending", ["succeed", "finish"])
-async def test_an_extra_that_ends_the_transaction_is_fenced(ending: str) -> None:
-    engine = _engine()
+@pytest.mark.parametrize("how", ["transaction-closed", "new-xid", "savepoint-gone"])
+async def test_a_transaction_that_ended_under_the_hook_is_fenced(ending: str, how: str) -> None:
+    # Backstop, detection only: a SQL COMMIT leaves in_transaction() True (probe P2), so the
+    # transaction id is what shows it.
+    stream = io.StringIO()
+    configure_logging(stream=stream)
+    engine = _engine(xids=["100", "101"] if how == "new-xid" else ["100"])
 
-    async def extra(conn: Any) -> None:
-        conn.open = False  # as after conn.commit(): the row lock and the org scope are gone
+    async def extra(_session: Any) -> None:
+        if how == "transaction-closed":
+            engine.conn.open = False
+        elif how == "savepoint-gone":
+            engine.conn.savepoints[-1].is_active = False
 
     with pytest.raises(FencedError):
         if ending == "succeed":
@@ -571,20 +719,75 @@ async def test_an_extra_that_ends_the_transaction_is_fenced(ending: str) -> None
         else:
             await _finish(engine, "llm_refusal", extra=extra)
 
-    assert engine.conn.names == ["set_org", "_FENCE"]
+    assert not any(
+        name.startswith(("_JOB_", "_DOC_", "_EXTRACTION_")) for name in engine.conn.names
+    )
+    assert "release" not in engine.conn.names
+    assert engine.rolled_back == 1
+    assert "worker.extra_ended_transaction" in stream.getvalue()
 
 
-async def test_a_failed_extra_ends_the_run_internal_error_in_a_new_transaction(
-    world: TickWorld,
+@pytest.mark.parametrize("ending", ["succeed", "finish"])
+async def test_a_fenced_error_from_the_hook_stops_the_run_without_internal_error(
+    ending: str,
 ) -> None:
-    world.succeed_error = queue.ExtraFailedError("ValueError")
+    # A hook that learns the run lost its job raises FencedError: the run stops and the
+    # transaction rolls back. It is never caught as a hook failure, which would write
+    # internal_error over a job this run no longer owns.
+    engine = _engine()
 
-    async def step(*_: Any) -> Outcome:
-        return Outcome()
+    async def extra(_session: Any) -> None:
+        raise FencedError
 
-    assert await _tick(step)() is True
-    assert [c[0] for c in world.calls] == ["claim", "start", "succeed", "finish"]
-    assert world.calls[-1] == ("finish", "internal_error")
+    with pytest.raises(FencedError):
+        if ending == "succeed":
+            await queue.succeed(engine, _claim(), extra=extra)  # type: ignore[arg-type]
+        else:
+            await _finish(engine, "llm_refusal", extra=extra)
+
+    assert not any(
+        name.startswith(("_JOB_", "_DOC_", "_EXTRACTION_")) for name in engine.conn.names
+    )
+    assert "release" not in engine.conn.names
+    assert (engine.committed, engine.rolled_back) == (0, 1)
+
+
+# ===== Q-PR14-5: a run that doesn't succeed fails its running extraction =====
+@pytest.mark.parametrize(
+    ("code", "attempts", "requeues", "applied", "doc"),
+    [
+        ("source_missing", 1, 0, "source_missing", "_DOC_FAILED"),
+        ("db_unavailable", 1, 0, "db_unavailable", None),
+        ("db_unavailable", 3, 0, "db_unavailable", "_DOC_FAILED"),
+        ("llm_config", 1, 0, "llm_config", None),
+        ("llm_config", 1, 20, "requeue_limit_reached", "_DOC_FAILED"),
+        ("spend_limit_reached", 1, 0, "spend_limit_reached", "_DOC_DEFERRED"),
+    ],
+)
+async def test_every_non_success_end_fails_the_running_extraction_last(
+    code: str, attempts: int, requeues: int, applied: str, doc: str | None
+) -> None:
+    engine = _engine(fence=Row(attempts=attempts, requeues=requeues))
+    claim = _claim()
+
+    await queue.finish_with_code(engine, claim, code, rng=_seeded(1))  # type: ignore[arg-type]
+
+    name, params = engine.conn.log[-1]
+    assert name == "_EXTRACTION_FAILED"
+    assert params == {"org": claim.org_id, "job": claim.job_id, "code": applied}
+    assert [n for n in engine.conn.names if n.startswith("_DOC_")] == ([doc] if doc else [])
+
+
+def test_the_extraction_fail_is_scoped_to_this_jobs_running_row() -> None:
+    sql = queue._EXTRACTION_FAILED.text
+    assert sql.startswith("update public.extractions e set status = 'failed', error_code = :code,")
+    assert sql.endswith(" where e.org_id = :org and e.job_id = :job and e.status = 'running'")
+
+
+async def test_success_never_touches_the_extraction_from_the_queue() -> None:
+    engine = _engine()
+    await queue.succeed(engine, _claim())  # type: ignore[arg-type]
+    assert "_EXTRACTION_FAILED" not in engine.conn.names
 
 
 async def test_an_unexpected_error_at_the_final_write_is_logged_by_class(

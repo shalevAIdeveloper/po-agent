@@ -448,3 +448,82 @@ def test_worker_starts_without_api_settings(monkeypatch: pytest.MonkeyPatch) -> 
     assert settings.supabase_publishable_key is None
     assert settings.extraction_daily_limit_per_org is None
     assert not hasattr(worker_entry, "require_api_settings")
+
+
+# ===== M1 PR 14: the worker's settings (Q-PR14-6, Q-PR14-9, D2) =====
+SB_SECRET_SHAPE = "sb_" + "secret_" + "config-canary-Zq9"
+
+
+def _worker(**overrides: object) -> Settings:
+    from decimal import Decimal
+
+    values: dict[str, object] = {
+        "extraction_daily_cost_limit_usd": Decimal("5"),
+        "supabase_url": "http://127.0.0.1:54321",
+        "supabase_secret_key": SB_SECRET_SHAPE,
+        "llm_api_key": "k",
+        "llm_extraction_model": "claude-sonnet-5-5",
+        "llm_mapping_model": "claude-haiku-5-5",
+    }
+    values.update(overrides)
+    return Settings(_env_file=None, **values)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("value", ["0.000001", "5", "50"])
+def test_the_cost_limit_accepts_its_range(value: str) -> None:
+    from decimal import Decimal
+
+    assert _worker(extraction_daily_cost_limit_usd=value).extraction_daily_cost_limit_usd == (
+        Decimal(value)
+    )
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "50.000001", "500", "nan", "abc"])
+def test_the_cost_limit_refuses_outside_its_range(value: str) -> None:
+    with pytest.raises(ValidationError):
+        _worker(extraction_daily_cost_limit_usd=value)
+
+
+@pytest.mark.parametrize("value", ["sb_publishable_x", "eyJabc.def.ghi", "sb_secret_!!bad", "x y"])
+def test_the_secret_key_must_be_an_sb_secret_key_and_is_never_echoed(value: str) -> None:
+    with pytest.raises(ValidationError) as info:
+        _worker(supabase_secret_key=value)
+    assert value not in str(info.value)
+
+
+def test_a_complete_worker_configuration_misses_nothing() -> None:
+    from app.config import missing_worker_settings
+
+    assert missing_worker_settings(_worker()) == ()
+    assert SB_SECRET_SHAPE not in repr(_worker())
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({"extraction_daily_cost_limit_usd": None}, ("EXTRACTION_DAILY_COST_LIMIT_USD",)),
+        ({"supabase_url": None}, ("SUPABASE_URL",)),
+        ({"supabase_secret_key": None}, ("SUPABASE_SECRET_KEY",)),
+        ({"llm_api_key": None}, ("LLM_API_KEY",)),
+        ({"llm_api_key": "  "}, ("LLM_API_KEY",)),
+        ({"llm_extraction_model": None}, ("LLM_EXTRACTION_MODEL",)),
+        ({"llm_mapping_model": None}, ("LLM_MAPPING_MODEL",)),
+        ({"llm_mapping_model": "claude-unpriced-9"}, ("LLM_MAPPING_MODEL (no price)",)),
+        (
+            {"supabase_secret_key": None, "extraction_daily_cost_limit_usd": None},
+            ("EXTRACTION_DAILY_COST_LIMIT_USD", "SUPABASE_SECRET_KEY"),
+        ),
+    ],
+)
+def test_each_missing_worker_setting_is_named(
+    overrides: dict[str, object], expected: tuple[str, ...]
+) -> None:
+    from app.config import missing_worker_settings
+
+    assert missing_worker_settings(_worker(**overrides)) == expected
+
+
+def test_the_fake_provider_needs_no_key() -> None:
+    from app.config import missing_worker_settings
+
+    assert missing_worker_settings(_worker(llm_provider="fake", llm_api_key=None)) == ()

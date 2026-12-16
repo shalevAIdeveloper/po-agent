@@ -1,7 +1,9 @@
 """The sentence a user sees for each input error code (owner, 2026-11-16).
 
 Fixed text per code: a message never carries anything from the file (no name, no value).
-PR 13 returns it with the 415/422 response and PR 15 shows it.
+The API returns only the code with a 415/422 upload response (PR 13); a document's stored
+code gets its sentence through `app/messages.py` as `error_message` (M1 PR 14), and PR 15
+shows it.
 """
 
 from types import MappingProxyType

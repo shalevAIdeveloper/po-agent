@@ -37,7 +37,10 @@ REQUEUE_LIMIT_REACHED: Final = "requeue_limit_reached"
 SPEND_LIMIT_REACHED: Final = "spend_limit_reached"
 
 _TRANSIENT: Final = frozenset({*TRANSIENT_CODES, DB_UNAVAILABLE, "storage_unavailable"})
-_CONFIGURATION: Final = frozenset({"llm_auth", "llm_config"})
+# storage_auth (Q-PR14-13): the worker's secret key was refused (401/403): a key problem,
+# never the user's file, so the document is never failed for it.
+STORAGE_AUTH: Final = "storage_auth"
+_CONFIGURATION: Final = frozenset({"llm_auth", "llm_config", STORAGE_AUTH})
 _DEFERRED: Final = frozenset({SPEND_LIMIT_REACHED})
 _FINAL: Final = frozenset(
     {

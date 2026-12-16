@@ -11,6 +11,9 @@ worker and the API refuse to start when the environment has:
     (legacy keys). The payload is only decoded, never verified; what doesn't parse is
     ignored.
 
+The API refuses under APP_ENV=dev too (M1 PR 14 plan D2a, owner 2026-12-15): only the
+worker holds the secret key, on dev only, and the API never reaches the `parses` bucket.
+
 Every value in the environment is scanned, not only Settings fields (`extra="ignore"`).
 Runs before Settings and before logging is configured with anything. The error and the
 log line name the variables, never a value; nothing is chained to the exception.
@@ -22,6 +25,7 @@ import itertools
 import json
 import re
 from collections.abc import Mapping
+from typing import Final
 
 import structlog
 
@@ -38,6 +42,11 @@ ADMIN_ROLES = frozenset({"service_role", "supabase_admin"})
 # A Supabase key's payload is a few hundred characters; anything far larger isn't one.
 MAX_JWT_PAYLOAD_CHARS = 16_384
 
+# Where each process refuses an admin key: the worker on prod only (P4: it holds the secret
+# key on dev), the API everywhere but local (D2a).
+WORKER_REFUSES_IN: Final = frozenset({AppEnv.PROD})
+API_REFUSES_IN: Final = frozenset({AppEnv.DEV, AppEnv.PROD})
+
 # JWT parts are base64url; anything else (space, `?`, `&`, `=`, `:`, `/`, quotes) separates.
 _NOT_TOKEN = re.compile(r"[^A-Za-z0-9_\-.]+")
 
@@ -45,10 +54,11 @@ _NOT_TOKEN = re.compile(r"[^A-Za-z0-9_\-.]+")
 class StartupRefusedError(RuntimeError):
     """Startup refused; carries variable names only, never a value."""
 
-    def __init__(self, variables: tuple[str, ...]) -> None:
+    def __init__(self, variables: tuple[str, ...], app_env: AppEnv = AppEnv.PROD) -> None:
         self.variables = variables
         super().__init__(
-            f"{', '.join(variables)}: an admin Supabase key is not allowed with APP_ENV=prod"
+            f"{', '.join(variables)}: an admin Supabase key is not allowed"
+            f" with APP_ENV={app_env.value}"
         )
 
 
@@ -100,25 +110,32 @@ def _is_admin_secret(name: str, value: str) -> bool:
     return _has_admin_jwt(value)
 
 
-def refuse_admin_secrets(environ: Mapping[str, str], app_env: AppEnv) -> None:
-    """Raises StartupRefusedError under PROD if any variable carries an admin key; else no-op."""
-    if app_env is not AppEnv.PROD:
+def refuse_admin_secrets(
+    environ: Mapping[str, str],
+    app_env: AppEnv,
+    *,
+    refuse_in: frozenset[AppEnv] = WORKER_REFUSES_IN,
+) -> None:
+    """Raises StartupRefusedError in `refuse_in` if any variable carries an admin key."""
+    if app_env not in refuse_in:
         return
     offending = tuple(
         sorted(name for name, value in environ.items() if _is_admin_secret(name, value))
     )
     if offending:
-        raise StartupRefusedError(offending)
+        raise StartupRefusedError(offending, app_env)
 
 
-def enforce_no_admin_secrets(environ: Mapping[str, str]) -> None:
+def enforce_no_admin_secrets(
+    environ: Mapping[str, str], *, refuse_in: frozenset[AppEnv] = WORKER_REFUSES_IN
+) -> None:
     """The startup call: scan, and on a refusal log `startup.refused` (names only), re-raise.
 
     Logging is configured here (defaults) only if nothing configured it yet, so the line
     goes out as JSON even though Settings never loaded.
     """
     try:
-        refuse_admin_secrets(environ, app_env_from_environ(environ))
+        refuse_admin_secrets(environ, app_env_from_environ(environ), refuse_in=refuse_in)
     except StartupRefusedError as refused:
         if not structlog.is_configured():
             configure_logging()

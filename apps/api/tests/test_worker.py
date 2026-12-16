@@ -4,6 +4,7 @@ import json
 import os
 import re
 from collections.abc import Mapping
+from decimal import Decimal
 
 import pytest
 from pydantic import SecretStr
@@ -116,6 +117,17 @@ async def test_stop_interrupts_poll_wait() -> None:
     assert ticks == 1
 
 
+SECRET_VALUE = "sb_secret_" + "workertestvalue0123456789"
+WORKER_SETTINGS: dict[str, object] = {
+    "extraction_daily_cost_limit_usd": Decimal(5),
+    "supabase_url": "http://127.0.0.1:54321",
+    "supabase_secret_key": SecretStr(SECRET_VALUE),
+    "llm_provider": "fake",
+    "llm_extraction_model": "claude-sonnet-5-5",
+    "llm_mapping_model": "claude-sonnet-5-5",
+}
+
+
 # ===== entry point: the P4 scan, then the exec check, then the loop (plan D5, D6) =====
 class _Recorder:
     def __init__(self, monkeypatch: pytest.MonkeyPatch, *, enabled: bool = True) -> None:
@@ -127,9 +139,12 @@ class _Recorder:
         self.url = "postgresql://po_worker:pw@127.0.0.1:54322/postgres"
         self.session_is_worker = True
         self.login_error: BaseException | None = None
+        self.worker_settings: dict[str, object] = dict(WORKER_SETTINGS)
         monkeypatch.setattr(entry, "get_engine", self._engine)
         monkeypatch.setattr(entry, "db_user_is_worker", self._db_user)
-        monkeypatch.setattr(entry, "STEPS", {"extract_document": self._step})
+        monkeypatch.setattr(entry, "STEPS", {"extract_document": self._factory})
+        monkeypatch.setattr(entry, "_storage", self._storage)
+        monkeypatch.setattr(entry, "_deps", self._deps)
         monkeypatch.setattr(entry, "make_queue_tick", self._make_tick)
         monkeypatch.setattr(entry, "enforce_no_admin_secrets", self._scan)
         monkeypatch.setattr(entry, "get_settings", self._settings)
@@ -150,6 +165,7 @@ class _Recorder:
             app_env=AppEnv.LOCAL,
             extraction_enabled=self.enabled,
             database_url=SecretStr(self.url),
+            **self.worker_settings,
         )
 
     def _engine(self) -> object:
@@ -165,10 +181,30 @@ class _Recorder:
     async def _step(self, _engine: object, _claim: object) -> object:
         raise AssertionError("no step runs in these tests")
 
+    def _factory(self, deps: object) -> object:
+        assert deps == "deps"
+        self.calls.append("step")
+        return self._step
+
+    def _storage(self, _settings: Settings) -> object:
+        self.calls.append("storage")
+        recorder = self
+
+        class _Storage:
+            async def aclose(self) -> None:
+                recorder.calls.append("storage_closed")
+
+        return _Storage()
+
+    def _deps(self, _settings: Settings, _storage: object) -> object:
+        self.calls.append("deps")
+        return "deps"
+
     def _make_tick(self, _engine: object, worker: str, lease: int, steps: object) -> object:
         self.calls.append("tick")
         assert re.fullmatch(r"[a-z0-9-]{1,64}", worker)
         assert lease == 1500
+        assert steps == {"extract_document": self._step}
         return lambda: None
 
     async def _run(self, _stop: asyncio.Event, *, tick: object, poll_interval: float) -> int:
@@ -191,8 +227,12 @@ def test_main_scans_first_then_checks_exec_then_runs(monkeypatch: pytest.MonkeyP
         "exec",
         "engine",
         "identity",
+        "storage",
+        "deps",
+        "step",
         "tick",
         "run",
+        "storage_closed",
         "dispose",
     ]
 
@@ -355,10 +395,51 @@ def test_no_registered_step_exits_5_before_any_claim(monkeypatch: pytest.MonkeyP
     assert [e["event"] for e in _events(stream)] == ["worker.no_step"]
 
 
-def test_no_step_is_registered_until_pr_14() -> None:
+def test_extract_document_is_registered() -> None:
     from app.worker.steps import STEPS
+    from app.worker.steps.extract_document import make_extract_step
 
-    assert dict(STEPS) == {}
+    assert dict(STEPS) == {"extract_document": make_extract_step}
+
+
+@pytest.mark.parametrize(
+    ("unset", "name"),
+    [
+        ("extraction_daily_cost_limit_usd", "EXTRACTION_DAILY_COST_LIMIT_USD"),
+        ("supabase_url", "SUPABASE_URL"),
+        ("supabase_secret_key", "SUPABASE_SECRET_KEY"),
+        ("llm_extraction_model", "LLM_EXTRACTION_MODEL"),
+    ],
+)
+def test_a_missing_worker_setting_exits_7_before_connecting(
+    monkeypatch: pytest.MonkeyPatch, unset: str, name: str
+) -> None:
+    recorder = _Recorder(monkeypatch)
+    recorder.worker_settings[unset] = None
+    stream = _log_stream()
+
+    with pytest.raises(SystemExit) as exited:
+        recorder.entry.main()
+
+    assert exited.value.code == recorder.entry.EXIT_CONFIG_MISSING == 7
+    assert recorder.calls == ["scan", "settings", "logging", "exec", "dispose"]
+    events = _events(stream)
+    assert [(e["event"], e["missing"]) for e in events] == [("worker.config_missing", [name])]
+    assert SECRET_VALUE not in stream.getvalue()
+
+
+def test_the_real_deps_leave_the_salt_unset_and_share_one_storage() -> None:
+    from app.worker import __main__ as entry
+
+    settings = Settings(_env_file=None, app_env=AppEnv.LOCAL, **WORKER_SETTINGS)
+    storage = entry._storage(settings)
+    deps = entry._deps(settings, storage)
+
+    assert deps.storage is storage
+    assert deps.pipeline.document_salt is None
+    assert deps.limit_usd == Decimal(5)
+    assert deps.max_retries == settings.llm_max_retries
+    assert SECRET_VALUE not in repr(storage) + repr(deps)
 
 
 def test_a_failed_login_exits_6_with_the_class_name_only(
@@ -380,3 +461,31 @@ def test_a_failed_login_exits_6_with_the_class_name_only(
     ]
     out, err = capsys.readouterr()
     assert "canaryref" not in stream.getvalue() + out + err
+
+
+async def test_a_parse_in_a_thread_keeps_the_loop_and_stop_responsive() -> None:
+    # Plan P4: the step parses with asyncio.to_thread; a SIGTERM (stop) during it must be
+    # seen, and the loop must keep running meanwhile (leases, heartbeats, signals).
+    import time
+
+    stop = asyncio.Event()
+    beats: list[float] = []
+
+    async def heartbeat() -> None:
+        while not stop.is_set():
+            beats.append(time.monotonic())
+            await asyncio.sleep(0.02)
+
+    async def tick() -> bool:
+        asyncio.get_running_loop().call_later(0.05, stop.set)
+        await asyncio.to_thread(time.sleep, 0.4)  # stands in for parse_isolated
+        return True
+
+    beat = asyncio.create_task(heartbeat())
+    started = time.monotonic()
+    ticks = await asyncio.wait_for(run_worker(stop, tick=tick, poll_interval=60), timeout=3)
+    await beat
+
+    assert ticks == 1  # the running tick finished; no new one started after stop
+    assert time.monotonic() - started < 2
+    assert len([b for b in beats if b - started < 0.4]) >= 2  # ran during the parse

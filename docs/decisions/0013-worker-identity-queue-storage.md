@@ -257,6 +257,38 @@ Plan `docs/plans/m1-pr13.md`, approved with Q-PR13-1…14 and the owner's R2 con
 - **Storage client (`app/storage.py`).** The caller's JWT and `SUPABASE_PUBLISHABLE_KEY`, `x-upsert: false`, `trust_env=False`, no redirects, 60 s / 5 s connect. The real status comes from a 400 body's `statusCode` (a string in v1.72.1); "already exists" is `error: "Duplicate"`; an expired JWT is 403. The body is read at most 4 KiB, parsed and dropped: never logged or raised. Upload: 429 / 5xx → 503 `storage_unavailable` (Retry-After 5), 413 → 413, anything else → 500. Read-back: 403 / 404 → 409 `upload_incomplete`; it hashes at most `MAX_FILE_BYTES + 1` bytes.
 - **Storage unconfigured** (only possible locally) is 500 `internal_error`, not D4's 503 (owner 2026-12-15).
 
+### PR 14 as built (2026-12-15)
+Plan `docs/plans/m1-pr14.md`, approved with Q-PR14-1…14, the owner's condition on `parses` and D2a; probes P1–P4 (P5 is the integration cleanup). Where this section differs from the text above, this section wins.
+- **The `extra` hook gets a `HookSession`, not the connection (closes M1-EXTRA-COMMIT; `app/worker/hook.py`).**
+  - Probe P2 confirmed the hazard: a SQL `COMMIT` / `END` inside a savepoint commits the outer transaction, and `AsyncConnection.in_transaction()` still returns True afterwards, so PR 12's after-the-fact check could miss it.
+  - The session has one method, `execute`, and accepts only a `HookStatement`. The only way to build one is `hook_statement()`, at import time. After `sec` PR 14 M-1 it is an **allowlist**: the SQL must be `update public.documents` / `update public.extractions` or a `select`; it may not contain `;`, `--`, `/*`, `"`, `$` or `\`; words that insert, delete, lock, return rows, use a CTE or reach the session (`insert`, `delete`, `with`, `returning`, `into`, `for update|share`, `notify`, `set role`, …) are refused; the only `pg_*` names allowed are `pg_catalog.now` and `pg_catalog.bool_or`, and the only functions are `now`, `bool_or`, `sum`, `count`, `max`, `min`, `coalesce` and `cast`. So no transaction control, no second statement and no session change (`pg_settings`, `U&"set\005fconfig"`, `lo_*`, `pg_sleep`) can reach the DB. The session is dead once the hook returns.
+  - `_run_extra` runs the hook inside a savepoint (`begin_nested`). It reads the session state before and after: the xid, `po.worker_org_id` and `current_user = session_user` (`worker/db.py` `SESSION_STATE`). The backstop: a changed state, a closed transaction or an inactive savepoint is `FencedError`, and the rollback drops any scope change (tested on the real DB with a session-level and a transaction-local `set_config` reached past the session; no pooled connection keeps the other org).
+  - A hook that raises is rolled back to its savepoint, and **the run ends `internal_error` in the same fenced transaction**. This intentionally replaces PR 12's fresh-transaction path. Any non-success end also fails the run's `running` extraction there (D5, Q-PR14-5).
+  - Tested on the real DB (`tests/worker/test_extra_hook_integration.py`): 16 commit / rollback / error variants × (succeed, finish), with a control, a kept session, a real `23514`, the hazard pinned, and a backstop bypass. Every `HookStatement` in `app/` is re-validated by a test, and the schema-qualified SQL test treats `hook_statement` like `text`.
+- **Bucket `parses` (Q-PR14-2 (b), owner's condition).**
+  - Migration `20261215132030_parses_bucket.sql` adds one row: private, `file_size_limit` 20971520, `allowed_mime_types` `['application/json']`, and **no policy on `storage.objects`**. So no member, publishable key, `po_api` or `authenticated` role can read, sign, list, write, update or delete in it.
+  - pgTAP 19 (33 checks, including a positive control on `documents`).
+  - Integration: an org admin's own JWT gets nothing from download, sign, list or the public URL, with a valid-JWT control.
+  - Retention: Follow-up M1-PARSES-RETENTION, before the pilot.
+- **The API never holds the secret key (D2a).**
+  - `enforce_no_admin_secrets` takes `refuse_in`. The worker refuses the key under `prod` (as before). The API refuses it under `dev` and `prod`, i.e. everywhere but local, where the shared `.env` may hold it for the worker.
+  - An AST test checks two things. `app/api`, `app/services` and `app/storage.py` never import `app.worker`, never read `supabase_secret_key` and never name `parses`. Only `config.py`, `worker/storage.py` and `worker/__main__.py` (which passes the key to `WorkerStorage.create` once) read the attribute.
+- **Worker storage client (`app/worker/storage.py`, D2).**
+  - Headers: `apikey` + `Authorization: Bearer` with the secret key. `trust_env=False`, no redirects, 60 s / 5 s connect, never `repr`ed.
+  - Paths are built from ids only. The original's path must equal `documents.storage_path`, else `internal_error`.
+  - The download is streamed and capped at `MAX_FILE_BYTES + 1`. An oversize body or another SHA-256 is `source_mismatch`, checked before anything is parsed.
+  - Real status from a 400's `statusCode`:
+    - 429 / 5xx → `storage_unavailable` (transient);
+    - **401 / 403 → `storage_auth`**, a new **configuration** code (Q-PR14-13: a key problem never fails a user's document);
+    - other 4xx → `source_missing` on the download, `internal_error` on the parse record;
+    - a 404 on the parse record read means "no record".
+  - Bodies are read at most 4 KiB and never logged (`worker.storage_error` carries op and status only). The helpers are shared with `app/storage.py` through `app/storage_errors.py`.
+- **Entry point.**
+  - With `EXTRACTION_ENABLED=true`, a missing or invalid `EXTRACTION_DAILY_COST_LIMIT_USD`, `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, LLM key or model id, or an unpriced model, exits **7** (`worker.config_missing`, names only) before any connection (Q-PR14-6).
+  - The storage and LLM clients are built once and shared by every job. `STEPS` maps `extract_document` to a factory that takes them.
+  - The parse runs through `asyncio.to_thread`. The loop keeps running and a stop is honoured when the tick ends (P4, tested).
+  - Still one job at a time, so at most one parse child per process (M1-PARSE-LOAD).
+
 ## Consequences
 - A **forgotten** filter in worker SQL reads or writes nothing. The worker still can't touch orgs, memberships or admin tables. Only `private.claim_job` crosses orgs, and it returns ids and the token only.
 - A **compromised** worker is cross-tenant within its grants, and on dev it holds the secret key (P4). That's the reason for the pilot gates.

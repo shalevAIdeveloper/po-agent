@@ -261,6 +261,50 @@ Plan `docs/plans/m1-pr13.md`. Where this section differs from the text above, th
 - **Logging.** Ids, status, codes, sizes, SQLSTATE, the storage status. Never the filename, the bytes, their SHA-256, the storage body or the JWT (canary tests, unit and integration).
 - **Open:** re-uploading the real file after `upload_mismatch` is impossible today (Follow-up M1-REUPLOAD-AFTER-MISMATCH).
 
+### PR 14 as built (2026-12-15)
+Plan `docs/plans/m1-pr14.md`. Where this section differs from the text above, this section wins.
+- **Order of a run** (`app/worker/steps/extract_document.py`):
+  1. read the document; if a `succeeded` extraction exists, only mark the document `extracted` (idempotency);
+  2. download and prove the original;
+  3. parse in the child (an input code is final, with no extraction);
+  4. keep or write `parse.v1.json`;
+  5. extract through the persisting client.
+
+  The salt is drawn by `extract_po` only after the parse (M1-SALT-WORKER). A fixed salt is refused when the step is built, and `app/worker` never imports `evals` (AST test).
+- **`parse.v1`** (`app/extraction/parse_record.py`):
+  - canonical JSON (sorted keys, UTF-8) of `schema`, `sha256`, `kind`, `page_count`, `text`, `table` (visible cells with sheet row numbers and column letters), `claimed_from`, `claimed_date` and `warnings`;
+  - no images and nothing from the model.
+  - **Kept** only when the stored bytes equal the new record (canonical JSON, so this is exact; no write: the same object version, tested). **Overwritten** with `x-upsert: true` when it is absent, unreadable or different, including a record of the same file from an older parser (`sec` PR 14 L-4).
+- **`documents.page_count`** is set for `pdf`, `png` and `jpeg` only; null for `eml`, `csv` and `xlsx` (Q-PR14-11). It is set with the extraction row.
+- **The persisting client** (`app/worker/calls.py`, D4).
+  - **Before each call**, in one fenced transaction:
+    - stop if the job is no longer ours (nothing is sent);
+    - refuse a third call of a purpose (`internal_error`);
+    - refuse when `spent + reserve > EXTRACTION_DAILY_COST_LIMIT_USD`. That is `spend_limit_reached`, deferred. Equality passes.
+    - on the first call only, insert the extraction and set `page_count` (Q-PR14-4).
+
+    Then commit, and call with no connection checked out (criterion 10, asserted on the real pool).
+  - **After the call** (or its `LLMError`), its own transaction writes the `llm_calls` row, with `fenced = true` if the run lost its job meanwhile; the run then stops. Any other end after sending (a cancellation, a bug while reading the answer) writes a `transport_error` / `internal_error` row with cost null, shielded from cancellation, so the whole reserve is charged; a row that can't be written logs `worker.call_row_lost` (job id, class name) and the error is raised (`sec` PR 14 L-1).
+  - **`reserve_usd` is the whole call's reserve**, every SDK attempt included: `reserve(request) × (1 + LLM_MAX_RETRIES)` (Q-PR14-3, `app/llm/pricing.py`; `evals/live.py` re-exports it). Input tokens are estimated at 2 ASCII characters a token and one token per UTF-8 byte for every other character, an upper bound for CJK and emoji (`sec` PR 14 L-2).
+  - An unpriced model is `llm_config` before anything. `EXTRACTION_DAILY_COST_LIMIT_USD` is a `Decimal`, `0 < x ≤ 50` (Q-PR14-9).
+- **Ending a run.**
+  - **Success:** the hook writes the extraction `succeeded` (model, prompt, `raw_output`, `parsed`, warnings, sources, `grounding_checked`) and the document `extracted`. Latency, tokens and cost are summed **in SQL** from the run's own `llm_calls` rows, with cost null if any call is unpriced.
+  - **Failure with a result** (`schema_validation_failed`, refusal, truncation, or an `LLMError` after billed calls): the hook adds the details and the sanitized `validation_errors`, and the queue sets `failed` with the code.
+  - Every hook statement must change exactly one row, else the run ends `internal_error`.
+  - The worker's document and extraction transitions, read from its SQL, equal the `po_worker` pairs in the status guards (static test). On the real DB `po_worker` can make exactly those four document moves (dynamic test).
+- **Stored JSON (M1-SHEET-STORE, storage part):**
+  - `warnings` = `[{code, path, details}]`, where `details` holds `names`, `rows`, `texts`, `hidden_rows`, `hidden_columns`, `count` (or null);
+  - `sources` = `[{path, row, column}]`;
+  - `validation_errors` = `[{path, type, message}]`.
+
+  One warning of every code round-trips (`app/services/extractions.py`). `ParsedDocument.warnings` reach the pipeline (M1-SHEET-INPUTWARN).
+- **`GET /documents/{id}/extraction`** (Q-PR14-7).
+  - Returns the document's succeeded extraction, else its newest, read under the caller's RLS **joined to the visible document**. Any member role.
+  - 404 `document_not_found` when the document isn't visible (another org, another member's pending upload); 404 `extraction_not_found` when there is none. A stored value that doesn't validate as `po_extraction.v1` is a 500.
+  - Never `raw_output`, cost, tokens, `validation_errors`, `prompt_sha256` or `parse_path` (OD23, D2a); costs stay readable by admins through `llm_calls`.
+  - `Document` and the extraction carry `error_message`, the fixed sentence for the code (`app/messages.py`, every document code, Q-PR14-8).
+- **Logging:** canary tests over success, `source_mismatch`, a storage error body, a parse failure, `schema_validation_failed`, a transport error and a fenced-out run (unit), plus a real run (integration). The filename, the SHA-256, the text, the model output and the storage body appear in no log line.
+
 ## Consequences
 - Every paid call is attributable to an org, a document and a prompt version, and summable per day. M1-COST's caps read the same table.
 - **Members see no raw model output, cost or tokens. Admins and owners see them through `llm_calls`** (OD23).

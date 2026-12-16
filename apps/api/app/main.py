@@ -14,7 +14,7 @@ from app.config import API_REQUIRED_OUTSIDE_LOCAL, AppEnv, Settings, get_setting
 from app.db import DatabaseBusyError, dispose_engine
 from app.logging import configure_logging
 from app.middleware import REQUEST_ID_HEADER, request_context
-from app.secret_guard import enforce_no_admin_secrets
+from app.secret_guard import API_REFUSES_IN, enforce_no_admin_secrets
 from app.services.documents import (
     DocumentServiceError,
     DocumentsInternalError,
@@ -108,7 +108,8 @@ def create_app(
     documents_db: SqlDocumentsDb | None = None,
 ) -> FastAPI:
     # P4 (ADR 0013, Q-PR11-6): the API never holds an admin key; checked before Settings.
-    enforce_no_admin_secrets(os.environ)
+    # Refused on dev too (M1 PR 14 D2a): only the worker holds the secret key.
+    enforce_no_admin_secrets(os.environ, refuse_in=API_REFUSES_IN)
     settings = settings or get_settings()
     configure_logging(settings.log_level)
     # After the secret scan (P5: the images smoke expects that refusal first).

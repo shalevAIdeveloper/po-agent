@@ -25,6 +25,9 @@ from tests.integration_support import require_env
 
 PASSWORD = "Integration-Passw0rd!"
 BUCKET = "documents"
+# Every bucket a test can leave objects in: the originals and the worker's parse records
+# (M1 PR 14, P5).
+CLEANUP_BUCKETS = (BUCKET, "parses")
 PDF = b"%PDF-1.4\n%pdf-bytes\n"
 log = structlog.get_logger(__name__)
 
@@ -96,26 +99,29 @@ async def _delete_user(client: httpx.AsyncClient, env: Env, user_id: UUID) -> No
 async def _delete_objects(client: httpx.AsyncClient, env: Env, org_ids: list[UUID]) -> None:
     # Through the Storage API with the secret key: a direct SQL DELETE is blocked (F2) and
     # would leave the file behind.
-    conn = await asyncpg.connect(env.admin_db)
-    try:
-        rows = await conn.fetch(
-            "select name from storage.objects where bucket_id = $1"
-            " and split_part(name, '/', 1) = any($2::text[])",
-            BUCKET,
-            [str(org_id) for org_id in org_ids],
+    for bucket in CLEANUP_BUCKETS:
+        conn = await asyncpg.connect(env.admin_db)
+        try:
+            rows = await conn.fetch(
+                "select name from storage.objects where bucket_id = $1"
+                " and split_part(name, '/', 1) = any($2::text[])",
+                bucket,
+                [str(org_id) for org_id in org_ids],
+            )
+        finally:
+            await conn.close()
+        if not rows:
+            continue
+        response = await client.request(
+            "DELETE",
+            f"/storage/v1/object/{bucket}",
+            headers={"apikey": env.secret_key, "Authorization": f"Bearer {env.secret_key}"},
+            json={"prefixes": [row["name"] for row in rows]},
         )
-    finally:
-        await conn.close()
-    if not rows:
-        return
-    response = await client.request(
-        "DELETE",
-        f"/storage/v1/object/{BUCKET}",
-        headers={"apikey": env.secret_key, "Authorization": f"Bearer {env.secret_key}"},
-        json={"prefixes": [row["name"] for row in rows]},
-    )
-    if response.status_code != 200:
-        log.warning("integration.object_cleanup_failed", status=response.status_code)
+        if response.status_code != 200:
+            log.warning(
+                "integration.object_cleanup_failed", bucket=bucket, status=response.status_code
+            )
 
 
 async def _delete_orgs(env: Env, org_ids: list[UUID]) -> None:

@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response, status
 from app.auth.org import CurrentOrg
 from app.schemas.documents import Document, DocumentList, DocumentUploadResponse
 from app.schemas.errors import ORG_ERRORS, error_responses
+from app.schemas.extractions import DocumentExtraction
 from app.services import documents as documents_service
 from app.services.documents import DocumentsInternalError, SqlDocumentsDb, Storage
 from app.uploads import UploadSlots, read_upload
@@ -119,3 +120,19 @@ async def list_documents(
 async def get_document(ctx: CurrentOrg, db: DocumentsDbDep, document_id: UUID) -> Document:
     """One document of the active organization; 404 if it isn't one the caller can see."""
     return await db.get(ctx.user, ctx.org_id, document_id)
+
+
+@router.get(
+    "/{document_id}/extraction",
+    response_model=DocumentExtraction,
+    responses=error_responses(*ORG_ERRORS, 500),
+)
+async def get_document_extraction(
+    ctx: CurrentOrg, db: DocumentsDbDep, document_id: UUID
+) -> DocumentExtraction:
+    """The document's extraction: the succeeded one, else the newest (running or failed).
+
+    404 `document_not_found` if the caller can't see the document, `extraction_not_found` if
+    it has none yet. Any member role. Never the model's raw output, costs or tokens.
+    """
+    return await db.get_extraction(ctx.user, ctx.org_id, document_id)

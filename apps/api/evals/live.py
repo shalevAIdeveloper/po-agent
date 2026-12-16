@@ -22,7 +22,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
-from decimal import ROUND_UP, Decimal
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final
 
 from pydantic import BaseModel, ValidationError
@@ -30,7 +30,7 @@ from pydantic import BaseModel, ValidationError
 from app.config import Settings
 from app.llm import factory, pricing
 from app.llm.errors import LLMError
-from app.llm.types import ImagePart, LLMResult, StructuredRequest, TextPart
+from app.llm.types import LLMResult, StructuredRequest
 
 if TYPE_CHECKING:
     from app.extraction.extract import ExtractionResult
@@ -42,10 +42,11 @@ if TYPE_CHECKING:
 # `--max-cost-usd` above this is a usage error, so a typo like 200 never starts (Q-PR8-4);
 # the Anthropic workspace limit is $20 a month (M1-COST).
 MAX_COST_CEILING_USD: Final = Decimal(20)
-# The input estimate of a reserve: characters per token (generous: English text runs at
-# about 4) and tokens per image.
-CHARS_PER_TOKEN: Final = 2
-TOKENS_PER_IMAGE: Final = 2000
+# The input estimate of a reserve lives in app/llm/pricing.py since M1 PR 14 (the worker's
+# spend cap uses the same reserve); re-exported here unchanged.
+CHARS_PER_TOKEN: Final = pricing.CHARS_PER_TOKEN
+TOKENS_PER_IMAGE: Final = pricing.TOKENS_PER_IMAGE
+estimated_input_tokens = pricing.estimated_input_tokens
 # A case makes at most two calls: the first and the schema retry. Inside one call the SDK
 # may re-send up to LLM_MAX_RETRIES times (429/5xx, and 408/409/connection errors, which
 # may be billed; a timed-out request is never re-sent, ADR 0011): every reserve covers
@@ -127,33 +128,16 @@ class BudgetExceededError(Exception):
         self.reserve = reserve
 
 
-def estimated_input_tokens(request: StructuredRequest[Any]) -> int:
-    """System and content text at `CHARS_PER_TOKEN`, plus `TOKENS_PER_IMAGE` per image."""
-    chars = len(request.system) + sum(
-        len(part.text) for part in request.content if isinstance(part, TextPart)
-    )
-    images = sum(1 for part in request.content if isinstance(part, ImagePart))
-    return -(-chars // CHARS_PER_TOKEN) + TOKENS_PER_IMAGE * images
-
-
 def reserve_usd(request: StructuredRequest[Any]) -> Decimal:
-    """The most this call may cost: every output token it allows plus the input estimate,
-    each at the model's highest price tier, rounded up to a millionth of a dollar. A model
-    with no price can't be bounded: its call is never sent."""
-    price = pricing.PRICES.get(request.model)
-    if price is None:
-        raise BudgetExceededError(Decimal(0))
-    rates = [price.standard] if price.long_prompt is None else [price.standard, price.long_prompt]
-    input_rate = max(rate.input_per_mtok for rate in rates)
-    output_rate = max(rate.output_per_mtok for rate in rates)
-    total = estimated_input_tokens(request) * input_rate + request.max_output_tokens * output_rate
-    return (total / _MTOK).quantize(_MICRO, rounding=ROUND_UP)
+    """`pricing.reserve_usd`; a model with no price can't be bounded: never sent (exit 14)."""
+    try:
+        return pricing.reserve_usd(request)
+    except pricing.UnpricedModelError:
+        raise BudgetExceededError(Decimal(0)) from None
 
 
 def call_reserve_usd(request: StructuredRequest[Any], *, max_retries: int) -> Decimal:
-    """The most one `extract()` may cost: one attempt's reserve for the first attempt and
-    each SDK transport retry (`sec` L3: a retried attempt may be billed, but only the final
-    attempt's cost comes back)."""
+    """`pricing.call_reserve_usd`, with an unpriced model as `BudgetExceededError`."""
     return reserve_usd(request) * (1 + max_retries)
 
 

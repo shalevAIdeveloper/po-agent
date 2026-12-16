@@ -9,6 +9,10 @@
 - The outcome writers end a run as ADR 0013's classes say. Times come from the DB clock;
   Python computes only the backoff's seeded delay.
 - Lock order: jobs (the fence) -> documents -> extractions, as in claim_job.
+- The extra hook (PR 14) gets a `HookSession`, never the connection (M1-EXTRA-COMMIT), and
+  runs in a savepoint: a failing hook rolls back alone and the run ends `internal_error`
+  in the same fenced transaction. Any run that doesn't succeed fails its `running`
+  extraction with its code (ADR 0014, Q-PR14-5).
 
 All SQL is fixed text with bound values (schema-qualified, `test_sql_schema_qualified`).
 """
@@ -25,14 +29,17 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from sqlalchemy.sql.elements import TextClause
 
+from app.worker import db as worker_db
 from app.worker.db import scoped_to_org
 from app.worker.errors import (
     CODE_PATTERN,
+    INTERNAL_ERROR,
     REQUEUE_LIMIT_REACHED,
     SPEND_LIMIT_REACHED,
     ErrorClass,
     classify,
 )
+from app.worker.hook import HookSession
 
 log = structlog.get_logger(__name__)
 
@@ -43,19 +50,13 @@ BACKOFF_FACTOR: Final = 4.0
 BACKOFF_JITTER: Final = (0.8, 1.2)
 
 # The extra hook (PR 14): the extraction row, written in the same fenced transaction, after
-# the fence and before the job update. It must not commit, roll back or do I/O other than
-# this connection's statements (po_worker's 15 s idle-in-transaction limit): a commit would
-# drop the fence's row lock and the org scope. `_run_extra` enforces both ends.
-Extra = Callable[[AsyncConnection], Awaitable[None]]
+# the fence and before the job update, through a HookSession (no commit, no rollback, data
+# statements only). It must do no other I/O (po_worker's 15 s idle-in-transaction limit).
+Extra = Callable[[HookSession], Awaitable[None]]
 
 
 class FencedError(Exception):
     """This run no longer owns its job (reclaimed, requeued or finished): stop writing."""
-
-
-class ExtraFailedError(Exception):
-    """The extra hook raised: its writes were rolled back. The run ends `internal_error`
-    in a fresh fenced transaction (`sec` PR 12 M-2). Carries the class name only."""
 
 
 @dataclass(frozen=True)
@@ -145,6 +146,18 @@ _DOC_FAILED = text(
     " updated_at = pg_catalog.now()"
     " where d.org_id = :org and d.id = :doc and d.status in ('received', 'extracting')"
 )
+# Q-PR14-5: every run that doesn't succeed fails its own running extraction (0 or 1 row).
+_EXTRACTION_FAILED = text(
+    "update public.extractions e set status = 'failed', error_code = :code,"
+    " finished_at = pg_catalog.now(), updated_at = pg_catalog.now()"
+    " where e.org_id = :org and e.job_id = :job and e.status = 'running'"
+)
+# The backstop around the hook: the same transaction before and after it (probe P2 e).
+# The transaction and the session as a hook must leave them (M1-EXTRA-COMMIT backstop;
+# `sec` PR 14 M-1): the xid, the org scope and "no SET ROLE". Any change under the hook,
+# however it got past the factory, stops the run; the rollback undoes the setting.
+_XID = worker_db.SESSION_STATE
+
 _DOC_DEFERRED = text(
     "update public.documents d set status = 'extracting', error_code = :code,"
     " updated_at = pg_catalog.now()"
@@ -203,6 +216,13 @@ async def fenced(
         )
 
 
+async def owns(conn: AsyncConnection, claim: Claim) -> bool:
+    """In a transaction already scoped to the org: whether this run still owns its job,
+    row-locking it if so (the fence read, not raising). For a write that must happen
+    either way, such as an already-billed call's llm_calls row (ADR 0013, plan D4)."""
+    return (await conn.execute(_FENCE, _ids(claim))).first() is not None
+
+
 async def _update_job(
     conn: AsyncConnection, claim: Claim, statement: TextClause, **values: object
 ) -> None:
@@ -226,36 +246,66 @@ async def start(engine: AsyncEngine, claim: Claim) -> None:
             raise DocumentStateError
 
 
-async def _run_extra(conn: AsyncConnection, claim: Claim, extra: Extra | None) -> None:
-    """Runs the hook fail-closed: any exception rolls the whole transaction back."""
+async def _current_xid(conn: AsyncConnection) -> str:
+    return str((await conn.execute(_XID)).scalar_one())
+
+
+async def _run_extra(conn: AsyncConnection, claim: Claim, extra: Extra | None) -> bool:
+    """Runs the hook in a savepoint, through a HookSession. False when it failed: its
+    writes are rolled back and the caller ends the run `internal_error` in this same
+    transaction (`sec` PR 12 M-2, plan D1). `FencedError` when the transaction it started
+    in is gone (M1-EXTRA-COMMIT backstop: detected, never expected)."""
     if extra is None:
-        return
+        return True
+    xid = await _current_xid(conn)
+    savepoint = await conn.begin_nested()
+    session = HookSession(conn)
+    failed: str | None = None
     try:
-        await extra(conn)
+        await extra(session)
     except FencedError:
         raise
     except Exception as error:
         # Every other failure, a DB error included: a re-run after the lease could pay
-        # again, so the run ends final (the caller writes internal_error).
-        log.error("worker.extra_failed", job_id=str(claim.job_id), error=type(error).__name__)
-        raise ExtraFailedError(type(error).__name__) from None
-    if not conn.in_transaction():
-        # The hook committed or rolled back: the row lock and the org scope are gone, so
-        # this run can no longer prove it owns the job. Stop; the lease decides.
+        # again, so the run ends final.
+        failed = type(error).__name__
+    finally:
+        session._close()
+    if failed is not None:
+        log.error("worker.extra_failed", job_id=str(claim.job_id), error=failed)
+        await savepoint.rollback()
+    if (
+        not conn.in_transaction()
+        or (failed is None and not savepoint.is_active)
+        or await _current_xid(conn) != xid
+    ):
+        # The transaction ended under the hook: the row lock and the org scope are gone,
+        # so this run can no longer prove it owns the job. Stop; the lease decides.
         log.error("worker.extra_ended_transaction", job_id=str(claim.job_id))
         raise FencedError
+    if failed is not None:
+        return False
+    await savepoint.commit()
+    return True
+
+
+async def _fail_extraction(conn: AsyncConnection, claim: Claim, code: str) -> None:
+    await conn.execute(_EXTRACTION_FAILED, {"org": claim.org_id, "job": claim.job_id, "code": code})
 
 
 async def succeed(engine: AsyncEngine, claim: Claim, *, extra: Extra | None = None) -> None:
     """The job is done. PR 14's `extra` writes the extraction and the document's result."""
     async with fenced(engine, claim) as (conn, _state):
-        await _run_extra(conn, claim, extra)
-        await _update_job(conn, claim, _JOB_SUCCEEDED)
+        if await _run_extra(conn, claim, extra):
+            await _update_job(conn, claim, _JOB_SUCCEEDED)
+        else:
+            await _fail(conn, claim, INTERNAL_ERROR)
 
 
 async def _fail(conn: AsyncConnection, claim: Claim, code: str) -> None:
     await _update_job(conn, claim, _JOB_FAILED, code=code)
     await conn.execute(_DOC_FAILED, {"org": claim.org_id, "doc": claim.document_id, "code": code})
+    await _fail_extraction(conn, claim, code)
 
 
 async def finish_with_code(
@@ -270,7 +320,8 @@ async def finish_with_code(
     _check_code(code)
     error_class = classify(code)
     async with fenced(engine, claim) as (conn, state):
-        await _run_extra(conn, claim, extra)
+        if not await _run_extra(conn, claim, extra):
+            code, error_class = INTERNAL_ERROR, ErrorClass.FINAL
         if error_class is ErrorClass.TRANSIENT and state.attempts >= state.max_attempts:
             # The last attempt: final, with the last transient code (ADR 0013).
             error_class = ErrorClass.FINAL
@@ -287,13 +338,16 @@ async def finish_with_code(
         elif error_class is ErrorClass.TRANSIENT:
             delay = backoff_seconds(state.attempts, rng)
             await _update_job(conn, claim, _JOB_REQUEUE_TRANSIENT, code=code, delay=delay)
+            await _fail_extraction(conn, claim, code)
         elif error_class is ErrorClass.CONFIGURATION:
             log.error("worker.config_error", job_id=str(claim.job_id), code=code)
             await _update_job(conn, claim, _JOB_REQUEUE_CONFIGURATION, code=code)
+            await _fail_extraction(conn, claim, code)
         else:
             await _update_job(conn, claim, _JOB_REQUEUE_DEFERRED, code=code)
             await conn.execute(
                 _DOC_DEFERRED,
                 {"org": claim.org_id, "doc": claim.document_id, "code": SPEND_LIMIT_REACHED},
             )
+            await _fail_extraction(conn, claim, code)
     return error_class
