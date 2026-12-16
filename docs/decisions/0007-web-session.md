@@ -17,7 +17,8 @@
 - **Passwords:** set at `/set-password`, only within 15 minutes of an invite/recovery link sign-in (JWT `amr` `otp` entry; a stolen or unattended session cannot replace the password) and showing the account's email; `/auth/confirm` signs out a different signed-in user before verifying (no silent session swap). ≥ 12 characters (code points; Auth's own minimum counts bytes, A19), ≤ 72 bytes (bcrypt), confirmation must match; Auth's `weak_password` / `same_password` / reauthentication errors are mapped. Reset requests always answer "If an account exists…".
 - **Onboarding:** only users with no organization see `/onboarding` (`/app` redirects them; `/onboarding` redirects members to `/app`). Users added to an existing org (operator script until F7, A16) skip it.
 - **Sign-out:** `signOut({ scope: "local" })` — ends this browser's session; "sign out everywhere" is a later feature.
-- **Active org:** not stored yet; `/app` lists the user's orgs from `GET /me`. The `X-Org-Id` cookie + switcher arrive with onboarding (0.4c-2) / M3.
+- **Active org:** not stored yet; `/app` lists the user's orgs from `GET /me`. The `X-Org-Id` cookie + switcher arrive with onboarding (0.4c-2) / M3. M1 PR 15's documents pages take it from `?org=<uuid>`, checked against `GET /me`.
+- **Uploads (M1 PR 15):** a Route Handler at exactly `/upload`, outside the proxy, with its own origin and user checks, streams the file to the API; the token stays on the server. See ADR 0018.
 
 - **Rate limits (A13):** sign-in calls Auth from the web server, so Auth's per-IP limit (30 / 5 min) is one bucket shared by all users (`sec` M, 0.4c-1). Sign-in, `/auth/confirm` and reset requests are therefore limited in the web app per client IP (`X-Real-IP` from Railway's edge) and per account; see ADR 0009.
 
