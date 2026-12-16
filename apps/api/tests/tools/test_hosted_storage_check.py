@@ -223,6 +223,7 @@ def _ok(http_status: int = 200, **body: Any) -> Callable[[httpx.Request], httpx.
         ("GET /storage/v1/object/public/", _ok(), "public URL refused"),
         ("POST /documents up", _ok(409, detail="upload_incomplete"), "drift: the API resume"),
         ("POST /documents up", _ok(201, id=str(uuid4()), status="received"), "drift: the API"),
+        ("POST /documents up", _ok(201, id=str(DOC), status="awaiting_upload"), "drift: the API"),
         ("GET /documents/" + str(DOC) + " out", _ok(200, id=str(DOC)), "R9: API hides"),
     ],
 )
@@ -360,3 +361,58 @@ def test_the_register_step_uses_only_rls_claims(monkeypatch: pytest.MonkeyPatch)
     assert asyncio.run(tool.register_pending(target, member, b"x")) == DOC
     claims = json.loads(sent[0])
     assert claims["sub"].startswith("1111") and "user_metadata" not in claims
+
+
+def _patch_connect(monkeypatch: pytest.MonkeyPatch, fetchrow: Callable[[], Any]) -> None:
+    class Conn:
+        async def execute(self, *_a: Any) -> None:
+            pass
+
+        async def fetchrow(self, *_a: Any) -> Any:
+            return fetchrow()
+
+        def transaction(self) -> Any:
+            @asynccontextmanager
+            async def tx() -> Any:
+                yield
+
+            return tx()
+
+        async def close(self) -> None:
+            pass
+
+    async def connect(*_a: Any, **_k: Any) -> Conn:
+        return Conn()
+
+    monkeypatch.setattr(asyncpg, "connect", connect)
+
+
+def _register_local() -> UUID:
+    target = tool.resolve_db_target(LOCAL_PO_API, set(), None)
+    return asyncio.run(tool.register_pending(target, tool.Member(UP_TOKEN, UP_ORG), b"x"))
+
+
+@pytest.mark.parametrize("status", ["received", "extracted", "failed"])
+def test_a_document_that_is_not_pending_stops_the_run(
+    status: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # register_document returns the org's existing document for the same file: not pending.
+    _patch_connect(monkeypatch, lambda: {"document_id": DOC, "status": status})
+    with pytest.raises(ToolError, match="isn't pending"):
+        _register_local()
+
+
+def test_a_register_error_is_reported_by_sqlstate_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom() -> Any:
+        error = asyncpg.PostgresError(f"detail with {PASSWORD} {LOCAL_PO_API}")
+        error.sqlstate = "P0429"
+        raise error
+
+    _patch_connect(monkeypatch, boom)
+    with pytest.raises(ToolError) as caught:
+        _register_local()
+    assert str(caught.value) == "register_document failed (P0429)."
+
+
+def test_member_repr_hides_the_token() -> None:
+    assert UP_TOKEN not in repr(tool.Member(UP_TOKEN, UP_ORG))

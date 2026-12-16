@@ -404,3 +404,19 @@ def test_is_dev_project_table() -> None:
     assert not tool.is_dev_project("db.abcdefghijklmnopqrst.supabase.co", "postgres")
     assert not tool.is_dev_project("ynscpsuhflxyklsfhdei.example.com", "postgres")
     assert not tool.is_dev_project(f"x.{DEV_POOLER}", "postgres.ynscpsuhflxyklsfhdei")
+    # The direct host takes only the role itself or its dev pooler name.
+    direct = "db.ynscpsuhflxyklsfhdei.supabase.co"
+    assert tool.is_dev_project(direct, "postgres.ynscpsuhflxyklsfhdei")
+    assert not tool.is_dev_project(direct, "postgres.abcdefghijklmnopqrst")
+    assert not tool.is_dev_project(direct, "po_api")
+    assert tool.is_dev_project(direct, "po_api", role="po_api")
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["0.0.0.0", "127.0.0.2", "localhost.example.com"],  # noqa: S104 (a target, not a bind)
+)
+def test_a_local_looking_host_is_not_local(host: str, ca_file: str) -> None:
+    url = f"postgresql://postgres:{PASSWORD}@{host}:54322/postgres"
+    with pytest.raises(ToolError, match="Only the dev project"):
+        tool.resolve_target(url, host, ca_file)

@@ -50,6 +50,16 @@ def test_refused_origins(url: str, confirm: str | None, message: str) -> None:
         check_origin(url, confirm, "--x")
 
 
+@pytest.mark.parametrize(
+    "host",
+    ["0.0.0.0", "127.0.0.2", "localhost.example.com", "[::ffff:127.0.0.1]"],  # noqa: S104 (a target, not a bind)
+)
+def test_only_the_three_local_hosts_skip_https_and_confirmation(host: str) -> None:
+    # Anything outside 127.0.0.1 / localhost / ::1 is a remote target, however local it looks.
+    with pytest.raises(ToolError, match="https"):
+        check_origin(f"http://{host}:8000", None, "--x")
+
+
 def test_refusals_never_echo_credentials_in_the_url() -> None:
     with pytest.raises(ToolError) as caught:
         check_origin(f"https://u:{PASSWORD}@api.example.com", "api.example.com", "--x")
@@ -94,6 +104,7 @@ def test_sign_in_returns_the_token_and_sends_the_publishable_key() -> None:
     [
         httpx.Response(400, json={"error_description": f"bad {PASSWORD}"}),
         httpx.Response(200, json={"no": "token"}),
+        httpx.Response(200, json={"access_token": ""}),
         httpx.Response(200, text=f"not json {PASSWORD}"),
         httpx.Response(302, headers={"location": "https://evil.example.com"}),
     ],

@@ -302,6 +302,21 @@ def test_failed_with_an_unknown_code_fails(capsys: pytest.CaptureFixture[str]) -
     assert "failed with an unknown code" in capsys.readouterr().out
 
 
+def test_a_code_that_is_not_a_stable_code_is_never_printed(
+    capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    # A status or error code is printed only if it looks like a code (`_CODE`): free text
+    # from the API could carry document data.
+    api = FakeApi(
+        statuses=lambda f: (
+            [("failed", f"Bad {SECRET_VALUE}")] if f.endswith(".csv") else [("extracted", None)]
+        )
+    )
+    assert run(api) == 1
+    text = _no_secrets(capsys, caplog)
+    assert "failed with an unknown code" in text
+
+
 @pytest.mark.parametrize(
     "extraction",
     [
