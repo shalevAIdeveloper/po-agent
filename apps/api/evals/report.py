@@ -35,7 +35,7 @@ from evals.scoring import (
 )
 
 if TYPE_CHECKING:
-    from evals.baseline import Regression
+    from evals.baseline import Difference, Regression
 
 REPORT_VERSION: Final = 1
 _EXTRACT_PROMPT_PREFIX: Final = "extract_po/"
@@ -51,6 +51,8 @@ class RunInfo:
     fixture_set_sha256: str
     gated: bool  # --fail-on-regression
     regressions: tuple[Regression, ...] = ()
+    # OD3: where baseline.json is not this replay's (checked after the regressions).
+    differences: tuple[Difference, ...] = ()
     mode: Literal["replay", "live"] = "replay"
     # Live only: (spent, cap) in USD; the spend counts a failed call at its reserve.
     budget: tuple[Decimal, Decimal] | None = None
@@ -67,9 +69,12 @@ def _rate(numerator: int, denominator: int, value: Fraction | None) -> str:
 def _gate_line(info: RunInfo) -> str:
     if not info.gated:
         return "gate: not run (no --fail-on-regression)"
-    if not info.regressions:
-        return "gate: passed"
-    return "gate: FAILED: " + ", ".join(r.metric for r in info.regressions)
+    if info.regressions:
+        return "gate: FAILED: " + ", ".join(r.metric for r in info.regressions)
+    if info.differences:
+        paths = ", ".join(d.path for d in info.differences)
+        return "gate: FAILED: baseline differs from the replay: " + paths
+    return "gate: passed"
 
 
 def summary(run: RunScore, info: RunInfo) -> str:
@@ -254,6 +259,10 @@ def to_json(run: RunScore, info: RunInfo) -> dict[str, Any]:
             "regressions": [
                 {"metric": r.metric, "baseline": str(r.baseline), "current": str(r.current)}
                 for r in info.regressions
+            ],
+            "differences": [
+                {"path": d.path, "baseline": d.baseline, "current": d.current}
+                for d in info.differences
             ],
         },
         "totals": _counts(run.totals),

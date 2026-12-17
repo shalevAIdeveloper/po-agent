@@ -41,6 +41,9 @@ Exit codes (also in evals/README.md), checked in this order:
     24 --fail-on-regression and the baseline is unusable (malformed, other version, other
        scoring or schema version, other fixture set)
     40 --fail-on-regression and a regression against the baseline
+    41 --fail-on-regression, no regression, but the baseline is not what
+       --write-baseline would write from this replay (every field but created_at,
+       either direction: a stale or hand-edited baseline; OD3, M1-BASELINE-EXACT)
 
 A live run parses every selected source before its plan, so a source that doesn't parse
 stops it (21) before anything is sent. A scored run prints its summary on stdout and
@@ -93,6 +96,7 @@ EXIT_MISSING_RECORDINGS: Final = 22
 EXIT_NO_BASELINE: Final = 23
 EXIT_BASELINE_UNUSABLE: Final = 24
 EXIT_REGRESSION: Final = 40
+EXIT_BASELINE_STALE: Final = 41
 
 # Case names are printed; anything else (spaces, customer names, control chars) is not.
 _SAFE_NAME: Final = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -465,11 +469,31 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     run = scoring.aggregate(replay.scores)
     created_at = datetime.now(UTC).replace(microsecond=0)
+    prompts = baselines.prompt_refs()
+    # What --write-baseline writes; only with a baseline flag (public cases only, Q-PR7-5).
+    replayed = (
+        baselines.from_run(
+            run,
+            fixture_set_sha256=fixture_hash,
+            models=baselines.Models(
+                extraction=run_settings.extraction.model, mapping=run_settings.mapping.model
+            ),
+            mode="replay",
+            created_at=created_at,
+            prompts=prompts,
+        )
+        if reference is not None or args.write_baseline
+        else None
+    )
     regressions = () if reference is None else tuple(baselines.gate(reference, run.totals))
+    differences = (
+        ()
+        if reference is None or replayed is None
+        else tuple(baselines.differences(reference, replayed))
+    )
 
     from evals import report
 
-    prompts = baselines.prompt_refs()
     info = report.RunInfo(
         created_at=created_at,
         extraction_model=run_settings.extraction.model,
@@ -478,29 +502,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         fixture_set_sha256=fixture_hash,
         gated=reference is not None,
         regressions=regressions,
+        differences=differences,
     )
     report.write(REPORTS_DIR, run, info)
     print(report.summary(run, info), end="")
 
-    if args.write_baseline:
-        models = baselines.Models(
-            extraction=run_settings.extraction.model, mapping=run_settings.mapping.model
-        )
-        baselines.write(
-            BASELINE_PATH,
-            baselines.from_run(
-                run,
-                fixture_set_sha256=fixture_hash,
-                models=models,
-                mode="replay",
-                created_at=created_at,
-                prompts=prompts,
-            ),
-        )
+    if args.write_baseline and replayed is not None:
+        baselines.write(BASELINE_PATH, replayed)
 
     if regressions:
         metrics = ", ".join(r.metric for r in regressions)
         return _fail(EXIT_REGRESSION, f"regression against the baseline: {metrics}")
+    if differences:
+        # Field paths and counts only (cost as its decimal, already on stdout); names and
+        # hashes are named without their values.
+        named = ", ".join(
+            d.path if d.baseline is None else f"{d.path} {d.baseline} -> {d.current}"
+            for d in differences
+        )
+        return _fail(
+            EXIT_BASELINE_STALE,
+            "baseline.json differs from the replay (no regression; re-write it with"
+            f" --replay --write-baseline): {named}",
+        )
     return 0
 
 
