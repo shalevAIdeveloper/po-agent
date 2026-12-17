@@ -44,6 +44,21 @@ const ENVIRONMENTS: Record<string, EnvironmentTarget> = {
 // its own eval run, never a dashboard edit.
 const LLM_MODELS = { extraction: "claude-sonnet-5-5", mapping: "claude-haiku-5-5" };
 
+// The extraction call's settings the committed recordings were made with
+// (apps/api/evals/recordings/run.json `extraction`; railway.test.ts keeps them equal).
+// Declared although they equal the code defaults, so the eval condition is explicit and a
+// dashboard edit can't drift from it (M1 PR 16a, Q-PR16a-2).
+const LLM_EXTRACTION_SETTINGS = { effort: "medium", maxOutputTokens: "16000" };
+
+// Cost guards (OD14). The per-org daily spend cap, in USD, read by the worker
+// (app/config.py: 0 < x <= COST_LIMIT_MAX_USD = 50; required once extraction is on, else
+// exit 7; M1-DEPLOY-COST-LIMIT). The per-org daily upload cap, read by the api
+// (DAILY_LIMIT_MIN..MAX = 1..1000; the api refuses to start outside local without it,
+// M1-DEPLOY-VARS). Not declared on purpose: STORAGE_BUCKET (a constant in app/storage.py,
+// Q-PR13-7) and WORKER_LEASE_SECONDS (the code validates it against the LLM timeouts; a
+// pinned value would stop the worker the day a timeout grows, Q-PR16a-2).
+const COST_GUARDS = { dailyCostLimitUsd: "5", dailyUploadsPerOrg: "200" };
+
 // The worker's variables (ADR 0013 "Secrets and variables per service"). The file exports
 // only the default program (what the Railway CLI evaluates); tests go through it.
 function workerEnv(
@@ -69,6 +84,9 @@ function workerEnv(
     LLM_PROVIDER: "anthropic",
     LLM_EXTRACTION_MODEL: LLM_MODELS.extraction,
     LLM_MAPPING_MODEL: LLM_MODELS.mapping,
+    LLM_EFFORT: LLM_EXTRACTION_SETTINGS.effort,
+    LLM_MAX_OUTPUT_TOKENS: LLM_EXTRACTION_SETTINGS.maxOutputTokens,
+    EXTRACTION_DAILY_COST_LIMIT_USD: COST_GUARDS.dailyCostLimitUsd,
     // Off until the owner turns it on in 16b, after the checklist (M1 plan).
     EXTRACTION_ENABLED: "false",
   };
@@ -118,6 +136,8 @@ export default defineRailway((ctx) => {
       // sb_publishable_... (public; preserved for clarity, ADR 0013). Set by the owner.
       SUPABASE_PUBLISHABLE_KEY: preserve(),
       WEB_ORIGIN: webOrigin,
+      // Set by hand before the m1/engine -> dev merge (railway.md §8.1), same value.
+      EXTRACTION_DAILY_LIMIT_PER_ORG: COST_GUARDS.dailyUploadsPerOrg,
     },
   });
 

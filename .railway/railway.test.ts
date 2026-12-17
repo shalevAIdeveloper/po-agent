@@ -52,6 +52,34 @@ function baselineModels(): { extraction: string; mapping: string } {
   return baseline.models;
 }
 
+function recordedExtraction(): { effort: string; max_output_tokens: number } {
+  const path = new URL("../apps/api/evals/recordings/run.json", import.meta.url);
+  const run = JSON.parse(readFileSync(path, "utf8")) as {
+    extraction: { effort: string; max_output_tokens: number };
+  };
+  return run.extraction;
+}
+
+function literal(service: Service, name: string): string {
+  const variable = service.variables[name];
+  assert.ok(variable, `${service.name}.${name} is not declared`);
+  assert.equal(variable.type, "literal", `${service.name}.${name}`);
+  assert.equal(typeof variable.value, "string", `${service.name}.${name}`);
+  return variable.value as string;
+}
+
+// Variables that must never reach a deployed service: local-only switches (the worker
+// refuses a real provider without ALLOW_LIVE_LLM locally, LLM_FAKE_SCRIPT drives the e2e
+// fake), raw provider variables, JWT secrets, and settings this PR decided not to declare
+// (Q-PR16a-1/2).
+function neverDeclared(name: string): boolean {
+  return (
+    ["ALLOW_LIVE_LLM", "LLM_FAKE_SCRIPT", "STORAGE_BUCKET", "WORKER_LEASE_SECONDS"].includes(name) ||
+    name.startsWith("ANTHROPIC_") ||
+    name.endsWith("JWT_SECRET")
+  );
+}
+
 describe("the program", () => {
   it("evaluates for dev with exactly api, worker and web", async () => {
     assert.deepEqual([...(await evaluate("dev")).keys()].sort(), ["api", "web", "worker"]);
@@ -116,16 +144,58 @@ describe("worker", () => {
       "APP_ENV",
       "DATABASE_CA_CERT",
       "DATABASE_URL",
+      "EXTRACTION_DAILY_COST_LIMIT_USD",
       "EXTRACTION_ENABLED",
       "LLM_API_KEY",
+      "LLM_EFFORT",
       "LLM_EXTRACTION_MODEL",
       "LLM_MAPPING_MODEL",
+      "LLM_MAX_OUTPUT_TOKENS",
       "LLM_PROVIDER",
       "LOG_LEVEL",
       "SUPABASE_SECRET_KEY",
       "SUPABASE_URL",
       "WEB_ORIGIN",
     ]);
+  });
+});
+
+describe("cost guards and the eval condition (M1 PR 16a)", () => {
+  it("worker: a daily spend cap of 5 USD, a decimal with 0 < x <= 50 (OD14, M1-DEPLOY-COST-LIMIT)", async () => {
+    const value = literal(await dev("worker"), "EXTRACTION_DAILY_COST_LIMIT_USD");
+    assert.equal(value, "5");
+    assert.match(value, /^[0-9]+(\.[0-9]{1,2})?$/);
+    assert.ok(Number(value) > 0 && Number(value) <= 50, value);
+  });
+
+  it("api: a daily upload cap of 200, an integer in 1..1000 (OD14, M1-DEPLOY-VARS)", async () => {
+    const value = literal(await dev("api"), "EXTRACTION_DAILY_LIMIT_PER_ORG");
+    assert.equal(value, "200");
+    assert.match(value, /^[1-9][0-9]*$/);
+    assert.ok(Number(value) >= 1 && Number(value) <= 1000, value);
+  });
+
+  it("each cap lives only on the service that reads it", async () => {
+    const services = await evaluate("dev");
+    const holders = (name: string) =>
+      [...services.values()].filter((s) => name in s.variables).map((s) => s.name);
+    assert.deepEqual(holders("EXTRACTION_DAILY_COST_LIMIT_USD"), ["worker"]);
+    assert.deepEqual(holders("EXTRACTION_DAILY_LIMIT_PER_ORG"), ["api"]);
+    assert.deepEqual(holders("EXTRACTION_ENABLED"), ["worker"]);
+  });
+
+  it("worker: effort and max output tokens equal the committed recordings (run.json)", async () => {
+    const recorded = recordedExtraction();
+    const worker = await dev("worker");
+    assert.equal(literal(worker, "LLM_EFFORT"), recorded.effort);
+    assert.equal(literal(worker, "LLM_MAX_OUTPUT_TOKENS"), String(recorded.max_output_tokens));
+  });
+
+  it("no service declares a local-only, raw provider, JWT secret or undeclared-by-design variable", async () => {
+    for (const service of (await evaluate("dev")).values()) {
+      const found = Object.keys(service.variables).filter(neverDeclared);
+      assert.deepEqual(found, [], service.name);
+    }
   });
 });
 
@@ -162,6 +232,20 @@ describe("api and web", () => {
       (name) => SECRETS.includes(name) || name.startsWith("LLM_"),
     );
     assert.deepEqual(forbidden, []);
+  });
+
+  it("api declares exactly the expected variables", async () => {
+    const { variables } = await dev("api");
+    assert.deepEqual(Object.keys(variables).sort(), [
+      "APP_ENV",
+      "DATABASE_CA_CERT",
+      "DATABASE_URL",
+      "EXTRACTION_DAILY_LIMIT_PER_ORG",
+      "LOG_LEVEL",
+      "SUPABASE_PUBLISHABLE_KEY",
+      "SUPABASE_URL",
+      "WEB_ORIGIN",
+    ]);
   });
 
   it("web: public values only, no server secret", async () => {
