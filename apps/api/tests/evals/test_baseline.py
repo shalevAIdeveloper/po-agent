@@ -425,7 +425,7 @@ def test_every_baseline_field_but_created_at_is_compared() -> None:
     # A field added to eval_baseline.v1 later is compared by default.
     assert frozenset({"created_at"}) == bl.NOT_COMPARED
     compared = set(bl.Baseline.model_fields) - bl.NOT_COMPARED
-    replayed = _edit(_baseline(), "cost_usd", "1.5")
+    replayed = _edit(_baseline(_counts(document_type_correct=9)), "cost_usd", "1.5")
     seen = set()
     for path in _COUNT_PATHS:
         committed = _edit(replayed, path, _leaf(replayed, path) + 1)

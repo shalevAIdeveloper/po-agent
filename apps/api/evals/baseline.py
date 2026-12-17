@@ -13,6 +13,10 @@ Gate (`--fail-on-regression`, owner decisions Q8 and Q-PR7-2), against a usable 
   `document_type` accuracy fail when they drop by more than 0.5 percentage points;
 - the invented count and the non-known-gap extra line count fail on any rise.
 Known-gap lines, per-tag numbers, warnings, grounding and cost are reported only.
+
+Exact baseline (OD3, M1-BASELINE-EXACT): after the gate, `differences()` compares the
+committed baseline with what `--write-baseline` would write from the same replay, every
+field but `created_at`; any difference, in either direction, fails the run (exit 41).
 """
 
 from __future__ import annotations
@@ -255,3 +259,54 @@ def gate(baseline: Baseline, current: Counts) -> list[Regression]:
 
 def cost(baseline: Baseline) -> Decimal:
     return Decimal(baseline.cost_usd)
+
+
+# OD3 (M1-BASELINE-EXACT): the committed baseline must be what --write-baseline would write
+# from the same replay. Every field is compared except these, so a field added later is
+# compared by default.
+NOT_COMPARED: Final = frozenset({"created_at"})
+# Compared as decimal numbers ("1.7387030" equals "1.738703") and shown as written.
+_DECIMALS: Final = frozenset({"cost_usd"})
+
+
+@dataclass(frozen=True, slots=True)
+class Difference:
+    """One field where the committed baseline and the replay differ.
+
+    `baseline` / `current` are counts for integer fields, decimal strings for cost, and
+    None for names and hashes (prompts, models, mode, versions): those are named only.
+    """
+
+    path: str  # dotted, e.g. "invented.numerator"
+    baseline: int | str | None
+    current: int | str | None
+
+
+def differences(committed: Baseline, replayed: Baseline) -> list[Difference]:
+    """Every field (but `created_at`) where `committed` differs from `replayed`, in file order."""
+    found: list[Difference] = []
+    _compare(
+        "",
+        committed.model_dump(mode="json", exclude=set(NOT_COMPARED)),
+        replayed.model_dump(mode="json", exclude=set(NOT_COMPARED)),
+        found,
+    )
+    return found
+
+
+def _compare(path: str, before: object, after: object, found: list[Difference]) -> None:
+    if isinstance(before, dict) and isinstance(after, dict):
+        for key in before:  # both dumps of one model: the same keys, in file order
+            child = key if not path else f"{path}.{key}"
+            _compare(child, before.get(key), after.get(key), found)
+        return
+    if path in _DECIMALS and isinstance(before, str) and isinstance(after, str):
+        if Decimal(before) != Decimal(after):
+            found.append(Difference(path, before, after))
+        return
+    if before == after and type(before) is type(after):
+        return
+    if type(before) is int and type(after) is int:
+        found.append(Difference(path, before, after))
+    else:
+        found.append(Difference(path, None, None))
