@@ -11,7 +11,7 @@ import pytest
 
 from app.extraction.grounding import ExtractionWarning, WarningDetails
 from evals import report, scoring
-from evals.baseline import Regression
+from evals.baseline import Difference, Regression
 from tests.evals import builders
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -49,7 +49,12 @@ def _run() -> scoring.RunScore:
     return scoring.aggregate([public, private])
 
 
-def _info(*, gated: bool = False, regressions: tuple[Regression, ...] = ()) -> report.RunInfo:
+def _info(
+    *,
+    gated: bool = False,
+    regressions: tuple[Regression, ...] = (),
+    differences: tuple[Difference, ...] = (),
+) -> report.RunInfo:
     return report.RunInfo(
         created_at=datetime(2026, 11, 29, 8, 30, 5, tzinfo=UTC),
         extraction_model="claude-test-extract",
@@ -58,6 +63,7 @@ def _info(*, gated: bool = False, regressions: tuple[Regression, ...] = ()) -> r
         fixture_set_sha256="b" * 64,
         gated=gated,
         regressions=regressions,
+        differences=differences,
     )
 
 
@@ -78,6 +84,36 @@ def test_the_summary_shows_the_gate_result() -> None:
     assert report.summary(_run(), _info(gated=True)).endswith("gate: passed\n")
     failed = _info(gated=True, regressions=(Regression("invented", 0, 2),))
     assert report.summary(_run(), failed).endswith("gate: FAILED: invented\n")
+
+
+def test_a_stale_baseline_fails_the_gate_by_name_after_any_regression() -> None:
+    # OD3 (M1-BASELINE-EXACT): no regression, but baseline.json is not the replay's.
+    stale = (Difference("invented.numerator", 3, 2), Difference("prompts", None, None))
+    text = report.summary(_run(), _info(gated=True, differences=stale))
+    assert text.endswith(
+        "gate: FAILED: baseline differs from the replay: invented.numerator, prompts\n"
+    )
+    both = _info(gated=True, regressions=(Regression("invented", 0, 2),), differences=stale)
+    assert report.summary(_run(), both).endswith("gate: FAILED: invented\n")
+
+
+def test_the_report_file_lists_the_baseline_differences(tmp_path: Path) -> None:
+    stale = (
+        Difference("lines.matched", 700, 713),
+        Difference("cost_usd", "1.7", "1.738703"),
+        Difference("models.extraction", None, None),
+    )
+    json_path, _ = report.write(tmp_path / "reports", _run(), _info(gated=True, differences=stale))
+
+    data = json.loads(json_path.read_text(encoding="utf-8"))
+    assert data["gate"]["differences"] == [
+        {"path": "lines.matched", "baseline": 700, "current": 713},
+        {"path": "cost_usd", "baseline": "1.7", "current": "1.738703"},
+        {"path": "models.extraction", "baseline": None, "current": None},
+    ]
+    assert data["gate"]["regressions"] == []
+    plain, _ = report.write(tmp_path / "plain", _run(), _info(gated=True))
+    assert json.loads(plain.read_text(encoding="utf-8"))["gate"]["differences"] == []
 
 
 def test_percentages_are_two_decimals_and_na_without_a_denominator() -> None:
