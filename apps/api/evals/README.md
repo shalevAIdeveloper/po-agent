@@ -620,9 +620,24 @@ the descriptions above them, and `scan_png_fax_bilevel` reads the bill-to ZIP co
 48897.
 
 `--fail-on-regression` fails (40) when a headline metric drops by more than 0.5 percentage
-points, or the invented count or the extra line count rises. When only `expected.json` /
-`meta.json` change and the recordings still match, `--replay --write-baseline` produces the
-new baseline, reviewed in the PR diff (Q-PR7-11); a prompt or model change needs a live run.
+points, or the invented count or the extra line count rises. With no regression it then
+fails (41) when `baseline.json` is not exactly what `--replay --write-baseline` would write
+from the same replay: every field but `created_at`, in either direction (owner decision
+OD3, Follow-up M1-BASELINE-EXACT). Counts are compared exactly, `cost_usd` as a decimal
+number; a better replay fails too until the baseline follows it, so a stale or hand-edited
+baseline can't pass. When only `expected.json` / `meta.json` change and the recordings still
+match, `--replay --write-baseline` produces the new baseline, reviewed in the PR diff
+(Q-PR7-11); a prompt or model change needs a live run.
+
+**Changing `baseline.json`** (checklist for any PR whose diff touches it):
+- [ ] Written by `uv run python -m evals.run --replay --write-baseline`, never edited by
+      hand (only `created_at` may differ from a fresh write).
+- [ ] `uv run python -m evals.run --replay --fail-on-regression` exits 0 (CI's `evals` job).
+- [ ] The diff in the PR body, with a reason for every accuracy count that moved (header,
+      line fields, `document_type`, lines, invented, correct null).
+- [ ] The mutants still fail: `invented.numerator` raised by one (qa's 2 → 3) or
+      `lines.matched` lowered by one exits 41 (`tests/evals/test_run.py`,
+      `test_a_baseline_count_unlike_the_replay_fails_the_gate_with_41`).
 
 **Re-recording** (a prompt, schema, model or request change; owner decision Q-PR9-9): delete
 `recordings/` and record **all** committed cases in one `evals-live` run with `record` set
@@ -654,11 +669,12 @@ field values, key values or private case names. All codes are distinct and non-z
 | 23 | `--fail-on-regression` and no `baseline.json` | |
 | 24 | `--fail-on-regression` and the baseline is unusable: malformed, another `baseline_version`, `scoring_version` or `schema_version`, or another fixture set | |
 | 40 | `--fail-on-regression` and a regression against the baseline (the metrics are named) | |
+| 41 | `--fail-on-regression`, no regression, but `baseline.json` differs from what `--replay --write-baseline` would write (every field but `created_at`; field paths with both counts, names and hashes without values) | after 40 |
 
 Order of a live run: 2 → 10 → 20 → 21 (case checks) → 12 → 13 (preflight) → 21 (every
 source parsed) → plan → 11 → the requests (13, 14, 15) → score → report → 16. A replay
 runs 2 → 20 → 21 → 22 (folders, `run.json`, prompts) → 23 / 24 → the replay (21, 22) →
-40. The plan's D6 ran 21 (parse) after the go-ahead; as built, every source is parsed
+40 → 41. The plan's D6 ran 21 (parse) after the go-ahead; as built, every source is parsed
 before the plan, so a broken source never costs a request. Code 30 ("scoring not
 implemented") is gone since PR 7; 11 no longer means "not implemented" (PR 8).
 
