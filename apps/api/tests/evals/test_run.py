@@ -291,11 +291,16 @@ def test_exit_codes_are_distinct_and_never_zero() -> None:
         "EXIT_NO_BASELINE",
         "EXIT_BASELINE_UNUSABLE",
         "EXIT_REGRESSION",
+        "EXIT_BASELINE_STALE",
     }
     assert 0 not in _EXIT_CODES.values()
     assert len(set(_EXIT_CODES.values())) == len(_EXIT_CODES)
-    assert (run.EXIT_BASELINE_UNUSABLE, run.EXIT_REGRESSION) == (24, 40)
-    assert set(_EXIT_CODES.values()) == {2, 10, 11, 12, 13, 14, 15, 16, 20, 21, 22, 23, 24, 40}
+    assert (run.EXIT_BASELINE_UNUSABLE, run.EXIT_REGRESSION, run.EXIT_BASELINE_STALE) == (
+        24,
+        40,
+        41,
+    )
+    assert set(_EXIT_CODES.values()) == {2, 10, 11, 12, 13, 14, 15, 16, 20, 21, 22, 23, 24, 40, 41}
 
 
 # --- arguments -----------------------------------------------------------------------------
@@ -983,6 +988,173 @@ def test_write_baseline_then_the_gate_passes_and_a_changed_answer_fails(
     assert out.endswith("gate: FAILED: invented\n")
 
 
+# --- exact baseline (OD3, M1-BASELINE-EXACT) -----------------------------------------------
+
+_STALE_HINT = "(no regression; re-write it with --replay --write-baseline)"
+
+
+def _edit_baseline(path: str, change: Any) -> tuple[Any, Any]:
+    """Edit one field of the written baseline; `change` is a delta for counts, else the new
+    value. Returns (the file's value now, the replay's value)."""
+    data = json.loads(run.BASELINE_PATH.read_text(encoding="utf-8"))
+    *parents, leaf = path.split(".")
+    node = data
+    for key in parents:
+        node = node[key]
+    replayed = node[leaf]
+    node[leaf] = replayed + change if isinstance(replayed, int) else change
+    run.BASELINE_PATH.write_text(json.dumps(data), encoding="utf-8")
+    return node[leaf], replayed
+
+
+@pytest.mark.parametrize(
+    ("path", "change"),
+    [
+        ("invented.numerator", 1),  # qa's mutant: a loosened invented count
+        ("invented.denominator", 1),
+        ("correct_null.numerator", -1),
+        ("lines.matched", -1),  # a lowered baseline F1: never a regression
+        ("lines.expected", 1),
+        ("lines.known_gap", 1),
+        ("header_accuracy.denominator", 1),
+        ("case_count", 1),
+        ("failed_cases", 1),
+        ("calls", 1),
+        ("latency_ms", 1),
+        ("cost_usd", "9.99"),
+    ],
+)
+def test_a_baseline_count_unlike_the_replay_fails_the_gate_with_41(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, path: str, change: Any
+) -> None:
+    fixtures = tmp_path / "fixtures"
+    _case(fixtures, "clean_pdf")
+    _record("clean_pdf")
+    _write_baseline(capsys, fixtures)
+    before, after = _edit_baseline(path, change)
+
+    code, out, err = _run(capsys, "--replay", "--fail-on-regression", "--fixtures", str(fixtures))
+
+    assert code == run.EXIT_BASELINE_STALE == 41
+    assert err == (
+        f"evals: baseline.json differs from the replay {_STALE_HINT}: {path} {before} -> {after}\n"
+    )
+    _assert_one_line(err)
+    assert out.endswith(f"gate: FAILED: baseline differs from the replay: {path}\n")
+    assert "clean_pdf" not in err + out
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        ("models.extraction", "claude-other-extract"),
+        ("models.mapping", "claude-other-map"),
+        ("mode", "live"),
+        ("prompts", [{"prompt_version": "extract_po/v1", "sha256": "e" * 64}]),
+    ],
+)
+def test_a_changed_name_fails_the_gate_with_41_and_never_prints_the_value(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, path: str, value: Any
+) -> None:
+    fixtures = tmp_path / "fixtures"
+    _case(fixtures, "clean_pdf")
+    _record("clean_pdf")
+    _write_baseline(capsys, fixtures)
+    _edit_baseline(path, value)
+
+    code, out, err = _run(capsys, "--replay", "--fail-on-regression", "--fixtures", str(fixtures))
+
+    assert code == run.EXIT_BASELINE_STALE
+    assert err == f"evals: baseline.json differs from the replay {_STALE_HINT}: {path}\n"
+    for shown in ("claude-other", "claude-test-extract", "claude-test-map", "e" * 64, "live"):
+        assert shown not in err
+    for prompt in _prompt_hashes():
+        assert prompt not in err + out
+
+
+def _prompt_hashes() -> list[str]:
+    from evals import baseline as baselines
+
+    return [p.sha256 for p in baselines.prompt_refs()]
+
+
+def test_every_difference_is_named_in_one_line_in_file_order(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    fixtures = tmp_path / "fixtures"
+    _case(fixtures, "clean_pdf")
+    _record("clean_pdf")
+    _write_baseline(capsys, fixtures)
+    calls, replayed_calls = _edit_baseline("calls", 2)
+    matched, replayed_matched = _edit_baseline("lines.matched", -1)
+    _edit_baseline("models.mapping", "claude-other-map")
+
+    code, _, err = _run(capsys, "--replay", "--fail-on-regression", "--fixtures", str(fixtures))
+
+    assert code == run.EXIT_BASELINE_STALE
+    assert err == (
+        f"evals: baseline.json differs from the replay {_STALE_HINT}: models.mapping, "
+        f"lines.matched {matched} -> {replayed_matched}, calls {calls} -> {replayed_calls}\n"
+    )
+
+
+def test_a_regression_wins_over_a_stale_baseline(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    fixtures = tmp_path / "fixtures"
+    _case(fixtures, "clean_pdf")
+    _record("clean_pdf")
+    _write_baseline(capsys, fixtures)
+    _edit_baseline("latency_ms", 5)
+    # The model now invents a payment term: a regression, and the counts differ too.
+    shutil.rmtree(run.RECORDINGS_DIR / "clean_pdf")
+    _record("clean_pdf", answer=_truth(payment_terms="Net 30"))
+
+    code, out, err = _run(capsys, "--replay", "--fail-on-regression", "--fixtures", str(fixtures))
+
+    assert code == run.EXIT_REGRESSION
+    assert err == "evals: regression against the baseline: invented\n"
+    assert out.endswith("gate: FAILED: invented\n")
+
+
+def test_a_better_replay_than_the_baseline_fails_until_it_is_re_written(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    # An improvement is no regression (40 never fires), but baseline.json must follow it
+    # in the same PR; re-baseline by replay (Q-PR7-11) then passes.
+    fixtures = tmp_path / "fixtures"
+    _case(fixtures, "clean_pdf")
+    _record("clean_pdf", answer=_truth(payment_terms="Net 30"))
+    _write_baseline(capsys, fixtures)
+    shutil.rmtree(run.RECORDINGS_DIR / "clean_pdf")
+    _record("clean_pdf")
+
+    code, _, err = _run(capsys, "--replay", "--fail-on-regression", "--fixtures", str(fixtures))
+    assert code == run.EXIT_BASELINE_STALE
+    assert "invented.numerator 1 -> 0" in err
+
+    _write_baseline(capsys, fixtures)
+    code, out, err = _run(capsys, "--replay", "--fail-on-regression", "--fixtures", str(fixtures))
+    assert (code, err) == (0, "")
+    assert out.endswith("gate: passed\n")
+
+
+def test_a_baseline_only_written_later_passes(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    # created_at is never compared: a baseline written at another time still passes.
+    fixtures = tmp_path / "fixtures"
+    _case(fixtures, "clean_pdf")
+    _record("clean_pdf")
+    _write_baseline(capsys, fixtures)
+    _edit_baseline("created_at", "2020-01-01T00:00:00Z")
+
+    code, out, err = _run(capsys, "--replay", "--fail-on-regression", "--fixtures", str(fixtures))
+
+    assert (code, err) == (0, "")
+    assert out.endswith("gate: passed\n")
+
+
 def test_a_failed_extraction_is_scored_not_skipped(
     capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
@@ -1055,7 +1227,7 @@ def test_a_coroutine_that_waits_is_refused(capsys: pytest.CaptureFixture[str]) -
 
 _KEYS = [None, "", " ", _KEY_VALUE]
 _FIXTURE_STATES = ["absent_dir", "empty", "private_only", "incomplete", "complete"]
-_BASELINES = ["none", "matching", "unusable", "regressing"]
+_BASELINES = ["none", "matching", "unusable", "regressing", "stale"]
 
 
 def _build_fixtures(root: Path, state: str) -> Path:
@@ -1088,6 +1260,11 @@ def _build_baseline(capsys: pytest.CaptureFixture[str], fixtures: Path, kind: st
     if kind == "regressing":
         data = json.loads(run.BASELINE_PATH.read_text(encoding="utf-8"))
         data["invented"]["numerator"] = 0  # the recorded answer invents one value
+        run.BASELINE_PATH.write_text(json.dumps(data), encoding="utf-8")
+    if kind == "stale":
+        # OD3: no regression, but not the file --write-baseline wrote (exit 41).
+        data = json.loads(run.BASELINE_PATH.read_text(encoding="utf-8"))
+        data["lines"]["known_gap"] += 1
         run.BASELINE_PATH.write_text(json.dumps(data), encoding="utf-8")
 
 

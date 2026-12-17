@@ -299,3 +299,147 @@ def test_the_baseline_f1_leaves_known_gap_lines_out() -> None:
     lines = bl.LineCounts(expected=10, matched=10, extra=0, known_gap=5)
     assert lines.f1 == 1
     assert bl.LineCounts(expected=10, matched=8, extra=2, known_gap=9).f1 == Fraction(16, 20)
+
+
+# OD3 (M1-BASELINE-EXACT): a committed baseline must equal what --write-baseline writes
+# from the same replay, every field but created_at, in either direction.
+
+_LATER = datetime(2026, 12, 17, 9, 30, tzinfo=UTC)
+
+
+def _edit(baseline: bl.Baseline, path: str, value: Any) -> bl.Baseline:
+    data = baseline.model_dump()
+    *parents, leaf = path.split(".")
+    node = data
+    for key in parents:
+        node = node[key]
+    node[leaf] = value
+    return bl.Baseline.model_validate(data)
+
+
+def _leaf(baseline: bl.Baseline, path: str) -> Any:
+    node: Any = baseline.model_dump(mode="json")
+    for key in path.split("."):
+        node = node[key]
+    return node
+
+
+_COUNT_PATHS = [
+    "case_count",
+    "header_accuracy.numerator",
+    "header_accuracy.denominator",
+    "line_field_accuracy.numerator",
+    "line_field_accuracy.denominator",
+    "document_type_accuracy.numerator",
+    "document_type_accuracy.denominator",
+    "lines.expected",
+    "lines.matched",
+    "lines.extra",
+    "lines.known_gap",
+    "invented.numerator",
+    "invented.denominator",
+    "correct_null.numerator",
+    "correct_null.denominator",
+    "failed_cases",
+    "calls",
+    "latency_ms",
+]
+
+
+def test_a_baseline_equal_to_its_replay_has_no_differences() -> None:
+    assert bl.differences(_baseline(), _baseline()) == []
+
+
+def test_created_at_alone_is_never_a_difference() -> None:
+    later = bl.from_run(
+        _run(), fixture_set_sha256=_HASH, models=_MODELS, mode="replay", created_at=_LATER
+    )
+    assert bl.differences(_baseline(), later) == []
+
+
+@pytest.mark.parametrize("path", _COUNT_PATHS)
+@pytest.mark.parametrize("step", [1, -1], ids=["baseline_higher", "baseline_lower"])
+def test_any_count_that_differs_either_way_is_named_with_both_counts(path: str, step: int) -> None:
+    replayed = _baseline(
+        _counts(document_type_correct=9, invented=3, correct_null=1496, lines_extra=4, failed=1)
+    )
+    replayed = _edit(_edit(replayed, "calls", 12), "latency_ms", 3400)
+    current = _leaf(replayed, path)
+    committed = _edit(replayed, path, current + step)
+
+    assert bl.differences(committed, replayed) == [bl.Difference(path, current + step, current)]
+
+
+def test_a_loosened_invented_count_is_a_difference_though_the_gate_passes() -> None:
+    # qa's mutant (M1-BASELINE-EXACT): invented raised 3 -> 4 in the file.
+    replayed = _baseline()
+    committed = _edit(replayed, "invented.numerator", 4)
+
+    assert bl.gate(committed, _counts()) == []
+    assert bl.differences(committed, replayed) == [bl.Difference("invented.numerator", 4, 3)]
+
+
+def test_every_changed_count_is_named_in_file_order() -> None:
+    replayed = _baseline()
+    committed = _edit(_edit(replayed, "invented.denominator", 1501), "lines.matched", 180)
+
+    assert [d.path for d in bl.differences(committed, replayed)] == [
+        "lines.matched",
+        "invented.denominator",
+    ]
+
+
+@pytest.mark.parametrize("equal", ["1.738703", "1.7387030", "1.73870300"])
+def test_cost_is_compared_as_a_decimal_number(equal: str) -> None:
+    replayed = _edit(_baseline(), "cost_usd", "1.738703")
+    assert bl.differences(_edit(replayed, "cost_usd", equal), replayed) == []
+
+
+def test_a_different_cost_is_named_with_both_decimal_strings() -> None:
+    replayed = _edit(_baseline(), "cost_usd", "1.738703")
+    committed = _edit(replayed, "cost_usd", "1.7")
+
+    assert bl.differences(committed, replayed) == [bl.Difference("cost_usd", "1.7", "1.738703")]
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        ("prompts", [{"prompt_version": "extract_po/v1", "sha256": "b" * 64}]),
+        ("models.extraction", "claude-other-extract"),
+        ("models.mapping", "claude-other-map"),
+        ("mode", "live"),
+        ("scoring_version", "eval_scoring.v0"),
+        ("schema_version", "po_extraction.v0"),
+        ("fixture_set_sha256", "c" * 64),
+    ],
+)
+def test_a_changed_name_or_hash_is_named_without_its_values(path: str, value: Any) -> None:
+    replayed = _baseline()
+    committed = _edit(replayed, path, value)
+
+    assert bl.differences(committed, replayed) == [bl.Difference(path, None, None)]
+
+
+def test_every_baseline_field_but_created_at_is_compared() -> None:
+    # A field added to eval_baseline.v1 later is compared by default.
+    assert frozenset({"created_at"}) == bl.NOT_COMPARED
+    compared = set(bl.Baseline.model_fields) - bl.NOT_COMPARED
+    replayed = _edit(_baseline(_counts(document_type_correct=9)), "cost_usd", "1.5")
+    seen = set()
+    for path in _COUNT_PATHS:
+        committed = _edit(replayed, path, _leaf(replayed, path) + 1)
+        seen |= {d.path.split(".")[0] for d in bl.differences(committed, replayed)}
+    for path, value in [
+        ("prompts", []),
+        ("models.extraction", "claude-x"),
+        ("mode", "live"),
+        ("scoring_version", "x"),
+        ("schema_version", "x"),
+        ("fixture_set_sha256", "d" * 64),
+        ("cost_usd", "2"),
+    ]:
+        seen |= {
+            d.path.split(".")[0] for d in bl.differences(_edit(replayed, path, value), replayed)
+        }
+    assert seen == compared - {"baseline_version"}
