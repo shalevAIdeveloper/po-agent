@@ -73,11 +73,24 @@ SPEC §6 gets a pointer to this ADR in the same PR that builds the tables (PR 10
 
   Every new policy for `authenticated` uses `org_id in (select private.user_org_ids(...))`, evaluated once per statement, not once per row. **Closes D3** (orders and lines use it from M2).
 - **Every policy states both clauses** (`USING` and `WITH CHECK`) where the command has them (`qa` 10). A read-only policy is `FOR SELECT … USING (…)`.
-- **Members** (`reviewer`+; every org role is) SELECT their orgs' `documents` and `extractions`. On `documents`, an `awaiting_upload` row is visible **only to its uploader** (`status <> 'awaiting_upload' or uploaded_by = (select auth.uid())`, `sec` N1). Another member's pending upload is neither listed nor usable by anyone else; the storage policy's `EXISTS` sees the same rows. On `extractions` they get column-level SELECT on everything **except `raw_output`, `cost_usd`, `input_tokens` and `output_tokens`** (OD23).
+- **Members** (`reviewer`+; every org role is) SELECT their orgs' `documents` and `extractions`. On `documents`, an `awaiting_upload` row is visible **only to its uploader** (`status <> 'awaiting_upload' or uploaded_by = (select auth.uid())`, `sec` N1). Another member's pending upload is neither listed nor usable by anyone else; the storage policy's `EXISTS` sees the same rows. On `extractions` they get column-level SELECT on everything **except `raw_output`, `cost_usd`, `input_tokens` and `output_tokens`** (OD23). On `documents`, see "Member columns on documents" below.
+- **Member columns on documents** (whole-diff `sec` L-3, owner decision 2026-12-20, migration `20261220132104_documents_member_columns`, pgTAP 20). PR 10 granted SELECT on the whole table, so through the Data API a member could read what the API never returns. They now get a column list: `id, org_id, source, mime, size_bytes, original_filename, page_count, uploaded_by, status, error_code, received_at, created_at, updated_at`. The withheld columns are:
+  - **`sha256`**: a content fingerprint. Filtering on it is refused too, so nobody can confirm a guess of a file's content.
+  - **`storage_path`**: the object's location.
+  - **`sender_email`**: personal data (M6).
+
+  **`uploaded_by` stays readable, accepted by the owner.** Both storage policies (`documents_insert_own_pending`, `documents_select_own_pending`) read it in a subquery that runs as the uploading user. Revoking it refused every upload (checked locally: `permission denied for table documents`). So a member can see who uploaded a document in their own org. Hiding it would need a `SECURITY DEFINER` lookup in both storage policies.
+
+  Not affected:
+  - the table's own policy, because only the columns a query names are checked;
+  - the definer functions, which run as `postgres`;
+  - `po_worker`, which has its own column grants (ADR 0013).
+
+  A new column on `documents` is invisible to members until it is granted.
 - **Admins and owners** also SELECT `llm_calls` (policy with `user_org_ids(array['owner','admin'])`). Costs, tokens and the final call's raw output are readable there. Column grants can't depend on the org role, so this is how Q18 and OD23 are kept without a view.
 - **`jobs`** is granted to no client role at all. Members see the document's status instead.
 - **No client INSERT, UPDATE or DELETE** on any of the four tables. The API writes only through `private.register_document` and `private.confirm_upload` (below). An operator re-runs a failed document only through `private.admin_rerun_document` (below). The worker writes as `po_worker` (ADR 0013). Later API writes get their own functions.
-- **Storage:** members get **no SELECT** on `storage.objects` in M1 (OD21). M3 decides how reviewers view originals (Follow-up M3-SIGNED-URLS).
+- **Storage:** members get **no SELECT** on `storage.objects` in M1 (OD21), except the uploader reading back their own pending object (PR 13, `documents_select_own_pending`, ADR 0013). M3 decides how reviewers view originals (Follow-up M3-SIGNED-URLS).
 
 ### Upload: `private.register_document` and `private.confirm_upload` (OD7, OD20)
 The upload API (PR 13):

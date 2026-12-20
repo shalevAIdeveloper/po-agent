@@ -202,21 +202,34 @@ $$;
 select pg_temp.pgtap_doc('feed0000-0000-4000-8000-0000000010a0', 9, 'feed0000-0000-4000-8000-000000001003');
 select pg_temp.pgtap_age('feed0000-0000-4000-8000-0000000010a0', 9, interval '1 hour');
 -- storage-api's createObject INSERT for the caller's own pending row (as in 09).
+-- Members can't select storage_path or sha256 (20261220132104, pgTAP 20), so the row is
+-- looked up as postgres (the caller can see it anyway: their own pending row); the INSERT
+-- itself still runs as the caller, under the storage policy.
+create function pg_temp.pgtap_own_row(p_sha integer)
+returns table (path text, uploader uuid)
+language sql
+security definer
+as $$
+  select d.storage_path, d.uploaded_by
+  from public.documents d
+  where d.org_id = 'feed0000-0000-4000-8000-0000000010a0' and d.sha256 = lpad(p_sha::text, 64, '0');
+$$;
 create function pg_temp.pgtap_put_own(p_sha integer)
 returns void
 language sql
 as $$
   insert into storage.objects (bucket_id, name, owner, owner_id, metadata, version)
-  select 'documents', d.storage_path, d.uploaded_by, d.uploaded_by::text,
+  select 'documents', r.path, r.uploader, r.uploader::text,
          '{"mimetype": "application/pdf", "contentLength": 100}', 'v1'
-  from public.documents d
-  where d.org_id = 'feed0000-0000-4000-8000-0000000010a0' and d.sha256 = lpad(p_sha::text, 64, '0');
+  from pg_temp.pgtap_own_row(p_sha) r;
 $$;
 set local role authenticated;
 select pg_temp.pgtap_as('feed0000-0000-4000-8000-000000001003');
+-- The policy's refusal, by message: a "permission denied" (also 42501) must not pass here.
 select throws_ok(
   $$ select pg_temp.pgtap_put_own(9) $$,
-  '42501', null, 'an own pending row idle 1 hour can''t take an upload (45-minute window)'
+  '42501', 'new row violates row-level security policy for table "objects"',
+  'an own pending row idle 1 hour can''t take an upload (45-minute window)'
 );
 select results_eq(
   $$ select duplicate, status from pg_temp.pgtap_register('feed0000-0000-4000-8000-0000000010a0', 9) $$,
@@ -246,11 +259,16 @@ select is(
 );
 
 -- ===== duplicates, before the cap (Q10, OD19) =====
+-- Members can't select sha256 (20261220132104, pgTAP 20): look the document up as postgres.
+create temp table pgtap_doc_1 as
+  select id from public.documents
+  where org_id = 'feed0000-0000-4000-8000-0000000010a0' and sha256 = lpad('1', 64, '0');
+grant select on pgtap_doc_1 to authenticated;
 set local role authenticated;
 select pg_temp.pgtap_as('feed0000-0000-4000-8000-000000001003');
 select results_eq(
   $$ select document_id, duplicate, status from pg_temp.pgtap_register('feed0000-0000-4000-8000-0000000010a0', 1) $$,
-  $$ select id, false, 'awaiting_upload'::text from public.documents where sha256 = lpad('1', 64, '0') $$,
+  $$ select id, false, 'awaiting_upload'::text from pgtap_doc_1 $$,
   'own pending upload: the same document, duplicate = false (resume)'
 );
 select pg_temp.pgtap_as('feed0000-0000-4000-8000-000000001004');
