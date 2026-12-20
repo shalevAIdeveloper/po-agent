@@ -173,6 +173,11 @@ The owner does every step, in this order. Nothing secret goes into chat; read-ba
 0. **Repo** (GitHub): PR 16a, `fix/baseline-exact` and the sync `dev → m1/engine` (a merge commit) are merged; whole-diff `sec` + `qa` done; the final PR `m1/engine → dev` fully green, `evals` included.
 1. **Supabase awake:** `po-agent-dev` home shows active, not "Paused" (a paused project fails `migrate`, and then nothing deploys).
 2. **`migrate` dry run:** Actions → migrate → Run workflow, branch `dev`, **apply unticked**. Green, `Pending migrations: 0`, `Target: dev (ynscpsuhflxyklsfhdei), apply=false`.
+   - **No bucket already exists** (the dry run doesn't run the migrations' `insert into storage.buckets`, which fail on purpose if the bucket exists, and would leave `migrate` half applied): Supabase → SQL Editor on `po-agent-dev`, read-only:
+     ```sql
+     select id from storage.buckets where id in ('documents','parses');
+     ```
+     Must return **0 rows**. Any row → don't merge; a bucket made by hand (the old `.env.example` default was `STORAGE_BUCKET=documents`) is dealt with first.
 3. **What the merge applies:** `git fetch origin; git diff --name-only origin/dev...origin/m1/engine -- supabase/migrations`. Only new files; equal to the PR body's list.
 4. **No PR environments** (§1.5): both toggles off; only `dev` exists.
 5. **CLI ready:** `railway --version` (≥ 5.42.1), `railway whoami`, `cd C:\dev\po-agent\.railway; pnpm install --frozen-lockfile`; the `$env:_` note of §5.
@@ -187,12 +192,15 @@ The owner does every step, in this order. Nothing secret goes into chat; read-ba
     api: `APP_ENV`, `LOG_LEVEL`, `DATABASE_URL`, `DATABASE_CA_CERT`, `SUPABASE_URL`, `WEB_ORIGIN`, `SUPABASE_PUBLISHABLE_KEY`, `EXTRACTION_DAILY_LIMIT_PER_ORG` (plus `RAILWAY_*`), and no `SUPABASE_SECRET_KEY` or `*JWT_SECRET`. worker (same command with `--service worker`): `APP_ENV`, `LOG_LEVEL`, `DATABASE_URL` (still the reference), `DATABASE_CA_CERT`, `SUPABASE_URL`, `WEB_ORIGIN`, and no `EXTRACTION_ENABLED` (or `false`).
 11. **The worker is exec'ed** (pre-check for the restart loop): `railway ssh --service worker --environment dev`, then only `cat /proc/1/comm`, then `exit`. Must print `python`. **Never** run `env`, `printenv`, `set` or read an `environ` file in that session: it carries the service's variables. `sh`/`bash`/`dash` → don't merge; a start-command fix comes first. If `railway ssh` isn't available on this plan, note it and rely on §8.2 step 1.
 12. **`private` not exposed:** Supabase → Project Settings → Data API → exposed schemas are `public` (and `graphql_public`) only.
+    - **No S3 access keys:** Supabase → Storage → S3 (connection settings) on `po-agent-dev` lists **no access keys**. An S3 key bypasses storage RLS on `documents` and `parses` (Follow-up M1-S3-PROTOCOL). A key exists → revoke it (or note why it must stay) before the merge.
 13. **Accounts for 16b:** invite a second address of yours (user B; `invite-pilot-user.md`), set its password, create org **"Smoke B"** with it; with your own account create a fresh org **"Smoke A"** (cap: 5 orgs per creator). Note both org ids (`/app`).
 14. **Merge** (owner only), then straight to §8.2.
 
 Not before the merge: the `po_worker` password (the role exists only after `migrate`), the worker's `DATABASE_URL`, `SUPABASE_SECRET_KEY`, `LLM_API_KEY` (create the dedicated dev-workspace key ahead and check its monthly spend limit), `EXTRACTION_ENABLED=true`.
 
 ### 8.2 Right after the merge (PR 16b), in order
+**No upload through the web or the API until step 7 passes** (other than the one `hosted_storage_check` makes as part of step 7). The merge makes uploads possible at once (nothing like `EXTRACTION_ENABLED` gates them), but the upload rules rest on hosted facts that step 7 checks first: the signed-upload lifetime of 7200 s, the `storage.operation` value the read-back policy uses, and no extra storage policies.
+
 1. **Watch the merge commit:** `migrate` green (apply, histories match, advisors no error). api, worker and web deployments WAITING during CI and `migrate`, then SUCCESS; record whether they waited for `migrate` (unverified so far). api `/health` ok, `/docs` 404, no `startup.refused` in its log; web `/healthz` ok. **Worker log: `worker.process` with a non-shell parent, then `worker.disabled`, no restarts, no `worker.not_exec`.** A loop → emergency stop for the worker (§6) and a start-command fix PR into `dev` before anything else. Extraction is off, so no document is affected.
 2. **`po_worker` password:** `supabase-project.md` §4b.1.
 3. **Apply the IaC:** `git switch dev; git pull`, then from `.railway`: `config plan` → read every line. Expected: the worker gains `EXTRACTION_DAILY_COST_LIMIT_USD`, `LLM_EFFORT`, `LLM_MAX_OUTPUT_TOKENS` (and the models / provider / `EXTRACTION_ENABLED="false"` lines if PR 11's never were applied); `preserve()` lines for the worker's `SUPABASE_SECRET_KEY` and `LLM_API_KEY` that keep or show no value (what a `preserve()` on a missing variable shows is unverified: stop on anything that would set or remove a value); the api's two variables unchanged; the known display-only diff (§6); **nothing removed**. Approve → `config apply`.
@@ -206,7 +214,7 @@ Not before the merge: the `po_worker` password (the role exists only after `migr
     ```powershell
     uv run python -m tools.deployed_smoke --api-url https://<api-domain> --supabase-url https://ynscpsuhflxyklsfhdei.supabase.co --publishable-key <sb_publishable_…> --email <your email> --org <Smoke A org id> --confirm-host <api-domain> --confirm-host ynscpsuhflxyklsfhdei.supabase.co
     ```
-    It asks for your password (hidden), prints the plan (six files, about 6–8 live calls, ≤ $0.50) and asks `y/N`. Pass: six lines, each final within 120 s with `schema: valid` (or `failed` with a known code, printed as WARN), exit 0. A duplicate means the org isn't fresh: use a new org. Then **one upload by hand** through the deployed web (the browser path of ADR 0018, which the script can't see): it must reach `extracted` or a known `failed`, not a 403.
+    It asks for your password (hidden), prints the plan (six files, about 6–8 live calls, ≤ $0.50) and asks `y/N`. Pass: six lines, each final within 120 s with `schema: valid` (or `failed` with a known code, printed as WARN), exit 0. A duplicate means the org isn't fresh: use a new org. A document that stays at "Being read" (timeout) → read the worker log for `worker.config_error` (`llm_auth`, `llm_config`, `storage_auth`): a configuration error requeues the job without an error on the document, so the web shows no reason (M3-CONFIG-PAUSED). Then **one upload by hand** through the deployed web (the browser path of ADR 0018, which the script can't see): it must reach `extracted` or a known `failed`, not a 403.
 11. **After the smoke:** `supabase-project.md` §4c step 4 (the `parses` checks, on the storage check's "Smoke B" document), then the parse-sandbox check (M1-PARSE-NET):
     ```bash
     railway ssh --service worker --environment dev
