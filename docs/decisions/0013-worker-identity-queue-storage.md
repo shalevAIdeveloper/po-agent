@@ -186,6 +186,8 @@ Plain variables:
 
 Declared in `.railway/railway.ts` by PR 11 / 16a; values set by the owner after the final merge. That the model ids equal the committed `baseline.json`'s is a **16b checklist step** (checked by hand before `EXTRACTION_ENABLED=true`), not something IaC can assert.
 
+**As built (PR 16a, noted 2026-12-20 after the whole-diff review):** `STORAGE_BUCKET` and `WORKER_LEASE_SECONDS` are **not** Railway variables: the bucket is a constant and the lease keeps its default (`railway.test.ts` fails if either is declared; F1 of `docs/plans/m1-pr16a.md`). The worker also gets `LLM_MAX_OUTPUT_TOKENS`. The api's two values (`SUPABASE_PUBLISHABLE_KEY`, `EXTRACTION_DAILY_LIMIT_PER_ORG`) are set by the owner **before** the final merge (`docs/runbooks/railway.md` §8.1 steps 6–8), since the merged api refuses to start without them; the worker's secrets after it (§8.2).
+
 ### Process hardening
 - The worker must be **`exec`ed**, with no shell or launcher holding the secrets (ADR 0012).
   - The API image's `CMD` already uses `sh -c "exec …"`.

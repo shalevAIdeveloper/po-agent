@@ -168,7 +168,7 @@ class Stack:
         return await self.rows(
             "select id, status, error_code, parsed, parse_path, raw_output, validation_errors,"
             " model, prompt_version, prompt_sha256, cost_usd, input_tokens, output_tokens,"
-            " schema_version, warnings, sources, grounding_checked"
+            " latency_ms, schema_version, warnings, sources, grounding_checked"
             " from public.extractions where document_id = $1 order by created_at",
             doc,
         )
@@ -176,7 +176,8 @@ class Stack:
     async def calls(self, doc: UUID) -> list[asyncpg.Record]:
         return await self.rows(
             "select c.purpose, c.attempt, c.outcome, c.error_code, c.fenced, c.cost_usd,"
-            " c.reserve_usd, c.retries_taken, c.extraction_id"
+            " c.reserve_usd, c.retries_taken, c.extraction_id, c.provider, c.model,"
+            " c.prompt_version, c.latency_ms, c.input_tokens, c.output_tokens, c.raw_output"
             " from public.llm_calls c join public.extractions e on e.id = c.extraction_id"
             " where e.document_id = $1 order by c.created_at",
             doc,
@@ -253,7 +254,8 @@ async def test_each_input_type_ends_extracted(stack: Stack, kind: str) -> None:
     data = _source(name, ext)
     doc = await stack.upload(data, ext)
 
-    run = await stack.run([_ok(oracle_answer(name))])
+    answer = oracle_answer(name)
+    run = await stack.run([_ok(answer)])
 
     assert run.claimed and len(run.llm.requests) == 1
     document = await stack.document(doc)
@@ -277,6 +279,25 @@ async def test_each_input_type_ends_extracted(stack: Stack, kind: str) -> None:
     assert call["purpose"] == ("map_columns" if kind in ("csv", "xlsx") else "extract")
     assert call["cost_usd"] is not None and call["cost_usd"] == extraction["cost_usd"]
     assert call["reserve_usd"] > 0
+    # M1 acceptance criterion 2 on the real table: the run's record of model, prompt, raw
+    # output, latency, tokens and cost (whole-diff qa M-1).
+    sheet = kind in ("csv", "xlsx")
+    assert extraction["prompt_version"] == ("map_columns/v1" if sheet else "extract_po/v2")
+    assert extraction["model"] == ("claude-haiku-5-5" if sheet else "claude-sonnet-5-5")
+    assert extraction["raw_output"] == answer
+    assert (extraction["input_tokens"], extraction["output_tokens"]) == (1200, 300)
+    assert extraction["latency_ms"] is not None and extraction["latency_ms"] >= 0
+    assert (call["provider"], call["model"], call["prompt_version"]) == (
+        "fake",
+        extraction["model"],
+        extraction["prompt_version"],
+    )
+    assert (call["input_tokens"], call["output_tokens"], call["latency_ms"]) == (
+        1200,
+        300,
+        extraction["latency_ms"],
+    )
+    assert call["raw_output"] == answer
 
     record = await stack.object(PARSE_BUCKET, parse_path(stack.world.org_a, doc))
     assert record is not None
@@ -441,6 +462,33 @@ async def test_a_transient_error_then_success_counts_both_calls(stack: Stack) ->
     # The unpriced transport_error row counts at its reserve (ADR 0014).
     expected = transport["reserve_usd"] + ok["cost_usd"]
     assert await _spent(stack, stack.world.org_a) == expected
+
+
+# ===== M1 acceptance criteria 2 and 3: the schema retry is two llm_calls rows =====
+async def test_invalid_then_valid_writes_both_calls_and_sums_them(stack: Stack) -> None:
+    doc = await stack.upload(PO_SOURCE)
+    bad = FakeResponse(raw_output='{"not": "a po"}', input_tokens=1000, output_tokens=20)
+
+    run = await stack.run([bad, _ok(PO_ANSWER)])
+
+    assert run.claimed and len(run.llm.requests) == 2
+    assert (await stack.document(doc))["status"] == "extracted"
+    (extraction,) = await stack.extractions(doc)
+    assert extraction["status"] == "succeeded"
+    first, second = await stack.calls(doc)
+    assert [(c["purpose"], c["attempt"], c["outcome"]) for c in (first, second)] == [
+        ("extract", 1, "invalid_output"),
+        ("extract", 2, "ok"),
+    ]
+    assert first["extraction_id"] == second["extraction_id"] == extraction["id"]
+    assert (first["raw_output"], second["raw_output"]) == ('{"not": "a po"}', PO_ANSWER)
+    # The extraction's totals are the sums over both calls; its raw output is the last one.
+    assert (extraction["input_tokens"], extraction["output_tokens"]) == (2200, 320)
+    assert extraction["cost_usd"] == first["cost_usd"] + second["cost_usd"]
+    assert extraction["latency_ms"] == first["latency_ms"] + second["latency_ms"]
+    assert extraction["raw_output"] == PO_ANSWER
+    assert extraction["prompt_version"] == "extract_po/v2"
+    assert await _spent(stack, stack.world.org_a) == extraction["cost_usd"]
 
 
 # ===== criterion 8: a run that loses its job during a call =====
