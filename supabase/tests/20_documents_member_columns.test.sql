@@ -64,15 +64,15 @@ select results_eq(
              null::text, 'feed0000-0000-4000-8000-000000002001'::uuid) $$,
   'the member reads their document with the API''s columns and uploaded_by'
 );
-select throws_ok($$ select sha256 from public.documents $$, '42501', null,
+select throws_ok($$ select sha256 from public.documents $$, '42501', 'permission denied for table documents',
   'documents.sha256: permission denied for a member');
-select throws_ok($$ select storage_path from public.documents $$, '42501', null,
+select throws_ok($$ select storage_path from public.documents $$, '42501', 'permission denied for table documents',
   'documents.storage_path: permission denied for a member');
-select throws_ok($$ select sender_email from public.documents $$, '42501', null,
+select throws_ok($$ select sender_email from public.documents $$, '42501', 'permission denied for table documents',
   'documents.sender_email: permission denied for a member');
-select throws_ok($$ select * from public.documents $$, '42501', null,
+select throws_ok($$ select * from public.documents $$, '42501', 'permission denied for table documents',
   'documents select *: permission denied for a member (PostgREST select=*)');
-select throws_ok($$ select id from public.documents where sha256 = repeat('a', 64) $$, '42501', null,
+select throws_ok($$ select id from public.documents where sha256 = repeat('a', 64) $$, '42501', 'permission denied for table documents',
   'documents: a filter on sha256 is refused too (no guessing a file by its hash)');
 
 -- The storage policies read d.uploaded_by / d.updated_at as this user: they still pass.

@@ -138,7 +138,9 @@ _CONFIRM = text(
     "select c.status, c.error_code"
     " from private.confirm_upload(:org_id, :document_id, :object_sha256) c"
 )
-# The columns behind `Document`, in its field order.
+# The columns behind `Document`, in its field order. Members select a column list of
+# public.documents (migration 20261220132104, pgTAP 20, ADR 0014): a column added here needs
+# a grant in a new migration first, or every member gets 42501.
 _COLUMNS = (
     "d.id, d.status, d.error_code, d.mime, d.size_bytes, d.original_filename,"
     " d.page_count, d.source, d.received_at, d.created_at, d.updated_at"

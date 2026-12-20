@@ -101,6 +101,16 @@ Migrations create `po_api` **without a password**, so it can't log in until you 
    select policyname, cmd, roles from pg_policies where schemaname = 'storage' and tablename = 'objects' order by policyname;
    ```
    Expected: `documents` private, 20971520, the six upload types (pdf, png, jpeg, message/rfc822, xlsx, text/csv); `parses` private, 20971520, `{application/json}`. Policies: exactly `documents_insert_own_pending` (INSERT) and `documents_select_own_pending` (SELECT), both for `authenticated`; **no policy mentions `parses`** (only the worker's secret key reaches it).
+
+   **Member columns on `documents`** (ADR 0014; migration `20261220132104`): in the same editor, read-only:
+   ```sql
+   select has_table_privilege('authenticated', 'public.documents', 'SELECT') as table_grant,
+          has_column_privilege('authenticated', 'public.documents', 'sha256', 'SELECT') as sha256,
+          has_column_privilege('authenticated', 'public.documents', 'storage_path', 'SELECT') as storage_path,
+          has_column_privilege('authenticated', 'public.documents', 'sender_email', 'SELECT') as sender_email,
+          has_column_privilege('authenticated', 'public.documents', 'status', 'SELECT') as status;
+   ```
+   Expected: `false, false, false, false, true`. If any of the first four is `true`, a grant that `migrate` didn't revoke exists (for example one made in the dashboard): stop and fix it with a new migration before the smoke.
 2. **`private` is not exposed:** Project Settings → Data API → exposed schemas: `public` (and `graphql_public`), never `private`.
 3. **`hosted_storage_check`** (R9, M1-STORAGE-DRIFT, signed-upload lifetime). Needs: user B (uploader) in org "Smoke B", your own account (outsider) in "Smoke A" only, the CA certificate, the `po_api` session-pooler string from your password manager. From `apps/api`:
    ```powershell
