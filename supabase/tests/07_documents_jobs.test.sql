@@ -286,11 +286,12 @@ select is_empty(
         or has_any_column_privilege(r.rolname, ('public.' || t.relname)::regclass, 'INSERT, UPDATE') $$,
   'documents, jobs: no client role can write (no service_role grant either, Q-PR10-11)'
 );
+-- Since 20261220132104 authenticated has a column list, not the table (pgTAP 20 pins it).
 select ok(
-  has_table_privilege('authenticated', 'public.documents', 'SELECT')
-  and not has_table_privilege('service_role', 'public.documents', 'SELECT')
-  and not has_table_privilege('anon', 'public.documents', 'SELECT'),
-  'documents: SELECT for authenticated only'
+  has_any_column_privilege('authenticated', 'public.documents', 'SELECT')
+  and not has_any_column_privilege('service_role', 'public.documents', 'SELECT')
+  and not has_any_column_privilege('anon', 'public.documents', 'SELECT'),
+  'documents: SELECT for authenticated only (a column list: pgTAP 20)'
 );
 select results_eq(
   $$ select policyname::text collate "default", cmd::text collate "default", roles::text collate "default" from pg_policies
