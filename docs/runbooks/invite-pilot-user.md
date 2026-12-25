@@ -12,6 +12,8 @@ Local and both cloud projects behave the same. Cloud invites need the custom ema
 
 Locally the email lands in Mailpit: http://127.0.0.1:54324.
 
+**Known issue on `po-agent-dev` (2026-12-25):** Invite user to a Gmail `+alias` address failed with "Error sending invite email"; the Auth logs weren't read (Follow-up M1-SMTP-INVITE). Fix it before inviting a real customer. For **test users only** (the 16b smoke accounts), Add user → Create new user with Auto Confirm was used instead; never for a real person, who must set their own password through the invite.
+
 ## 2. Add a second person to an existing organization
 
 Do this **before** they accept the invite if you can. A user who already belongs to an organization **never sees onboarding**: after choosing a password they go straight to `/app`. If they already accepted and created their own org by mistake, the script still adds them and they'll see both orgs; removing the extra org is a manual SQL cleanup (rare; do it with the owner's agreement).

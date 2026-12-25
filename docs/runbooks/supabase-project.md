@@ -112,9 +112,9 @@ Migrations create `po_api` **without a password**, so it can't log in until you 
    ```
    Expected: `false, false, false, false, true`. If any of the first four is `true`, a grant that `migrate` didn't revoke exists (for example one made in the dashboard): stop and fix it with a new migration before the smoke.
 2. **`private` is not exposed:** Project Settings → Data API → exposed schemas: `public` (and `graphql_public`), never `private`.
-3. **`hosted_storage_check`** (R9, M1-STORAGE-DRIFT, signed-upload lifetime). Needs: user B (uploader) in org "Smoke B", your own account (outsider) in "Smoke A" only, the CA certificate, the `po_api` session-pooler string from your password manager. From `apps/api`:
+3. **`hosted_storage_check`** (R9, M1-STORAGE-DRIFT, signed-upload lifetime). Needs: user B (uploader) in org "Smoke B", user A (outsider; a test user, `railway.md` §8.1 step 13) in "Smoke A" only, the CA certificate, the `po_api` session-pooler string from your password manager. From `apps/api`:
    ```powershell
-   uv run python -m tools.hosted_storage_check --api-url https://<api-domain> --supabase-url https://ynscpsuhflxyklsfhdei.supabase.co --publishable-key <sb_publishable_…> --uploader-email <user B email> --uploader-org <Smoke B org id> --outsider-email <your email> --outsider-org <Smoke A org id> --confirm-host <api-domain> --confirm-host ynscpsuhflxyklsfhdei.supabase.co --confirm-host <pooler host> --ca-file <path to prod-ca-2021.crt>
+   uv run python -m tools.hosted_storage_check --api-url https://<api-domain> --supabase-url https://ynscpsuhflxyklsfhdei.supabase.co --publishable-key <sb_publishable_…> --uploader-email <user B email> --uploader-org <Smoke B org id> --outsider-email <user A email> --outsider-org <Smoke A org id> --confirm-host <api-domain> --confirm-host ynscpsuhflxyklsfhdei.supabase.co --confirm-host <pooler host> --ca-file <path to prod-ca-2021.crt>
    ```
    - It asks (hidden) for the `po_api` string, then both passwords; after each paste it prints only the length and whether it looks right.
    - One database call, as the deployed API makes it: `register_document` as `authenticated` with user B's own claims (a pending document). Then storage and API calls only.
