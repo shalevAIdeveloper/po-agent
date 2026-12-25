@@ -4,8 +4,8 @@ on:
     # m1/engine: temporary M1 integration branch (docs/plans/m1.md), deleted after it
     # merges into dev. No push trigger for it: nothing deploys from it.
     # `edited` re-runs CI when a PR's base changes (m1/engine -> dev, also automatic when
-    # m1/engine is deleted), so a ci-ok computed under the m1/engine evals exception never
-    # stays attached to a PR into dev (sec H1).
+    # m1/engine is deleted), so a ci-ok computed for one base never stays attached to a PR
+    # into another (sec H1; the path filters diff against the base).
     types: [opened, synchronize, reopened, edited]
     branches: [dev, main, m1/engine]
   push:
@@ -37,15 +37,10 @@ jobs:
       db: ${{ steps.f.outputs.db }}
       evals: ${{ steps.f.outputs.evals }}
       images: ${{ steps.f.outputs.images }}
-      evals_baseline: ${{ steps.baseline.outputs.exists }}
     steps:
       # Full history: on push, paths-filter diffs commits locally and cannot fetch without creds.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { persist-credentials: false, fetch-depth: 0 }
-      # Read by ci-ok: the m1/engine evals exception ends once the baseline is committed (M1 PR 9).
-      - id: baseline
-        run: |
-          if [ -f apps/api/evals/baseline.json ]; then echo "exists=true"; else echo "exists=false"; fi >> "$GITHUB_OUTPUT"
       - id: f
         uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         with:
@@ -54,7 +49,9 @@ jobs:
             api: ['apps/api/**', 'supabase/**', '.github/workflows/**', 'apps/web/**', '**/.railwayignore', '**/.gitignore']
             web: ['apps/web/**', 'apps/api/openapi.json', '.github/workflows/**']
             db: ['supabase/**', 'apps/api/**', '.github/workflows/**']
-            evals: ['apps/api/app/prompts/**', 'apps/api/app/extraction/**']
+            # Workflows (G2) and the API's dependencies (a parser bump can change the request
+            # text and so every recorded fingerprint) also trigger the replay (M1 PR 8).
+            evals: ['apps/api/app/prompts/**', 'apps/api/app/extraction/**', 'apps/api/app/llm/**', 'apps/api/evals/**', 'apps/api/pyproject.toml', 'apps/api/uv.lock', '.github/workflows/**']
             images: ['apps/api/**', 'apps/web/**', '.railway/**', '.railwayignore', '.github/**']
 
   api:
@@ -70,7 +67,7 @@ jobs:
       - run: uv sync --frozen
       - run: uv run ruff check .
       - run: uv run ruff format --check .
-      - run: uv run mypy app tools
+      - run: uv run mypy app tools evals
       - run: uv run pytest -q
 
   web:
@@ -137,16 +134,20 @@ jobs:
       NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:54321
       NEXT_TELEMETRY_DISABLED: "1"
       E2E_AUTH: "1"
+      # M1 PR 15 (explicit CI change): Playwright also starts the worker, with
+      # LLM_PROVIDER=fake and the e2e script (no LLM key in this job).
+      E2E_WORKER: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { persist-credentials: false }
       - uses: supabase/setup-cli@1dedf2c611547ede7232d26866dd3c56ab903bbb # v1.7.3
         with: { version: "2.117.0" }
-      # Mailpit stays: invite and reset e2e read their links from it.
+      # Mailpit stays: invite and reset e2e read their links from it. storage-api runs
+      # for the documents e2e (M1 PR 15, explicit CI change).
       - working-directory: .
         run: >-
           supabase start
-          -x realtime,storage-api,imgproxy,postgres-meta,studio,edge-runtime,logflare,vector,supavisor
+          -x realtime,imgproxy,postgres-meta,studio,edge-runtime,logflare,vector,supavisor
       # Local-only, well-known keys of the throwaway stack (not secrets).
       - name: Export local Supabase keys
         working-directory: .
@@ -199,12 +200,14 @@ jobs:
       # Same CLI version as local dev; the v3 upgrade is a separate PR.
       - uses: supabase/setup-cli@1dedf2c611547ede7232d26866dd3c56ab903bbb # v1.7.3
         with: { version: "2.117.0" }
-      # Postgres + Auth (GoTrue behind Kong) + PostgREST: applies roles.sql and all
-      # migrations to a fresh database; Auth and the Data API (the admin tool's RPC)
-      # are needed for the API integration tests.
+      # Postgres + Auth (GoTrue behind Kong) + PostgREST + Storage: applies roles.sql and
+      # all migrations to a fresh database; Auth and the Data API (the admin tool's RPC)
+      # are needed for the API integration tests. storage-api (M1 PR 10, explicit CI
+      # change): the bucket and policy migrations need its schema, pgTAP 09 its tables,
+      # and the upload-policy integration test the real service.
       - run: >-
           supabase start
-          -x realtime,storage-api,imgproxy,mailpit,postgres-meta,studio,edge-runtime,logflare,vector,supavisor
+          -x realtime,imgproxy,mailpit,postgres-meta,studio,edge-runtime,logflare,vector,supavisor
       # Local-only, well-known keys of the throwaway stack (not secrets).
       - name: Export local Supabase keys for integration tests
         run: |
@@ -227,12 +230,14 @@ jobs:
           INTEGRATION_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:54322/postgres
           # po_api password comes from supabase/roles.sql (local-only value).
           INTEGRATION_API_DATABASE_URL: postgresql://po_api:po_api_local_only@127.0.0.1:54322/postgres
+          # po_worker (M1 PR 11, explicit CI change): same, local-only value from roles.sql.
+          INTEGRATION_WORKER_DATABASE_URL: postgresql://po_worker:po_worker_local_only@127.0.0.1:54322/postgres
         run: |
           uv sync --frozen
           uv run pytest -m integration -q -rs
 
   # Deploy images (0.5c, ADR 0008): Railway builds the same Dockerfiles after merge, so
-  # a broken image must fail here first. Also typechecks the Railway IaC file.
+  # a broken image must fail here first. Also typechecks and tests the Railway IaC file.
   images:
     needs: changes
     if: needs.changes.outputs.images == 'true'
@@ -254,22 +259,27 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm typecheck
+      # M1 PR 11 (explicit CI change): node --test over the evaluated railway.ts (worker
+      # replicas, preserve() secrets, P4 dev-only secret key, model ids = the eval baseline).
+      - name: Railway IaC tests
+        working-directory: .railway
+        run: pnpm test
 
   evals:
     needs: changes
     if: needs.changes.outputs.evals == 'true' && github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     defaults: { run: { working-directory: apps/api } }
-    env:
-      LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-      LLM_EXTRACTION_MODEL: ${{ vars.LLM_EXTRACTION_MODEL }}
+    # No secrets and no network (owner decision Q9): replays the committed recordings and
+    # gates them against the committed baseline (M1 PR 9). The live eval is a separate,
+    # manual workflow (M1 PR 8), not part of ci-ok.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { persist-credentials: false }
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with: { version: "0.13.7" }
       - run: uv sync --frozen
-      - run: uv run python -m evals.run --fail-on-regression
+      - run: uv run python -m evals.run --replay --fail-on-regression
 
   # The single required status check for branch protection. Path filters skip jobs,
   # and a skipped job can't be "required", so this job aggregates them: every job
@@ -281,25 +291,13 @@ jobs:
     needs: [changes, api, web, e2e-auth, db, images, evals]
     runs-on: ubuntu-latest
     steps:
-      # One explicit, temporary exception (owner decision, docs/plans/m1.md "Integration
-      # branch"): on a PR into m1/engine, and only while apps/api/evals/baseline.json does
-      # not exist, a *failed* evals job is allowed so the engine can be built before any
-      # recording exists. evals still runs and shows red. PRs into dev/main never get it.
+      # No job is excused (the m1/engine evals exception ended with the baseline, M1 PR 9).
       - name: All jobs succeeded or were skipped
         env:
           NEEDS: ${{ toJSON(needs) }}
-          EVALS_MAY_FAIL: ${{ github.event_name == 'pull_request' && github.base_ref == 'm1/engine' && needs.changes.outputs.evals_baseline == 'false' }}
         run: |
-          # Expressions compare case-insensitively; re-check the base ref exactly (sec L4).
-          if [ "$GITHUB_BASE_REF" != "m1/engine" ]; then export EVALS_MAY_FAIL=false; fi
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           echo "$NEEDS" | jq -e '
             .changes.result == "success"
-            and (to_entries | all(
-              .value.result == "success" or .value.result == "skipped"
-              or (.key == "evals" and .value.result == "failure" and env.EVALS_MAY_FAIL == "true")
-            ))
+            and (to_entries | all(.value.result == "success" or .value.result == "skipped"))
           ' > /dev/null
-          if [ "$EVALS_MAY_FAIL" = "true" ] && echo "$NEEDS" | jq -e '.evals.result == "failure"' > /dev/null; then
-            echo "::warning::evals failed: allowed only on PRs into m1/engine before the eval baseline exists"
-          fi

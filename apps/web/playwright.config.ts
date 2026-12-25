@@ -1,3 +1,5 @@
+import { fileURLToPath } from "node:url";
+
 import { defineConfig, devices } from "@playwright/test";
 
 const PORT = 3100;
@@ -6,8 +8,13 @@ const isCI = Boolean(process.env.CI);
 // E2E_AUTH=1: also start the real API (needs local Supabase running), so the auth
 // specs run end to end. Without it only the smoke specs run; auth specs skip.
 const withApi = process.env.E2E_AUTH === "1";
+// E2E_WORKER=1 (with E2E_AUTH=1): also start the extraction worker with the scripted
+// fake LLM, so the documents spec runs upload → worker → JSON (M1 PR 15). Never a real
+// provider: LLM_PROVIDER=fake is forced here, and no key is passed.
+const withWorker = withApi && process.env.E2E_WORKER === "1";
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL ?? "http://127.0.0.1:54321";
+const publishableKey = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
 
 export default defineConfig({
   testDir: "./e2e",
@@ -42,7 +49,42 @@ export default defineConfig({
                 process.env.E2E_API_DATABASE_URL ??
                 "postgresql://po_api:po_api_local_only@127.0.0.1:54322/postgres",
               SUPABASE_URL: supabaseUrl,
+              // The API uploads to Storage with the caller's JWT and this public key
+              // (PR 13); without it POST /documents answers 500. Never the secret key.
+              ...(publishableKey ? { SUPABASE_PUBLISHABLE_KEY: publishableKey } : {}),
+              // Never the secret key, even if the shell exports one (`sec` Info, D2a).
+              SUPABASE_SECRET_KEY: "",
               WEB_ORIGIN: `http://localhost:${PORT}`,
+            },
+          },
+        ]
+      : []),
+    ...(withWorker
+      ? [
+          {
+            command: "uv run python -m app.worker",
+            cwd: "../api",
+            // No port: ready when the queue loop logs its start (JSON line on stdout).
+            wait: { stdout: /"event": ?"worker\.started"/ },
+            timeout: 120_000,
+            gracefulShutdown: { signal: "SIGTERM" as const, timeout: 10_000 },
+            env: {
+              APP_ENV: "local",
+              // Local-only po_worker password from supabase/roles.sql (not a secret).
+              DATABASE_URL: "postgresql://po_worker:po_worker_local_only@127.0.0.1:54322/postgres",
+              SUPABASE_URL: supabaseUrl,
+              // The local stack's well-known key, for the worker only (never the API's).
+              SUPABASE_SECRET_KEY: process.env.E2E_SUPABASE_SECRET_KEY ?? "",
+              EXTRACTION_ENABLED: "true",
+              EXTRACTION_DAILY_COST_LIMIT_USD: "1",
+              LLM_PROVIDER: "fake",
+              LLM_FAKE_SCRIPT: fileURLToPath(new URL("./e2e/fixtures/fake-llm.json", import.meta.url)),
+              // The committed baseline's ids (priced, so the settings check passes).
+              LLM_EXTRACTION_MODEL: "claude-sonnet-5-5",
+              LLM_MAPPING_MODEL: "claude-haiku-5-5",
+              LLM_API_KEY: "",
+              ALLOW_LIVE_LLM: "",
+              WORKER_POLL_INTERVAL_SECONDS: "1",
             },
           },
         ]

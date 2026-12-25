@@ -1,0 +1,10 @@
+﻿PO Number,JHC-118390
+Customer,Juniperdell Clinics
+
+Line,Item #,Description,Qty,UoM,Unit Price,Ext Price
+1,JC-92244,"Floor finish, high gloss, 5 gal",27,PL,71.20,"1,922.40"
+2,JC-20119,"Nitrile gloves, x-large, 100 per box",13,BX,12.40,161.20
+3,JC-41002,"Copper elbow 90°, ½ in",12,EA,2.35,28.20
+4,JC-40260,"PVC cement, medium body, 8 oz",1,EA,8.95,8.95
+5,JC-60033,"Hand soap, foam, 1000 mL refill",27,CS,54.60,"1,474.20"
+,,,,,Total,"3,594.95"

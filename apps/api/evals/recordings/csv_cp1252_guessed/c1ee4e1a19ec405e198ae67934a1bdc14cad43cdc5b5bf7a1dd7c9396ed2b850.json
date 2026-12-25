@@ -1,0 +1,14 @@
+{
+  "cassette_version": 1,
+  "fingerprint": "c1ee4e1a19ec405e198ae67934a1bdc14cad43cdc5b5bf7a1dd7c9396ed2b850",
+  "prompt_version": "map_columns/v1",
+  "schema_version": "column_mapping.v1",
+  "provider": "anthropic",
+  "model": "claude-haiku-5-5",
+  "raw_output": "{\"schema_version\":\"column_mapping.v1\",\"document_type\":\"purchase_order\",\"first_data_row\":5,\"columns\":[{\"column\":\"A\",\"field\":\"line_no\"},{\"column\":\"B\",\"field\":\"customer_part_number\"},{\"column\":\"C\",\"field\":\"description\"},{\"column\":\"D\",\"field\":\"qty\"},{\"column\":\"E\",\"field\":\"uom\"},{\"column\":\"F\",\"field\":\"unit_price\"},{\"column\":\"G\",\"field\":\"extended_price\"}],\"header_values\":[{\"field\":\"customer_po_number\",\"row\":1,\"column\":\"B\",\"value\":\"QPS-20840\"},{\"field\":\"customer_name\",\"row\":2,\"column\":\"B\",\"value\":\"Quillenfeld Property Services\"},{\"field\":\"order_total\",\"row\":11,\"column\":\"G\",\"value\":\"5,459.50\"}],\"addresses\":[],\"footer_rows\":[11],\"confidence\":0.9}",
+  "stop_reason": "end_turn",
+  "provider_request_id": "req_011Chn8GtLeYk1h7v9gAy3Zx",
+  "latency_ms": 4286,
+  "input_tokens": 3604,
+  "output_tokens": 763
+}

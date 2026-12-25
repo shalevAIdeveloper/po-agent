@@ -1,0 +1,11 @@
+PO Number,QPS-20840
+Customer,Quillenfeld Property Services
+
+Line,Item #,Description,Qty,UoM,Unit Price,Ext Price
+1,QPS-10422,"Hex bolt, zinc, 3/8-16 x 2 in",45,BX,18.40,828.00
+2,QPS-96027,"Batteries, 9V, 4 per pack",17,PK,9.60,163.20
+3,QPS-80350,"THHN wire, 12 AWG, white, 500 ft",45,RL,96.00,"4,320.00"
+4,QPS-88120,"Café table base, 30 in, black",2,EA,48.60,97.20
+5,QPS-88134,"Pipe insulation, ½ in x 6 ft",20,EA,1.85,37.00
+6,QPS-88150,"PVC elbow 45°, 1 in, Sch 40",15,EA,0.94,14.10
+,,,,,Total,"5,459.50"

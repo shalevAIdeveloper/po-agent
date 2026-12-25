@@ -67,6 +67,66 @@ Migrations create `po_api` **without a password**, so it can't log in until you 
    "TEMP privilege" is informational (A4).
 5. The rejection check makes one deliberate failed login. Running it many times in a row can get your IP banned by Supabase: Dashboard → Database → Network bans (or `supabase network-bans`) to lift it.
 
+## 4b. The worker role `po_worker` (ADR 0013; M1 PR 11)
+**When:** in PR 16b, after the final `m1/engine → dev` merge and after `migrate` applied PR 11's migrations (they create `po_worker` **without a password**). **Who:** the owner, in his own terminal; nothing of it goes into chat.
+1. From `apps/api`, generate and set the password (same rules as §4: only a SCRAM verifier is sent, the password and connection string are printed once):
+   ```powershell
+   uv run python -m tools.set_api_role_password --role po_worker --generate --ca-file <path to prod-ca-2021.crt>
+   ```
+   It asks (hidden) for the `postgres` session-pooler string and prints the `po_worker.<ref>` connection string. Save both in the password manager, then `cls`.
+2. That string is the worker's `DATABASE_URL` in Railway (`railway.md` §4a), set right after 16b's `config apply`. Never on `api`.
+3. Check it:
+   ```powershell
+   uv run python -m tools.check_api_role --role po_worker --ca-file <path to prod-ca-2021.crt>
+   ```
+   Every line must be PASS:
+   - login (over TLS), PG ≥ 16; login only, with no extra powers;
+   - **member of no role**, and the switch to `authenticated` is refused;
+   - `organizations`, `memberships`, `documents.original_filename` and `documents.sender_email` → permission denied;
+   - the org setting is unset at login, and `jobs`, `documents`, `extractions`, `llm_calls` show 0 rows;
+   - EXECUTE in `public` / `private` is exactly `private.claim_job`;
+   - the whole surface, hosted PUBLIC defaults included: USAGE on exactly `private` and `public`, no other function in any schema it can use, no privilege on any other table or view, no CREATE on the database or any schema. A FAIL names the objects: stop and have them reviewed, don't widen the tool's list;
+   - the 8 s / 15 s timeouts;
+   - the local password `po_worker_local_only` is **rejected**.
+
+   "TEMP privilege" is informational. The same IP-ban note as §4 item 5 applies.
+4. **Never run `private.claim_job` by hand** on a hosted project (the tool doesn't either): it sweeps and claims real jobs.
+
+## 4c. M1 hosted checks (PR 16b; tools from M1 PR 16a)
+**When:** 16b, in the order of `railway.md` §8.2 (steps 1–3 at §8.2 step 7, with extraction off; step 4 at §8.2 step 11, after the smoke). **Who:** the owner, in their own terminal. Emails passed as arguments stay in PowerShell's history file (`(Get-PSReadLineOption).HistorySavePath`); no secret is ever an argument. The tools are owner-only (agents are denied them); they never print a password, token or connection string, and refuse any hosted project except dev (`ynscpsuhflxyklsfhdei`).
+
+1. **Bucket rows** (SQL editor, read-only; a SELECT changes nothing):
+   ```sql
+   select id, public, file_size_limit, allowed_mime_types from storage.buckets order by id;
+   select policyname, cmd, roles from pg_policies where schemaname = 'storage' and tablename = 'objects' order by policyname;
+   ```
+   Expected: `documents` private, 20971520, the six upload types (pdf, png, jpeg, message/rfc822, xlsx, text/csv); `parses` private, 20971520, `{application/json}`. Policies: exactly `documents_insert_own_pending` (INSERT) and `documents_select_own_pending` (SELECT), both for `authenticated`; **no policy mentions `parses`** (only the worker's secret key reaches it).
+
+   **Member columns on `documents`** (ADR 0014; migration `20261220132104`): in the same editor, read-only:
+   ```sql
+   select has_table_privilege('authenticated', 'public.documents', 'SELECT') as table_grant,
+          has_column_privilege('authenticated', 'public.documents', 'sha256', 'SELECT') as sha256,
+          has_column_privilege('authenticated', 'public.documents', 'storage_path', 'SELECT') as storage_path,
+          has_column_privilege('authenticated', 'public.documents', 'sender_email', 'SELECT') as sender_email,
+          has_column_privilege('authenticated', 'public.documents', 'status', 'SELECT') as status;
+   ```
+   Expected: `false, false, false, false, true`. If any of the first four is `true`, a grant that `migrate` didn't revoke exists (for example one made in the dashboard): stop and fix it with a new migration before the smoke.
+2. **`private` is not exposed:** Project Settings → Data API → exposed schemas: `public` (and `graphql_public`), never `private`.
+3. **`hosted_storage_check`** (R9, M1-STORAGE-DRIFT, signed-upload lifetime). Needs: user B (uploader) in org "Smoke B", your own account (outsider) in "Smoke A" only, the CA certificate, the `po_api` session-pooler string from your password manager. From `apps/api`:
+   ```powershell
+   uv run python -m tools.hosted_storage_check --api-url https://<api-domain> --supabase-url https://ynscpsuhflxyklsfhdei.supabase.co --publishable-key <sb_publishable_…> --uploader-email <user B email> --uploader-org <Smoke B org id> --outsider-email <your email> --outsider-org <Smoke A org id> --confirm-host <api-domain> --confirm-host ynscpsuhflxyklsfhdei.supabase.co --confirm-host <pooler host> --ca-file <path to prod-ca-2021.crt>
+   ```
+   - It asks (hidden) for the `po_api` string, then both passwords; after each paste it prints only the length and whether it looks right.
+   - One database call, as the deployed API makes it: `register_document` as `authenticated` with user B's own claims (a pending document). Then storage and API calls only.
+   - Pass: every line `PASS`, `Result: N/N passed`, exit 0. The lines cover: lifetime `exp - iat = 7200 s`; upload through the signed URL; own pending object reads back and can't be signed; cross-org writes refused both ways; the outsider can't read, sign, list or open a public URL; the API's resume confirms the upload (`received`, not 409 `upload_incomplete`); after that no member reads the object; the API answers 404 across orgs.
+   - The document it makes stays in "Smoke B", queued. It is extracted (one live call) once extraction is on; `railway.md` §8.2 step 9 waits for it. A second run in the same org stops with "already has the check's file": that's expected, the check needs a fresh pending document (use another org, or skip the re-run).
+   - A `FAIL` on the lifetime: stop before the smoke (the upload windows of ADR 0018 assume 2 h). Any other `FAIL`: stop and have it reviewed before extraction is turned on.
+4. **`parses` refusals** (M1-PARSES-HOSTED, after extraction is on): use the document step 3 created in "Smoke B" (its id is on the `pending document registered` line; `railway.md` §8.2 step 9 waits until it is processed). The uploader in the command must be the member of that document's org, so it is the same command. First check that its parse record exists (SQL editor, read-only), otherwise every refusal would pass on a missing object:
+   ```sql
+   select count(*) from storage.objects where bucket_id = 'parses' and name = '<Smoke B org id>/<document id>/parse.v1.json';
+   ```
+   It must be `1`. (`0` with a `failed` document means the file was refused before parsing: pick another processed document of "Smoke B", e.g. upload one PDF there through the web.) Then run the step 3 command with `--parses-document <document id>` added and without `--confirm-host <pooler host>` / `--ca-file` (no database step, no `po_api` prompt; both passwords are asked). Pass: every line `PASS` (read, sign, list, public URL refused for both members; a member's write refused by policy, not by the type filter).
+
 ## 5. Auth settings (A14, D6)
 `supabase/config.toml` holds the Auth settings: sign-up off, confirmations on, minimum 12, `secure_password_change`, `otp_length = 8`, TOTP enabled, the invite / recovery / magic-link templates. **`supabase config push` only for a project that has a `[remotes.<env>]` block** (`sec` M4):
 - `config push` sends every property the file declares, local values included, and doesn't ask when run non-interactively.
@@ -125,10 +185,12 @@ The ref must be one that has a `[remotes.*]` block: for any other ref the base v
 
 ## 6. Verify
 - `migrate` run green: histories match, advisors show no errors.
-- `check_api_role`: all PASS.
+- `check_api_role`: all PASS (and `--role po_worker` after 16b, §4b).
 - After 0.5c: `supabase config diff` shows only the accepted differences of §5; invite yourself (dashboard → Users → Invite) → the email arrives → the link opens `/auth/confirm` on the deployed web.
+- After 16b: §4c all PASS (storage check before extraction, `parses` after the smoke); results in `docs/progress.md`.
 
 ## Notes
 - Never edit a migration that is already in `dev`; add a new one.
 - `admin_add_member` and the audit log come with the migrations; the operator steps are in `invite-pilot-user.md`.
+- Re-running a failed document (`private.admin_rerun_document`): `rerun-document.md`.
 - The API's `DATABASE_URL` must use TLS (no weak `sslmode`), verified against the Supabase CA — enforced since 0.5c: outside local the API requires `DATABASE_CA_CERT` and connects verify-full (ADR 0008, `railway.md` §4).

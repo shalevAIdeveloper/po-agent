@@ -1,0 +1,50 @@
+{
+  "synthetic": true,
+  "schema_version": "eval_case_meta.v1",
+  "generator": "evals.generate",
+  "generator_version": 1,
+  "seed": 932,
+  "input_type": "xlsx",
+  "group": "sheet",
+  "tags": [
+    "sheet",
+    "spreadsheet",
+    "xlsx"
+  ],
+  "pages": 1,
+  "sender_email": "jpike@harrowmoss.example.com",
+  "received_at": "2026-11-23T15:20:00Z",
+  "expected_input_warnings": [],
+  "expected_extraction_warnings": [
+    {
+      "code": "rows_skipped",
+      "path": "lines",
+      "details": {
+        "names": [],
+        "rows": [
+          1,
+          2,
+          3,
+          11
+        ],
+        "texts": [
+          "PO | HCM-0512",
+          "PO Date | 2026-11-23",
+          "Ship Date | 12/03/26",
+          "Total | 535"
+        ],
+        "hidden_rows": null,
+        "hidden_columns": null,
+        "count": null
+      }
+    }
+  ],
+  "not_scored": [
+    "header.po_date_raw"
+  ],
+  "not_scored_reasons": {
+    "header.po_date_raw": "sheet path: a real date cell is read as ISO, not in its displayed form"
+  },
+  "known_gap": [],
+  "known_gap_raw_texts": []
+}

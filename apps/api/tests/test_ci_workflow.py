@@ -54,6 +54,61 @@ def test_db_job_runs_pgtap_and_integration_tests_with_a_database(workflow: str) 
     assert re.search(r"pytest -m integration\b.*-rs", db_job)
 
 
+def _started_without(job: str) -> set[str]:
+    excludes = re.search(r"supabase start\s+-x\s+([\w,-]+)", job)
+    assert excludes, "the job must use `supabase start -x ...`"
+    return set(excludes.group(1).split(","))
+
+
+def test_db_job_starts_storage_and_nothing_else_new(workflow: str) -> None:
+    # M1 PR 10 (explicit CI change): storage-api runs for the bucket and policy migrations,
+    # pgTAP 09 and the storage upload integration test. Nothing else was added.
+    db_job = workflow.split("\n  db:\n", 1)[1].split("\n  images:\n", 1)[0]
+
+    assert _started_without(db_job) == {
+        "realtime",
+        "imgproxy",
+        "mailpit",
+        "postgres-meta",
+        "studio",
+        "edge-runtime",
+        "logflare",
+        "vector",
+        "supavisor",
+    }
+
+
+def _e2e_auth_job(workflow: str) -> str:
+    return workflow.split("\n  e2e-auth:\n", 1)[1].split("\n  db:\n", 1)[0]
+
+
+def test_e2e_auth_job_starts_the_stack_it_needs(workflow: str) -> None:
+    # Mailpit stays for the invite/reset e2e. M1 PR 15 (explicit CI change): storage-api
+    # runs for the documents e2e (upload → worker → JSON). Nothing else was added.
+    e2e_job = _e2e_auth_job(workflow)
+
+    assert _started_without(e2e_job) == {
+        "realtime",
+        "imgproxy",
+        "postgres-meta",
+        "studio",
+        "edge-runtime",
+        "logflare",
+        "vector",
+        "supavisor",
+    }
+
+
+def test_e2e_auth_job_starts_the_worker(workflow: str) -> None:
+    # M1 PR 15 (explicit CI change): Playwright starts the worker with the scripted fake
+    # only when E2E_WORKER=1, which this job sets. No LLM key is given to the job.
+    e2e_job = _e2e_auth_job(workflow)
+
+    assert re.search(r'^      E2E_WORKER: "1"$', e2e_job, re.MULTILINE)
+    assert "LLM_API_KEY" not in e2e_job
+    assert "ALLOW_LIVE_LLM" not in e2e_job
+
+
 def test_every_job_is_covered_by_ci_ok(workflow: str) -> None:
     jobs_section = workflow.split("\njobs:\n", 1)[1]
     # A job header may carry trailing spaces or a comment (`  deploy:  # prod`).
@@ -89,8 +144,9 @@ def test_m1_engine_gets_pull_request_ci_but_no_push_trigger(workflow: str) -> No
 
 
 def test_base_branch_change_re_runs_ci(workflow: str) -> None:
-    # sec H1: a ci-ok computed for a PR into m1/engine (evals exception on) must not stay
-    # attached when the PR is retargeted to dev; `edited` fires on a base change.
+    # sec H1: a ci-ok computed for one base must not stay attached when the PR is
+    # retargeted; `edited` fires on a base change. Kept after the m1/engine evals exception
+    # ended (PR 9): the path filters still depend on the base.
     block = workflow.split("\non:\n", 1)[1].split("\n  push:\n", 1)[0]
     types = re.search(r"^    types: \[([^\]]+)\]$", block, re.MULTILINE)
 
@@ -98,31 +154,49 @@ def test_base_branch_change_re_runs_ci(workflow: str) -> None:
     assert "edited" in {t.strip() for t in types.group(1).split(",")}
 
 
-def test_evals_exception_is_limited_to_m1_engine_before_the_baseline(workflow: str) -> None:
-    ci_ok = _ci_ok_job(workflow)
-    flag = re.findall(r"^\s+EVALS_MAY_FAIL: (.+)$", ci_ok, re.MULTILINE)
-
-    assert flag == [
-        "${{ github.event_name == 'pull_request' && github.base_ref == 'm1/engine' "
-        "&& needs.changes.outputs.evals_baseline == 'false' }}"
-    ]
-    assert "evals_baseline: ${{ steps.baseline.outputs.exists }}" in workflow
-    changes_job = workflow.split("\n  changes:\n", 1)[1].split("\n  api:\n", 1)[0]
-    assert (
-        "      - id: baseline\n"
-        "        run: |\n"
-        '          if [ -f apps/api/evals/baseline.json ]; then echo "exists=true"; '
-        'else echo "exists=false"; fi >> "$GITHUB_OUTPUT"\n'
-    ) in changes_job
-    assert "continue-on-error" not in changes_job
-    # Expressions compare case-insensitively; the shell re-checks the base ref exactly.
-    assert (
-        'if [ "$GITHUB_BASE_REF" != "m1/engine" ]; then export EVALS_MAY_FAIL=false; fi'
-    ) in ci_ok
-    # The exception names evals, a failure only, and the flag; nothing else may be excused.
+def test_ci_ok_excuses_no_job(workflow: str) -> None:
+    # The m1/engine evals exception ended when PR 9 committed the baseline: nothing in
+    # ci.yml may excuse a job again, and ci-ok's verdict reads no env or base ref.
+    for gone in (
+        "EVALS_MAY_FAIL",
+        "evals_baseline",
+        "id: baseline",
+        "baseline.json",
+        "GITHUB_BASE_REF",
+        "base_ref",
+    ):
+        assert gone not in workflow, gone
     program = _ci_ok_jq_program(workflow)
-    assert program.count("env.EVALS_MAY_FAIL") == 1
-    assert '.key == "evals" and .value.result == "failure"' in program
+    assert "env." not in program
+    assert "evals" not in program
+    assert " or " not in program.replace(
+        '.value.result == "success" or .value.result == "skipped"', ""
+    )
+    assert "continue-on-error" not in workflow
+
+
+# The whole job, so an excuse in the shell (`|| true`, `set +e`, an `if:` on the step, a
+# second step) fails here too, also where jq is missing (PR 9 `sec` L1).
+_CI_OK_JOB = r"""    if: always()
+    # Every job must be listed here, or it isn't covered by the required check.
+    needs: [changes, api, web, e2e-auth, db, images, evals]
+    runs-on: ubuntu-latest
+    steps:
+      # No job is excused (the m1/engine evals exception ended with the baseline, M1 PR 9).
+      - name: All jobs succeeded or were skipped
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e '
+            .changes.result == "success"
+            and (to_entries | all(.value.result == "success" or .value.result == "skipped"))
+          ' > /dev/null
+"""
+
+
+def test_ci_ok_job_is_exactly_the_strict_check(workflow: str) -> None:
+    assert workflow.endswith("\n  ci-ok:\n" + _CI_OK_JOB)
 
 
 _ALL_GREEN = {"changes": "success", "api": "success", "web": "skipped", "evals": "success"}
@@ -134,39 +208,107 @@ _ALL_GREEN = {"changes": "success", "api": "success", "web": "skipped", "evals":
     reason="jq not installed locally (CI runners have it)",
 )
 @pytest.mark.parametrize(
-    ("results", "may_fail", "passes"),
+    ("results", "passes"),
     [
-        (_ALL_GREEN, "false", True),
-        ({**_ALL_GREEN, "evals": "failure"}, "false", False),  # dev/main, or baseline exists
-        ({**_ALL_GREEN, "evals": "failure"}, "true", True),  # m1/engine before PR 9
-        ({**_ALL_GREEN, "evals": "cancelled"}, "true", False),
-        ({**_ALL_GREEN, "api": "failure"}, "true", False),  # only evals is excused
-        ({**_ALL_GREEN, "changes": "failure"}, "true", False),
-        ({**_ALL_GREEN, "changes": "skipped"}, "true", False),
-        ({k: v for k, v in _ALL_GREEN.items() if k != "changes"}, "true", False),
-        ({**_ALL_GREEN, "evals": "failure", "api": "failure"}, "true", False),
-        ({**_ALL_GREEN, "evals": "failure", "db": "failure"}, "true", False),
-        ({**_ALL_GREEN, "evals": "failure"}, "", False),  # flag must be exactly "true"
-        ({**_ALL_GREEN, "evals": "failure"}, "True", False),
-        ({**_ALL_GREEN, "evals": "skipped"}, "true", True),
+        (_ALL_GREEN, True),
+        ({**_ALL_GREEN, "evals": "skipped"}, True),
+        ({**_ALL_GREEN, "evals": "failure"}, False),  # no exception any more (PR 9)
+        ({**_ALL_GREEN, "evals": "cancelled"}, False),
+        ({**_ALL_GREEN, "api": "failure"}, False),
+        ({**_ALL_GREEN, "db": "failure"}, False),
+        ({**_ALL_GREEN, "changes": "failure"}, False),
+        ({**_ALL_GREEN, "changes": "skipped"}, False),
+        ({k: v for k, v in _ALL_GREEN.items() if k != "changes"}, False),
     ],
 )
+@pytest.mark.parametrize("old_flag", [None, "true"])
 def test_ci_ok_verdicts(
-    workflow: str, results: dict[str, str], may_fail: str, passes: bool
+    workflow: str, results: dict[str, str], passes: bool, old_flag: str | None
 ) -> None:
+    # `old_flag`: the removed exception's variable set in the env must change nothing.
     needs = json.dumps({job: {"result": result} for job, result in results.items()})
     jq = shutil.which("jq")
     assert jq
+    env = {k: v for k, v in os.environ.items() if k != "EVALS_MAY_FAIL"}
+    if old_flag is not None:
+        env["EVALS_MAY_FAIL"] = old_flag
     proc = subprocess.run(  # noqa: S603 - fixed jq binary, program from our own workflow
         [jq, "-e", _ci_ok_jq_program(workflow)],
         input=needs,
         capture_output=True,
         text=True,
-        env={**os.environ, "EVALS_MAY_FAIL": may_fail},
+        env=env,
         check=False,
     )
 
     assert (proc.returncode == 0) is passes, proc.stderr
+
+
+_EVALS_COMMAND = "uv run python -m evals.run --replay --fail-on-regression"
+
+
+def _evals_job(workflow: str) -> str:
+    return workflow.split("\n  evals:\n", 1)[1].split("\n  ci-ok:\n", 1)[0]
+
+
+def test_evals_job_uses_no_secret(workflow: str) -> None:
+    # Owner decision Q9: CI evals replay recordings; no key, no network (M1 PR 0b).
+    job = _evals_job(workflow)
+
+    assert "secrets." not in job
+    assert "LLM_API_KEY" not in job
+    assert "vars." not in job
+    assert "github.token" not in job
+    assert "permissions:" not in job  # inherits the read-only default, nothing more
+    # No env at any level of the job (job, step, or a nested block); sec L4.
+    assert not re.search(r"^\s*env:", job, re.MULTILINE)
+    # Nor one at workflow level, which every job would inherit.
+    assert not re.search(r"^env:", workflow, re.MULTILINE)
+
+
+def test_evals_job_runs_a_strict_replay(workflow: str) -> None:
+    job = _evals_job(workflow)
+    runs = re.findall(r"^      - run: (.+)$", job, re.MULTILINE)
+
+    assert runs == ["uv sync --frozen", _EVALS_COMMAND]
+    assert "continue-on-error" not in job
+    assert "|| true" not in job
+    assert (
+        "    if: needs.changes.outputs.evals == 'true' && github.event_name == 'pull_request'\n"
+    ) in job
+    assert "    needs: changes\n" in job
+
+
+def test_evals_path_filter_covers_the_engine_and_the_workflows(workflow: str) -> None:
+    changes_job = workflow.split("\n  changes:\n", 1)[1].split("\n  api:\n", 1)[0]
+    matches = re.findall(r"^            evals: \[([^\]]*)\]$", changes_job, re.MULTILINE)
+
+    assert len(matches) == 1
+    paths = [p.strip().strip("'") for p in matches[0].split(",")]
+    assert len(paths) == len(set(paths))
+    assert set(paths) == {
+        "apps/api/app/prompts/**",
+        "apps/api/app/extraction/**",
+        "apps/api/app/llm/**",
+        "apps/api/evals/**",
+        # Q-PR8-7: a dependency bump can change the request text and so every fingerprint.
+        "apps/api/pyproject.toml",
+        "apps/api/uv.lock",
+        # G2 (M1 PR 8): a workflow change re-runs the replay.
+        ".github/workflows/**",
+    }
+
+
+def test_ci_does_not_depend_on_the_live_eval_workflow(workflow: str) -> None:
+    # evals-live is manual and holds the key; it is never a PR check (M1 PR 8, D8).
+    assert "evals-live" not in workflow
+
+
+def test_evals_stays_a_required_part_of_ci_ok(workflow: str) -> None:
+    needs = re.search(r"^  ci-ok:\n(?:.*\n)*?    needs: \[([^\]]+)\]", workflow, re.MULTILINE)
+
+    assert needs
+    assert "evals" in {job.strip() for job in needs.group(1).split(",")}
 
 
 def test_images_job_builds_and_smoke_tests_the_deploy_images(workflow: str) -> None:
@@ -176,6 +318,35 @@ def test_images_job_builds_and_smoke_tests_the_deploy_images(workflow: str) -> N
     assert "pnpm typecheck" in images_job
     # Deploy-relevant paths must trigger it, including the IaC file.
     assert re.search(r"images: \[.*'apps/api/\*\*'.*'apps/web/\*\*'.*'\.railway/\*\*'", workflow)
+
+
+def test_db_job_gives_the_worker_role_its_own_local_url(workflow: str) -> None:
+    # M1 PR 11 (explicit CI change): tests/worker/test_org_scope_integration.py and the
+    # tools' po_worker integration tests log in as the real po_worker (roles.sql value).
+    db_job = workflow.split("\n  db:\n", 1)[1].split("\n  images:\n", 1)[0]
+
+    assert (
+        "          INTEGRATION_WORKER_DATABASE_URL: "
+        "postgresql://po_worker:po_worker_local_only@127.0.0.1:54322/postgres\n"
+    ) in db_job
+    assert db_job.count("INTEGRATION_WORKER_DATABASE_URL") == 1
+
+
+def test_images_job_runs_the_railway_iac_tests_after_the_typecheck(workflow: str) -> None:
+    # M1 PR 11 (explicit CI change, Q-PR11-8): node --test over the evaluated railway.ts.
+    images_job = workflow.split("\n  images:\n", 1)[1].split("\n  evals:\n", 1)[0]
+    step = (
+        "      - name: Railway IaC tests\n"
+        "        working-directory: .railway\n"
+        "        run: pnpm test\n"
+    )
+
+    assert step in images_job
+    assert images_job.index("pnpm typecheck") < images_job.index(step)
+    assert "continue-on-error" not in images_job
+    assert "|| true" not in images_job
+    package = json.loads((CI_WORKFLOW.parents[2] / ".railway" / "package.json").read_text("utf-8"))
+    assert package["scripts"]["test"] == "node --test railway.test.ts"
 
 
 def test_runs_on_deploy_branches_are_never_cancelled(workflow: str) -> None:

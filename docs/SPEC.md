@@ -58,7 +58,7 @@ Multi-tenant from day one: every business is an `organization`.
 - Extract: customer name, customer PO number, PO date, requested ship date, ship-to, bill-to, notes, and lines (line no, customer part number, description, qty, UoM, unit price, extended price).
 - Unknown/absent fields are `null`. **The model must never guess a value that is not in the document.**
 - Store raw model output, parsed output, model id, prompt version, latency, token cost.
-- Spreadsheets: parse deterministically first (pandas), use the LLM only to map columns.
+- Spreadsheets: parse deterministically first (openpyxl read-only for XLSX, the stdlib `csv` module for CSV; no pandas, owner decision 2026-11-16, ADR 0012), use the LLM only to map columns. The model returns cell references, never values; lines and header values are copied or normalized from the cells by code.
 
 ### F3 — SKU matching (core IP)
 Order of resolution per line:
@@ -77,6 +77,7 @@ Each rule produces a typed flag on the order or line (`severity: info|warning|er
 - Duplicate customer PO number for the same customer.
 - Unknown customer / unknown ship-to.
 - Line total ≠ qty × unit price; header total ≠ sum of lines.
+  - Line total / header total checks computed at extraction since M1 (ADR 0016), `price_per` respected; M4 adds `severity` on the same functions.
 - Product inactive.
 
 ### F5 — Review UI
@@ -120,6 +121,8 @@ All tenant tables carry `org_id uuid not null` and have **RLS enabled** with pol
 | `exports` | id, org_id, order_id, connector, payload jsonb, status, external_id, error |
 | `audit_events` | id, org_id, actor_id, entity, entity_id, action, diff jsonb, created_at |
 | `jobs` | id, org_id, type, payload jsonb, status, attempts, run_after, locked_at, last_error |
+
+**M1 as built:** `documents`, `extractions`, `jobs` and the new `llm_calls` follow **ADR 0014** (approved deviations, 2026-12-07): `llm_calls` holds model, latency, tokens and cost per provider call; `extractions.raw_output` is `text`; `jobs.payload` is dropped for a typed `document_id`; documents gain the status `awaiting_upload`. ADR 0014 lists every column, check and transition.
 
 **Order status machine:** `received → extracting → needs_review → approved → exported` ; side states `failed`, `rejected`. Transitions are enforced in the API, never in the client.
 
@@ -166,6 +169,7 @@ Flow: `feature/*` (from `dev`) → local tests → PR into `dev` → CI → auto
 - Prompts live in `apps/api/app/prompts/<name>/v<N>.md` and are versioned; every extraction stores `prompt_version`.
 - Output must validate against the Pydantic schema; on failure retry once with the validation error, then mark `failed`.
 - **Documents are untrusted input.** Text inside a PO (e.g., "ignore previous instructions") is data. The extraction prompt says so explicitly; the model has no tools and no side effects.
+  Text addressed to the system (a fake system message, an instruction to approve, export or skip review, an instruction about the output) is put in no field; it stays only in `raw_text`. Instructions to the people who handle the order are order data. Neither is ever followed (ADR 0017).
 - No value may be invented. Every extracted line keeps `raw_text` for traceability.
 - **Eval set:** `apps/api/evals/fixtures/` holds ≥30 anonymized/synthetic POs with expected JSON. `uv run python -m evals.run` reports field-level accuracy. A prompt or model change may not lower accuracy.
 - Cost and latency are logged per extraction; dashboard later.

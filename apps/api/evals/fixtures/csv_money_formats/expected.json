@@ -1,0 +1,81 @@
+{
+  "schema_version": "po_extraction.v1",
+  "document_type": "purchase_order",
+  "header": {
+    "customer_name": null,
+    "customer_po_number": "CBM-PO-30644",
+    "po_date_raw": null,
+    "po_date": null,
+    "requested_ship_date_raw": null,
+    "requested_ship_date": null,
+    "ship_to": null,
+    "bill_to": null,
+    "order_total": "1474.20",
+    "currency": null,
+    "payment_terms": null,
+    "notes": null
+  },
+  "header_confidence": 1.0,
+  "lines": [
+    {
+      "raw_text": "1 | CBM-97010 | Pallet rack upright frame, 12 ft | 1 | EA | $1,234.50 | $1,234.50",
+      "line_no": 1,
+      "line_type": "product",
+      "customer_part_number": "CBM-97010",
+      "vendor_part_number": null,
+      "description": "Pallet rack upright frame, 12 ft",
+      "qty": "1",
+      "uom": "EA",
+      "unit_price": "1234.50",
+      "price_per": null,
+      "extended_price": "1234.50",
+      "page": null,
+      "confidence": 1.0
+    },
+    {
+      "raw_text": "2 | CBM-97022 | Hose bibb key, four-way | 3 | EA | $12 | $36.00",
+      "line_no": 2,
+      "line_type": "product",
+      "customer_part_number": "CBM-97022",
+      "vendor_part_number": null,
+      "description": "Hose bibb key, four-way",
+      "qty": "3",
+      "uom": "EA",
+      "unit_price": "12",
+      "price_per": null,
+      "extended_price": "36.00",
+      "page": null,
+      "confidence": 1.0
+    },
+    {
+      "raw_text": "3 | CBM-60019 | Paper towel, roll, 800 ft | 4 | CS | $42.00 | $168.00",
+      "line_no": 3,
+      "line_type": "product",
+      "customer_part_number": "CBM-60019",
+      "vendor_part_number": null,
+      "description": "Paper towel, roll, 800 ft",
+      "qty": "4",
+      "uom": "CS",
+      "unit_price": "42.00",
+      "price_per": null,
+      "extended_price": "168.00",
+      "page": null,
+      "confidence": 1.0
+    },
+    {
+      "raw_text": "4 | CBM-51400 | Duct tape, silver, 2 in x 60 yd | 6 | RL | $5.95 | $35.70",
+      "line_no": 4,
+      "line_type": "product",
+      "customer_part_number": "CBM-51400",
+      "vendor_part_number": null,
+      "description": "Duct tape, silver, 2 in x 60 yd",
+      "qty": "6",
+      "uom": "RL",
+      "unit_price": "5.95",
+      "price_per": null,
+      "extended_price": "35.70",
+      "page": null,
+      "confidence": 1.0
+    }
+  ]
+}

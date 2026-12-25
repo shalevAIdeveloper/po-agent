@@ -1,0 +1,46 @@
+{
+  "synthetic": true,
+  "schema_version": "eval_case_meta.v1",
+  "generator": "evals.generate",
+  "generator_version": 1,
+  "seed": 953,
+  "input_type": "csv",
+  "group": "sheet",
+  "tags": [
+    "csv",
+    "sheet",
+    "spreadsheet"
+  ],
+  "pages": 1,
+  "sender_email": "purchasing@quillenfeld.example.com",
+  "received_at": "2026-11-24T15:20:00Z",
+  "expected_input_warnings": [
+    "encoding_guessed"
+  ],
+  "expected_extraction_warnings": [
+    {
+      "code": "rows_skipped",
+      "path": "lines",
+      "details": {
+        "names": [],
+        "rows": [
+          1,
+          2,
+          11
+        ],
+        "texts": [
+          "PO Number | QPS-20840",
+          "Customer | Quillenfeld Property Services",
+          "Total | 5,459.50"
+        ],
+        "hidden_rows": null,
+        "hidden_columns": null,
+        "count": null
+      }
+    }
+  ],
+  "not_scored": [],
+  "not_scored_reasons": {},
+  "known_gap": [],
+  "known_gap_raw_texts": []
+}

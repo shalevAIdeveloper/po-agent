@@ -31,8 +31,8 @@ docs/           Obsidian vault: SPEC, progress, decisions (ADRs), runbooks
 | Reset local DB | `supabase db reset` |
 | API dev | `cd apps/api; uv run fastapi dev app/main.py` |
 | Worker | `cd apps/api; uv run python -m app.worker` |
-| API tests / lint / types | `uv run pytest` · `uv run ruff check .` · `uv run mypy app` |
-| Evals | `uv run python -m evals.run` |
+| API tests / lint / types | `uv run pytest` · `uv run ruff check .` · `uv run mypy app tools evals` |
+| Evals | `uv run python -m evals.run --replay --fail-on-regression` |
 | Web dev | `cd apps/web; pnpm dev` |
 | Web tests / lint / types | `pnpm test` · `pnpm lint` · `pnpm typecheck` |
 | E2E | `pnpm test:e2e` |

@@ -1,0 +1,14 @@
+{
+  "cassette_version": 1,
+  "fingerprint": "811366edaf8816ed6271b1d4d27c9515b3bafd7f228772ea454819203f8b5707",
+  "prompt_version": "map_columns/v1",
+  "schema_version": "column_mapping.v1",
+  "provider": "anthropic",
+  "model": "claude-haiku-5-5",
+  "raw_output": "{\"schema_version\":\"column_mapping.v1\",\"document_type\":\"purchase_order\",\"first_data_row\":3,\"columns\":[{\"column\":\"A\",\"field\":\"customer_part_number\"},{\"column\":\"B\",\"field\":\"description\"},{\"column\":\"C\",\"field\":\"qty\"},{\"column\":\"D\",\"field\":\"uom\"},{\"column\":\"E\",\"field\":\"unit_price\"},{\"column\":\"F\",\"field\":\"extended_price\"}],\"header_values\":[{\"field\":\"customer_po_number\",\"row\":1,\"column\":\"A\",\"value\":\"QPS-20771\"},{\"field\":\"order_total\",\"row\":9,\"column\":\"F\",\"value\":\"1958.85\"}],\"addresses\":[],\"footer_rows\":[9],\"confidence\":0.85}",
+  "stop_reason": "end_turn",
+  "provider_request_id": "req_011Chn8zd2Kk4XTFKarfLe2m",
+  "latency_ms": 3895,
+  "input_tokens": 3508,
+  "output_tokens": 680
+}

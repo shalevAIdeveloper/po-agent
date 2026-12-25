@@ -1,0 +1,14 @@
+{
+  "cassette_version": 1,
+  "fingerprint": "3c4f2858ce0af00c46abc6dd34af3d3c15389ec4298b2770083a5f8c5ab1b08d",
+  "prompt_version": "extract_po/v2",
+  "schema_version": "po_extraction.v1",
+  "provider": "anthropic",
+  "model": "claude-sonnet-5-5",
+  "raw_output": "{\"schema_version\":\"po_extraction.v1\",\"document_type\":\"not_a_po\",\"header\":{\"customer_name\":null,\"customer_po_number\":null,\"po_date_raw\":null,\"po_date\":null,\"requested_ship_date_raw\":null,\"requested_ship_date\":null,\"ship_to\":null,\"bill_to\":null,\"order_total\":null,\"currency\":null,\"payment_terms\":null,\"notes\":null},\"header_confidence\":0.95,\"lines\":[]}",
+  "stop_reason": "end_turn",
+  "provider_request_id": "req_011Chn8SzdSxChmTX9udzp7u",
+  "latency_ms": 2389,
+  "input_tokens": 9924,
+  "output_tokens": 155
+}

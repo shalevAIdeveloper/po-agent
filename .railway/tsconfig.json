@@ -6,7 +6,12 @@
     "strict": true,
     "noEmit": true,
     "skipLibCheck": false,
-    "types": ["node"]
+    "types": ["node"],
+    // The tests run the .ts files directly (Node type stripping): imports name the .ts
+    // file, and only syntax Node can erase is allowed.
+    "allowImportingTsExtensions": true,
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true
   },
-  "include": ["railway.ts"]
+  "include": ["railway.ts", "railway.test.ts"]
 }

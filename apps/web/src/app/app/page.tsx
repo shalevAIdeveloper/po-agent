@@ -2,14 +2,15 @@ import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { Suspense } from "react";
 
+import { SignOutButton } from "@/components/auth/sign-out-button";
 import { ErrorState } from "@/components/states/error-state";
 import { LoadingState } from "@/components/states/loading-state";
 import { Button } from "@/components/ui/button";
 import { api, ApiError, type Me } from "@/lib/api/client";
 import { describeApiError, type ErrorMessage } from "@/lib/api/errors";
 import { requireUser } from "@/lib/auth/session";
+import { documentsPath } from "@/lib/documents/org";
 
-import { logout } from "./actions";
 
 export const metadata: Metadata = { title: "Your organizations · PO Agent" };
 
@@ -41,16 +42,6 @@ async function loadMe(accessToken: string): Promise<LoadResult> {
     }
     return { status: "error", message: describeApiError(error) };
   }
-}
-
-function SignOutButton({ label = "Sign out" }: { label?: string }) {
-  return (
-    <form action={logout}>
-      <Button type="submit" variant="outline">
-        {label}
-      </Button>
-    </form>
-  );
 }
 
 async function Workspace() {
@@ -104,11 +95,19 @@ function Organizations({ me }: { me: Me }) {
       </h2>
       <ul className="flex flex-col gap-2">
         {me.organizations.map((org) => (
-          <li key={org.id} className="flex items-center justify-between rounded-lg border p-4">
+          <li key={org.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-4">
             <span className="font-medium">{org.name}</span>
-            <span className="text-sm text-muted-foreground">
-              <span className="sr-only">Role: </span>
-              {org.role}
+            <span className="flex items-center gap-4 text-sm text-muted-foreground">
+              <span>
+                <span className="sr-only">Role: </span>
+                {org.role}
+              </span>
+              <a
+                href={documentsPath(org.id)}
+                className="rounded-sm font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+              >
+                Documents<span className="sr-only"> of {org.name}</span>
+              </a>
             </span>
           </li>
         ))}

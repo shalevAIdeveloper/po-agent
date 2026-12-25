@@ -15,6 +15,14 @@ dependencies = [
     "pyjwt[crypto]>=2.15.1",
     "sqlalchemy[asyncio]>=2",
     "structlog>=26.1.0",
+    "anthropic~=2.3.0",
+    "pypdfium2~=5.14.0",
+    "pillow~=13.0.0",
+    "openpyxl~=3.1.5",
+    "defusedxml~=0.7.1",
+    # The upload route's streaming multipart parser (M1 PR 13, D2/D3): pinned exactly, it
+    # parses untrusted request bodies in the API process (R8).
+    "python-multipart==0.0.33",
 ]
 
 [tool.uv]
@@ -30,6 +38,10 @@ select = ["E", "F", "W", "I", "B", "UP", "S", "ASYNC", "RUF", "N", "SIM"]
 [tool.ruff.lint.per-file-ignores]
 # S105/S106: tests use fake credentials on purpose (redaction checks)
 "tests/**" = ["S101", "S105", "S106"]
+# S311: the eval generator seeds `random.Random` for reproducible synthetic data, never
+# for anything secret.
+"evals/generate/**" = ["S311"]
+"tests/evals/**" = ["S101", "S105", "S106", "S311"]
 
 [tool.mypy]
 python_version = "3.12"
@@ -39,6 +51,22 @@ plugins = ["pydantic.mypy"]
 # asyncpg ships no type information; only operator tools import it directly.
 [[tool.mypy.overrides]]
 module = ["asyncpg", "asyncpg.*"]
+ignore_missing_imports = true
+
+# pypdfium2 ships no type information either; only `app/extraction/inputs/pdf.py` uses it.
+[[tool.mypy.overrides]]
+module = ["pypdfium2", "pypdfium2.*"]
+ignore_missing_imports = true
+
+# openpyxl and defusedxml ship no type information; only `app/extraction/inputs/` uses them.
+[[tool.mypy.overrides]]
+module = ["openpyxl", "openpyxl.*", "defusedxml", "defusedxml.*"]
+ignore_missing_imports = true
+
+# reportlab ships no type information; only the eval generator (`evals/generate/`, dev
+# group) and tests use it.
+[[tool.mypy.overrides]]
+module = ["reportlab", "reportlab.*"]
 ignore_missing_imports = true
 
 [tool.pydantic-mypy]
@@ -51,13 +79,14 @@ pythonpath = ["."]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-addopts = "-m 'not integration'"
+addopts = "-m 'not integration and not live'"
 # A hung test (e.g. a frozen event-loop clock) fails fast instead of eating the CI
 # job (A9). `thread` works on Windows too; integration tests share the same limit.
 timeout = 60
 timeout_method = "thread"
 markers = [
   "integration: needs local Supabase (DATABASE_URL); run with -m integration",
+  "live: calls the real LLM API with LLM_API_KEY (costs money); never in CI; run with -m live",
 ]
 
 [dependency-groups]
@@ -68,5 +97,6 @@ dev = [
     "pytest>=9.2.0",
     "pytest-asyncio>=1.4.1.post1",
     "pytest-timeout>=2.4.0",
+    "reportlab~=5.1.0",
     "ruff>=0.17.4",
 ]

@@ -1,0 +1,38 @@
+{
+  "synthetic": true,
+  "schema_version": "eval_case_meta.v1",
+  "generator": "evals.generate",
+  "generator_version": 1,
+  "seed": 942,
+  "input_type": "xlsx",
+  "group": "sheet",
+  "tags": [
+    "sheet",
+    "spreadsheet",
+    "xlsx"
+  ],
+  "pages": 1,
+  "sender_email": "r.okonkwo@tallowfen.example.com",
+  "received_at": "2026-11-24T15:20:00Z",
+  "expected_input_warnings": [
+    "hidden_cells_ignored"
+  ],
+  "expected_extraction_warnings": [
+    {
+      "code": "hidden_cells_ignored",
+      "path": "table",
+      "details": {
+        "names": [],
+        "rows": [],
+        "texts": [],
+        "hidden_rows": 0,
+        "hidden_columns": 2,
+        "count": null
+      }
+    }
+  ],
+  "not_scored": [],
+  "not_scored_reasons": {},
+  "known_gap": [],
+  "known_gap_raw_texts": []
+}

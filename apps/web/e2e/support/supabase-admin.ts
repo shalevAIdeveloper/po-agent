@@ -207,3 +207,106 @@ export async function deleteUser(env: E2eEnv, user: TestUser): Promise<void> {
     await expectOk(response, "delete user");
   }
 }
+
+/** Like `createOrganization`, but returns the new org's id too (documents e2e). */
+export async function createOrganizationWithId(
+  env: E2eEnv,
+  user: TestUser,
+  name: string,
+): Promise<{ id: string; slug: string }> {
+  const slug = `e2e-${randomUUID().slice(0, 8)}`;
+  const session = await expectOk(
+    await fetch(`${env.supabaseUrl}/auth/v1/token?grant_type=password`, {
+      method: "POST",
+      headers: { apikey: env.publishableKey, "content-type": "application/json" },
+      body: JSON.stringify({ email: user.email, password: user.password }),
+    }),
+    "sign in",
+  );
+  const { access_token: token } = (await session.json()) as { access_token: string };
+  const created = await expectOk(
+    await fetch(`${env.apiUrl}/orgs`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ name, slug }),
+    }),
+    "create organization",
+  );
+  const { id } = (await created.json()) as { id: string };
+  return { id, slug };
+}
+
+/** The buckets the upload API and the worker write to (PR 13, PR 14). */
+const DOCUMENT_BUCKETS = ["documents", "parses"] as const;
+
+type StorageEntry = { name: string; id: string | null };
+
+async function listObjects(env: E2eEnv, bucket: string, prefix: string): Promise<StorageEntry[]> {
+  const response = await expectOk(
+    await fetch(`${env.supabaseUrl}/storage/v1/object/list/${bucket}`, {
+      method: "POST",
+      headers: {
+        apikey: env.secretKey,
+        authorization: `Bearer ${env.secretKey}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ prefix, limit: 1000 }),
+    }),
+    `list ${bucket}`,
+  );
+  return (await response.json()) as StorageEntry[];
+}
+
+/** Every object under `<orgId>/` in both buckets (objects sit at `<org>/<doc>/<file>`). */
+export async function orgObjects(env: E2eEnv, orgId: string): Promise<Record<string, string[]>> {
+  const found: Record<string, string[]> = {};
+  for (const bucket of DOCUMENT_BUCKETS) {
+    found[bucket] = [];
+    for (const folder of await listObjects(env, bucket, `${orgId}/`)) {
+      for (const file of await listObjects(env, bucket, `${orgId}/${folder.name}/`)) {
+        if (file.id !== null) found[bucket].push(`${orgId}/${folder.name}/${file.name}`);
+      }
+    }
+  }
+  return found;
+}
+
+/**
+ * Removes the org's objects through the Storage API with the secret key (a SQL delete
+ * would leave the files behind), before the org itself goes. Fails loudly on a leak.
+ */
+export async function deleteOrgObjects(env: E2eEnv, orgId: string): Promise<void> {
+  const found = await orgObjects(env, orgId);
+  for (const bucket of DOCUMENT_BUCKETS) {
+    const names = found[bucket] ?? [];
+    if (names.length === 0) continue;
+    await expectOk(
+      await fetch(`${env.supabaseUrl}/storage/v1/object/${bucket}`, {
+        method: "DELETE",
+        headers: {
+          apikey: env.secretKey,
+          authorization: `Bearer ${env.secretKey}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ prefixes: names }),
+      }),
+      `delete ${bucket} objects`,
+    );
+  }
+  const left = await orgObjects(env, orgId);
+  const leaked = Object.values(left).flat();
+  if (leaked.length > 0) {
+    throw new Error(`storage cleanup left ${leaked.length} object(s) for a test org`);
+  }
+}
+
+/** True when the org row is gone (documents, jobs, extractions cascade with it). */
+export async function organizationGone(env: E2eEnv, orgId: string): Promise<boolean> {
+  const response = await expectOk(
+    await fetch(`${env.supabaseUrl}/rest/v1/organizations?id=eq.${orgId}&select=id`, {
+      headers: { apikey: env.secretKey, authorization: `Bearer ${env.secretKey}` },
+    }),
+    "read organization",
+  );
+  return ((await response.json()) as unknown[]).length === 0;
+}

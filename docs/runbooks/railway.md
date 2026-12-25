@@ -40,7 +40,26 @@ Then generate the Railway domains (not in source): `railway domain --service api
 | `api` | `DATABASE_CA_CERT` | The Supabase CA certificate (Dashboard → Database Settings → SSL Configuration → Download certificate), pasted as text including the `BEGIN/END CERTIFICATE` lines. Public, not a secret; never committed (certificates stay out of the repo and the upload). The API refuses to start without it outside local and connects with TLS verify-full (chain + hostname) |
 | `web` | `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | `sb_publishable_…` of the same project (public, but set here so it is never mistaken for the secret key) |
 
-`worker.DATABASE_URL` and `worker.DATABASE_CA_CERT` are references to the `api` variables; nothing to set. Before the first deploy, check the pooler with the same CA: `uv run python -m tools.check_api_role --ca-file <downloaded .crt>` (verify-full). If that fails, stop: the API would fail the same way. `SUPABASE_SECRET_KEY` and LLM keys are not set until a service needs them.
+`worker.DATABASE_CA_CERT` is a reference to the `api` variable; nothing to set. Before the first deploy, check the pooler with the same CA: `uv run python -m tools.check_api_role --ca-file <downloaded .crt>` (verify-full). If that fails, stop: the API would fail the same way.
+
+### 4a. M1 variables (declared by M1 PR 11 and PR 16a)
+PR 11 and PR 16a declare these in `.railway/railway.ts`; `.railway/railway.test.ts` (and `apps/api/tests/test_railway_values.py` for the values) pin them. **Two api values are set by hand before the merge** (§8.1 steps 6–7: the M1 api refuses to start without them); the worker's are set in 16b, after the final `m1/engine → dev` merge, `migrate` applied and the `po_worker` password set (`supabase-project.md` §4b). The order is §8.
+
+| Service | Variable | Kind | Value |
+|---|---|---|---|
+| `worker` | `DATABASE_URL` | `preserve()`, owner | **Its own**: `po_worker` via the session pooler, `postgresql://po_worker.<project-ref>:<password>@<pooler-host>:5432/postgres?sslmode=require`. No longer a reference to the api's |
+| `worker` | `SUPABASE_SECRET_KEY` | `preserve()`, owner, **`dev` only** | `sb_secret_…` of `po-agent-dev` (Storage reads, pilot gate P4). Declared only for `dev`; under `APP_ENV=prod` the worker and the API refuse to start with it |
+| `worker` | `LLM_API_KEY` | `preserve()`, owner, **worker only** | A dedicated key from the dev workspace (spend cap). Never on `api` or `web` |
+| `worker` | `LLM_PROVIDER`, `LLM_EXTRACTION_MODEL`, `LLM_MAPPING_MODEL` | literals | `anthropic` and the model ids of `apps/api/evals/baseline.json` (a test fails if they differ) |
+| `worker` | `EXTRACTION_ENABLED` | literal | `"false"`: the worker makes no query and no call. Turned on only at the end of 16b |
+| `worker` | `LLM_EFFORT`, `LLM_MAX_OUTPUT_TOKENS` | literals (16a) | `medium`, `16000`: the values of `apps/api/evals/run.json`, so the deployed worker matches the eval condition (a test fails if they differ) |
+| `worker` | `EXTRACTION_DAILY_COST_LIMIT_USD` | literal (16a) | `"5"`: the org's daily model spend cap in USD (ADR 0014). Required once extraction is on (else exit 7) |
+| `api` | `SUPABASE_PUBLISHABLE_KEY` | `preserve()`, owner, **set before the merge** | `sb_publishable_…` of the same project (public; preserved so it is never confused with the secret key) |
+| `api` | `EXTRACTION_DAILY_LIMIT_PER_ORG` | literal (16a), **set by hand before the merge** | `"200"` uploads per org per day. The same value is typed by hand first (§8.1), so the post-merge apply changes nothing |
+
+Not declared on purpose: `STORAGE_BUCKET` (a constant in `app/storage.py`, pinned to the migrations), `WORKER_LEASE_SECONDS` (the code default), `ALLOW_LIVE_LLM` / `LLM_FAKE_SCRIPT` (local only), any `ANTHROPIC_*` or `*JWT_SECRET` (refused at startup). A test fails if one appears.
+
+**`preserve()` keeps whatever is there.** After 16b's `config apply`, the worker's `DATABASE_URL` still holds the old reference to the api's `po_api` URL (plan Q-PR11-11). So in 16b, **right after `config apply` and before anything else**, set the worker's `DATABASE_URL` to the `po_worker` string; then read the worker's deploy logs (`worker.process` with a non-shell parent, no `worker.not_exec`, no restart loop; m1.md PR 16b); then the other three secrets; then `check_api_role --role po_worker`. A `preserve()` variable that doesn't exist yet: read what the plan shows for it before apply (plan R4).
 
 ## 5. First deploy by upload, before the merge (Claude, after approval)
 Upload from a **clean worktree of the PR's commit**: it contains only tracked files, so a local `.env`, key or `node_modules` cannot be uploaded even if an ignore rule were missed. The `.railwayignore` files (repo root and `apps/*/`) are a second layer.
@@ -102,7 +121,7 @@ Small PR: `GITHUB_AUTODEPLOY = true` in `.railway/railway.ts` → CI green → m
 ## 7. Verify
 - `curl https://<api-domain>/health` → `{"status":"ok"}`; `/docs` → 404.
 - `https://<web-domain>/healthz` → `{"status":"ok"}`; the home page shows "API is up".
-- `railway logs --service worker --lines 50` contains `worker.started`.
+- `railway logs --service worker --lines 50`: since M1, `worker.process` (a non-shell parent) and then, with extraction off, `worker.disabled`; `worker.started` only once `EXTRACTION_ENABLED` is `true`. Never `worker.not_exec` or a restart loop (§8.2 step 1).
 - A18 (before any real invite goes through the cloud domain): request `https://<web-domain>/auth/confirm?token_hash=test-not-a-token&type=invite`, then check `railway logs --service web --http` (and the dashboard HTTP logs) for whether the query string is recorded. Record the result in `docs/progress.md` (A18).
 - Supabase Auth (A14): `site_url` and redirect URLs point at the web domain (`supabase-project.md` §5).
 - Cloud sign-in: invite yourself (`invite-pilot-user.md`), set a password, create an org, see it in `/app`.
@@ -145,11 +164,94 @@ $env:DEPLOYED_WEB_URL="https://web-dev-3fce.up.railway.app"; pnpm test:deployed
 - Checked to work both ways against a local production server (2026-11-12/13): forged IPs trusted → fails; one fixed IP → passes.
 - Afterwards your IP is limited on `/auth/confirm` for 5 minutes.
 
+## 8. M1 deploy (the `m1/engine → dev` merge and PR 16b)
+The owner does every step, in this order. Nothing secret goes into chat; read-backs show names, lengths or public values only. Plan and reasons: `docs/plans/m1-pr16a.md`. **Unverified** marks behaviour nobody has observed yet: record what you see in `docs/progress.md`.
+
+**What the merge itself does.** Its push to `dev` runs `migrate` with apply (the merge is the migration approval), then Railway deploys api, worker and web once the Actions runs pass. The new api refuses to start without `SUPABASE_PUBLISHABLE_KEY` and `EXTRACTION_DAILY_LIMIT_PER_ORG`; a refused start leaves the previous deployment serving (health check). The new worker refuses a shell parent (exit 3, no health check, so it would replace the old one and loop). With `EXTRACTION_ENABLED` unset or `false` it logs `worker.process`, then `worker.disabled`, and creates no database connection, so the leftover `DATABASE_URL` reference to the api's URL is never used.
+
+### 8.1 Before the merge
+0. **Repo** (GitHub): PR 16a, `fix/baseline-exact` and the sync `dev → m1/engine` (a merge commit) are merged; whole-diff `sec` + `qa` done; the final PR `m1/engine → dev` fully green, `evals` included.
+1. **Supabase awake:** `po-agent-dev` home shows active, not "Paused" (a paused project fails `migrate`, and then nothing deploys).
+2. **`migrate` dry run:** Actions → migrate → Run workflow, branch `dev`, **apply unticked**. Green, `Pending migrations: 0`, `Target: dev (ynscpsuhflxyklsfhdei), apply=false`.
+   - **No bucket already exists** (the dry run doesn't run the migrations' `insert into storage.buckets`, which fail on purpose if the bucket exists, and would leave `migrate` half applied): Supabase → SQL Editor on `po-agent-dev`, read-only:
+     ```sql
+     select id from storage.buckets where id in ('documents','parses');
+     ```
+     Must return **0 rows**. Any row → don't merge; a bucket made by hand (the old `.env.example` default was `STORAGE_BUCKET=documents`) is dealt with first.
+3. **What the merge applies:** `git fetch origin; git diff --name-only origin/dev...origin/m1/engine -- supabase/migrations`. Only new files; equal to the PR body's list.
+4. **No PR environments** (§1.5): both toggles off; only `dev` exists.
+5. **CLI ready:** `railway --version` (≥ 5.42.1), `railway whoami`, `cd C:\dev\po-agent\.railway; pnpm install --frozen-lockfile`; the `$env:_` note of §5.
+6. **api `SUPABASE_PUBLISHABLE_KEY`:** Railway → `dev` → api → Variables → New variable; value = Supabase → Project Settings → API Keys → Publishable key (`sb_publishable_…`, the same as web's `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`). **Never** the `sb_secret_` key (the api refuses it on dev). Verify: starts with `sb_publishable_`, same length as web's.
+7. **api `EXTRACTION_DAILY_LIMIT_PER_ORG`** = `200` (the IaC literal, so the later apply changes nothing).
+8. **Deploy that change on the old code:** the staged-changes banner → Deploy. Old code ignores both variables. Whether staged, undeployed variables would reach the merge's autodeploy is unverified; deploying now removes the doubt. Verify: SUCCESS, `/health` → `{"status":"ok"}`, `/docs` → 404.
+9. **No `railway config apply` from now until after the merge:** `dev`'s current `railway.ts` doesn't declare those two variables, so an apply would delete them.
+10. **Read back names** (dashboard, or names and lengths only; check the first run prints names, not values; the JSON shape is unverified):
+    ```powershell
+    railway variables --service api --environment dev --json | ConvertFrom-Json | ForEach-Object { $_.PSObject.Properties | ForEach-Object { "$($_.Name) $($_.Value.Length)" } }
+    ```
+    api: `APP_ENV`, `LOG_LEVEL`, `DATABASE_URL`, `DATABASE_CA_CERT`, `SUPABASE_URL`, `WEB_ORIGIN`, `SUPABASE_PUBLISHABLE_KEY`, `EXTRACTION_DAILY_LIMIT_PER_ORG` (plus `RAILWAY_*`), and no `SUPABASE_SECRET_KEY` or `*JWT_SECRET`. worker (same command with `--service worker`): `APP_ENV`, `LOG_LEVEL`, `DATABASE_URL` (still the reference), `DATABASE_CA_CERT`, `SUPABASE_URL`, `WEB_ORIGIN`, and no `EXTRACTION_ENABLED` (or `false`).
+11. **The worker is exec'ed** (pre-check for the restart loop): `railway ssh --service worker --environment dev`, then only `cat /proc/1/comm`, then `exit`. Must print `python`. **Never** run `env`, `printenv`, `set` or read an `environ` file in that session: it carries the service's variables. `sh`/`bash`/`dash` → don't merge; a start-command fix comes first. If `railway ssh` isn't available on this plan, note it and rely on §8.2 step 1.
+12. **`private` not exposed:** Supabase → Project Settings → Data API → exposed schemas are `public` (and `graphql_public`) only.
+    - **No S3 access keys:** Supabase → Storage → S3 (connection settings) on `po-agent-dev` lists **no access keys**. An S3 key bypasses storage RLS on `documents` and `parses` (Follow-up M1-S3-PROTOCOL). A key exists → revoke it (or note why it must stay) before the merge.
+13. **Accounts for 16b:** invite a second address of yours (user B; `invite-pilot-user.md`), set its password, create org **"Smoke B"** with it; with your own account create a fresh org **"Smoke A"** (cap: 5 orgs per creator). Note both org ids (`/app`).
+14. **Merge** (owner only), then straight to §8.2.
+
+Not before the merge: the `po_worker` password (the role exists only after `migrate`), the worker's `DATABASE_URL`, `SUPABASE_SECRET_KEY`, `LLM_API_KEY` (create the dedicated dev-workspace key ahead and check its monthly spend limit), `EXTRACTION_ENABLED=true`.
+
+### 8.2 Right after the merge (PR 16b), in order
+**No upload through the web or the API until step 7 passes** (other than the one `hosted_storage_check` makes as part of step 7). The merge makes uploads possible at once (nothing like `EXTRACTION_ENABLED` gates them), but the upload rules rest on hosted facts that step 7 checks first: the signed-upload lifetime of 7200 s, the `storage.operation` value the read-back policy uses, and no extra storage policies.
+
+1. **Watch the merge commit:** `migrate` green (apply, histories match, advisors no error). api, worker and web deployments WAITING during CI and `migrate`, then SUCCESS; record whether they waited for `migrate` (unverified so far). api `/health` ok, `/docs` 404, no `startup.refused` in its log; web `/healthz` ok. **Worker log: `worker.process` with a non-shell parent, then `worker.disabled`, no restarts, no `worker.not_exec`.** A loop → emergency stop for the worker (§6) and a start-command fix PR into `dev` before anything else. Extraction is off, so no document is affected.
+2. **`po_worker` password:** `supabase-project.md` §4b.1.
+3. **Apply the IaC:** `git switch dev; git pull`, then from `.railway`: `config plan` → read every line. Expected: the worker gains `EXTRACTION_DAILY_COST_LIMIT_USD`, `LLM_EFFORT`, `LLM_MAX_OUTPUT_TOKENS` (and the models / provider / `EXTRACTION_ENABLED="false"` lines if PR 11's never were applied); `preserve()` lines for the worker's `SUPABASE_SECRET_KEY` and `LLM_API_KEY` that keep or show no value (what a `preserve()` on a missing variable shows is unverified: stop on anything that would set or remove a value); the api's two variables unchanged; the known display-only diff (§6); **nothing removed**. Approve → `config apply`.
+4. **Right after apply:** worker `DATABASE_URL` = the `po_worker` session-pooler string (§4a). The worker redeploys and still logs `worker.process` + `worker.disabled`.
+5. **Worker secrets:** `SUPABASE_SECRET_KEY` (`sb_secret_…` of `po-agent-dev`; dev only) and `LLM_API_KEY` (the dedicated key). Read back names and lengths only (step 10 of §8.1). Never on api or web.
+6. **`check_api_role --role po_worker`:** all PASS (`supabase-project.md` §4b.3).
+7. **Hosted checks, extraction still off:** `supabase-project.md` §4c steps 1–3 (bucket rows and policies, `private` not exposed, `hosted_storage_check` in "Smoke B"). If the signed-upload lifetime isn't 7200 s, stop: the upload rules (45-minute / 3-hour windows, ADR 0018) are revisited **before** the smoke.
+8. **Eval condition:** in the dashboard, worker `LLM_EXTRACTION_MODEL` / `LLM_MAPPING_MODEL` equal `apps/api/evals/baseline.json`, `LLM_EFFORT` / `LLM_MAX_OUTPUT_TOKENS` equal `apps/api/evals/run.json` (tests pin the file; this checks what was applied).
+9. **Turn extraction on:** a 16b PR sets `EXTRACTION_ENABLED: "true"` in `railway.ts` → CI green → owner merges → `config plan` from `dev` (one line: that variable) → approve → apply. Worker log: `worker.started`, and no `worker.config_missing`, `worker.wrong_db_user` or `worker.live_llm_refused`. **Then wait until the storage check's document in "Smoke B" is `extracted` or `failed`** (`/app` as user B; one live call), so it doesn't sit in the queue during the smoke.
+10. **Deployed smoke** (acceptance criterion 1), in "Smoke A", from `apps/api`:
+    ```powershell
+    uv run python -m tools.deployed_smoke --api-url https://<api-domain> --supabase-url https://ynscpsuhflxyklsfhdei.supabase.co --publishable-key <sb_publishable_…> --email <your email> --org <Smoke A org id> --confirm-host <api-domain> --confirm-host ynscpsuhflxyklsfhdei.supabase.co
+    ```
+    It asks for your password (hidden), prints the plan (six files, about 6–8 live calls, ≤ $0.50) and asks `y/N`. Pass: six lines, each final within 120 s with `schema: valid` (or `failed` with a known code, printed as WARN), exit 0. A duplicate means the org isn't fresh: use a new org. A document that stays at "Being read" (timeout) → read the worker log for `worker.config_error` (`llm_auth`, `llm_config`, `storage_auth`): a configuration error requeues the job without an error on the document, so the web shows no reason (M3-CONFIG-PAUSED). Then **one upload by hand** through the deployed web (the browser path of ADR 0018, which the script can't see): it must reach `extracted` or a known `failed`, not a 403.
+11. **After the smoke:** `supabase-project.md` §4c step 4 (the `parses` checks, on the storage check's "Smoke B" document), then the parse-sandbox check (M1-PARSE-NET):
+    ```bash
+    railway ssh --service worker --environment dev
+    # inside: paste the whole block, nothing else (no env, printenv or set)
+    python -I - <<'EOF'
+    import os,pwd,resource
+    def rd():
+        try:
+            with open('/proc/1/environ','rb') as f: f.read(1)
+            return True
+        except OSError: return False
+    pp=[l.split()[1] for l in open('/proc/1/status') if l.startswith('PPid:')][0]
+    print('pid1_comm='+open('/proc/1/comm').read().strip(),'pid1_ppid='+pp,'my_uid='+str(os.getuid()))
+    r,w=os.pipe(); k=os.fork()
+    if k==0:
+        os.close(r); a=pwd.getpwnam('app')
+        if os.getuid()==0: os.setgroups([]); os.setgid(a.pw_gid); os.setuid(a.pw_uid)
+        resource.setrlimit(resource.RLIMIT_NPROC,(0,0))
+        try:
+            g=os.fork()
+            if g==0: os._exit(0)
+            os.waitpid(g,0); f='False'
+        except OSError: f='True'
+        os.write(w,('child_uid=%d child_reads_worker_environ=%s child_fork_refused=%s'%(os.getuid(),rd(),f)).encode()); os._exit(0)
+    os.close(w); os.waitpid(k,0); print(os.read(r,4096).decode())
+    EOF
+    exit
+    ```
+    It prints only names, ids and booleans (it reads one byte of PID 1's `environ` to test access and never prints it). Pass: `pid1_comm=python pid1_ppid=0`, `child_reads_worker_environ=False`, `child_fork_refused=True`. Validated in the `po-agent-api:ci` image (PR 16a T1): the control run, without the worker's non-dumpable call, read the environ, so the check is not vacuous.
+12. **Evidence** in `docs/progress.md` (deployment ids, WAITING for `migrate` or not, the check lines, the smoke's six lines, the sandbox line); close M1-DEPLOY-VARS, M1-STORAGE-DRIFT, M1-PARSES-HOSTED, the M1-PARSE-NET smoke part and R9: **M1 closed**.
+
 ## Notes
 - **The web service must stay at one replica** while the auth rate limits are in memory (ADR 0009). Before raising `replicas` for `web`, move the limiter to a shared store.
 - **Every variable must be declared in `.railway/railway.ts`** (`preserve()` for secrets): `railway config apply` removes variables that exist only in the dashboard. Adding a secret = add `NAME: preserve()` in a PR, apply, then set the value in the dashboard.
 - Railway project membership: owner only, at least until A18 is checked.
 - Migrations are not run by Railway; `migrate.yml` owns them (expand/contract, ADR 0008).
 - Rollback: Railway → service → Deployments → the last good one → Redeploy (never `railway up` once §6 is on). Schema changes are not rolled back by this.
-- `.railway/railway.ts` refuses any environment except `dev` until P1.
+- `.railway/railway.ts` refuses any environment except `dev` until P1. IaC tests: `cd .railway; pnpm test` (`node --test`, CI step "Railway IaC tests" in the `images` job).
+- The worker must stay at **one replica** (ADR 0013, tested in `.railway/railway.test.ts`).
 - Local integration tests (A6): GoTrue allows 30 sign-ins / 5 min / IP, so repeated runs can fail with 429 — wait 5 minutes. After laptop sleep, Docker's clock can drift > 30 s and tokens look expired: `supabase stop; supabase start`.
