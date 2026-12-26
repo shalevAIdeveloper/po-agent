@@ -43,7 +43,7 @@ Migrations create `po_api` **without a password**, so it can't log in until you 
    ```powershell
    uv run python -m tools.set_api_role_password --generate --ca-file <path to prod-ca-2021.crt>
    ```
-   - It asks (hidden) only for the `postgres` session-pooler connection string, the same one as `SUPABASE_DB_URL`.
+   - It asks (hidden) only for the `postgres` session-pooler connection string, the same one as `SUPABASE_DB_URL`. Supabase → Connect → Session pooler shows it with the placeholder `[YOUR-DATABASE-PASSWORD]` (brackets included): replace the whole placeholder with the database password before pasting.
    - After the paste it prints just `received N chars, starts with postgresql://: yes`, never the content. If it says `no`, or the length looks wrong, the paste didn't arrive whole; nothing has been sent yet.
    - It generates a 40-character password (letters and digits, so nothing needs encoding). It computes the SCRAM-SHA-256 verifier on your machine and sends only that.
    - It prints the password and the ready `po_api` connection string **once**, at the end. Save both in the password manager, then clear the screen and scrollback with `cls`.

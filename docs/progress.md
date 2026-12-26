@@ -332,6 +332,20 @@ M1 — Engine (plan: `docs/plans/m1.md`). The integration branch `m1/engine` was
       - tool, storage and CI unit tests: 147 passed, 35 skipped;
       - pgTAP 18: PASS;
       - ruff, format and mypy: clean.
+  - **16b, `railway.md` §8.2, run by the owner (2026-12-25 →)**, one step at a time; Claude ran only local read-only `git` and wrote this record:
+    - **1.** `dev` @ `efecd58` (#58, docs only: SKIPPED on all three services). api `/health` `{"status":"ok"}`, `/docs` 404, no `startup.refused`; web `/healthz` `{"status":"ok"}`; worker log `worker.process` then `worker.disabled`, once each, no `worker.not_exec` (`parent` not noted here; `pid=1 parent=null` seen in step 3).
+    - **2.** `set_api_role_password --role po_worker --generate`: `starts with postgresql://: yes`, `po_worker password set`. The `po_worker` string is in the owner's password manager; window closed, clipboard history cleared. Runbook gap: the Connect placeholder is `[YOUR-DATABASE-PASSWORD]` (fixed in `supabase-project.md` §4).
+    - **3.** Names before: 17 (api 8, worker 6, web 3), as expected; HEAD `efecd58`, tree clean. `config plan`: 0 to add, 13 to change, 0 to destroy (the 7 worker literals, `EXTRACTION_ENABLED="false"` included, + the 6 display-only lines). `config apply`: `Changes 10`. `Compare-Object`: 7 added names, all worker, none removed; `preserve()` created neither `SUPABASE_SECRET_KEY` nor `LLM_API_KEY`. worker deployment `dc0ba0aa` ACTIVE on `efecd58`, log `worker.process` `pid=1 parent=null` then `worker.disabled`, once each. worker `DATABASE_URL` still `${{api.DATABASE_URL}}`. **The apply redeployed all three services**: api and web also got a new deployment on `efecd58`, ACTIVE, at about the apply's time (first reported as "no api deployment", corrected by the owner; web checked after step 5). Runbook expectation fixed (§8.2 step 3).
+    - **6 (run early, before step 4, on the saved string).** `check_api_role --role po_worker`: every line PASS, `OK: 0 failing check(s)`, TEMP INFO.
+    - **4.** worker `DATABASE_URL` → the `po_worker` session-pooler string. Read-back against the saved string: `len=134 match=True user=True`. New worker deployment ACTIVE, 13 variables, log `worker.process` + `worker.disabled` once each, no errors. With extraction off the log doesn't prove the URL (no connection is made); step 6 does.
+    - **5.** Each key added alone to the worker, one Deploy each; read-backs against the source by a hidden `Read-Host -AsSecureString`, booleans and lengths only.
+      - `SUPABASE_SECRET_KEY`: a new dedicated secret key of `po-agent-dev`; `len=41 match=True shape=True`; worker deployment `dfe2c2da`, log normal.
+      - `LLM_API_KEY`: a new key `po-agent-worker-dev` in the Anthropic workspace `po-agent`; `len=106 match=True prefix=True`; worker deployment `c8324ef8` ACTIVE, `worker.process` + `worker.disabled` once each.
+      - Scope check: api `hits=0`, web `hits=0` (no such name, no `sb_secret_` / `sk-ant-` in any value); worker 15 variables (13 + 2); `EXTRACTION_ENABLED=false`.
+      - With extraction off neither key is used (only the secret key's shape is checked at startup): they are proven in step 9 (`storage_auth` / `llm_auth` otherwise).
+    - **Open, not concluded:**
+      - the Supabase organization shows plan **PRO**, not Free as recorded in 0.5b; to be clarified by the owner.
+      - **Before step 9 (owner's gate):** the monthly spend limit of the Anthropic workspace `po-agent` and the key's expiry date, both to be checked by the owner.
 
 ## Next
 - **Phase B (owner decisions OD1–OD25, 2026-12-07, `docs/plans/m1.md`):** `docs/m1-adrs` → PR 10 `feature/documents-db` → 11 → 12 → 13 → 14 → 15 → 16a, all into `m1/engine`; then `fix/baseline-exact` (OD3), the `dev → m1/engine` sync PR (merge commit, OD17), the final `m1/engine → dev` (whole-diff `sec` + `qa`; **merged as #57, `0b4077b`, 2026-12-25**), then 16b into `dev` (owner steps, deployed smoke). **M1 is closed only after 16b.**
