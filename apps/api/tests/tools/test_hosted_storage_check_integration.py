@@ -130,14 +130,26 @@ def test_every_storage_check_passes_locally(
     stack: Stack, api: TestClient, capsys: pytest.CaptureFixture[str]
 ) -> None:
     uploader, outsider = _members(stack)
+    with client(stack.env.supabase_url) as auth:
+        second = sign_in(auth, stack.env.publishable_key, stack.uploader_email, PASSWORD)
+    renewed = tool.Member(second, stack.uploader_org)
+    assert renewed.token != uploader.token
     target = tool.resolve_db_target(stack.env.api_db, set(), None)
     with client(stack.env.supabase_url) as storage:
         checker = tool.Checker(storage, cast(httpx.Client, api), stack.env.publishable_key)
-        checker.storage_checks(uploader, outsider, target, tool.FIXTURE.read_bytes())
-    failed = [c.line() for c in checker.results if not c.ok]
-    assert failed == []
+        checker.storage_checks(
+            uploader, outsider, target, tool.FIXTURE.read_bytes(), renewed=renewed
+        )
+    # Locally there is no CDN: every line is a plain PASS (no CACHED, no NOT PROVEN).
+    assert [c.line() for c in checker.results if c.status != "PASS"] == []
     names = {c.name for c in checker.results}
     assert "signed upload lifetime is 7200 s" in names
+    assert "drift: own pending info (the CDN's first request)" in names
+    assert "drift: own pending object reads back (cache bypassed)" in names
+    assert "drift: own pending plain read (may seed the cache)" in names
+    assert "R9 uploader, confirmed object: read refused (cache bypassed)" in names
+    assert "R9 uploader, confirmed object: info refused (cache bypassed)" in names
+    assert "R9 uploader (new session), confirmed object: read refused" in names
     assert "drift: the API resume confirms the upload" in names
     assert len(checker.results) >= 20
     out = capsys.readouterr().out
@@ -203,5 +215,5 @@ def test_every_parses_check_passes_locally(stack: Stack, api: TestClient) -> Non
     with client(stack.env.supabase_url) as storage:
         checker = tool.Checker(storage, cast(httpx.Client, api), stack.env.publishable_key)
         checker.parses_checks(uploader, outsider, document_id)
-    assert [c.line() for c in checker.results if not c.ok] == []
-    assert len(checker.results) == 10
+    assert [c.line() for c in checker.results if c.status != "PASS"] == []
+    assert len(checker.results) == 12  # 16b: info refused, per member

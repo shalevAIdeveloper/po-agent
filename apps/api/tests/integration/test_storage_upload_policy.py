@@ -124,10 +124,12 @@ async def test_another_member_cannot_sign_an_upload_into_a_pending_path(world: W
 # --- the read-back policy (M1 PR 13, D1) and the owner's R2 condition (2026-12-14) --------
 #
 # SELECT is granted only for a direct authenticated GET of the uploader's own pending
-# object (`storage.operation = 'storage.object.get_authenticated'`). Probe P1 ran the same
-# policy without that clause: signing, sign-many, list, info, HEAD and copy passed, a URL
-# signed while pending kept downloading after confirm, and an upsert onto a new path
-# returned 200. Each test below fails on that policy.
+# object (`storage.operation = 'storage.object.get_authenticated'`) and, since 16b, its
+# authenticated info (`object.get_authenticated_info`): the hosted Smart CDN turns the GET
+# into that info request first, and refused it the read-back failed (16b step 7). Probe P1
+# ran the same policy without the operation clause: signing, sign-many, list, info, HEAD and
+# copy passed, a URL signed while pending kept downloading after confirm, and an upsert onto
+# a new path returned 200. Each test below fails on that policy (info aside, now allowed).
 
 
 async def _call(
@@ -139,6 +141,11 @@ async def _call(
 
 async def _read(world: World, user: User, path: str) -> httpx.Response:
     return await _call(world, user, "GET", f"/storage/v1/object/authenticated/{BUCKET}/{path}")
+
+
+async def _info(world: World, user: User, path: str) -> httpx.Response:
+    """What the hosted Smart CDN asks storage-api before an authenticated download."""
+    return await _call(world, user, "GET", f"/storage/v1/object/info/authenticated/{BUCKET}/{path}")
 
 
 async def _pending_with_object(world: World) -> tuple[UUID, str]:
@@ -159,6 +166,60 @@ async def test_uploader_reads_own_pending_object_only(world: World) -> None:
     assert mine.status_code == 200 and mine.content == PDF
     for stranger in (world.other, world.outsider):
         assert storage_status(await _read(world, stranger, path)) in (400, 403, 404)
+        assert storage_status(await _info(world, stranger, path)) in (400, 403, 404)
+
+
+async def test_uploader_info_then_read_own_pending_object(world: World) -> None:
+    """16b step 7: hosted, the CDN sends the info request first; refused, the read-back
+    answered 404 and the API's resume 409 `upload_incomplete`. Without a CDN (here) the
+    same two calls must pass, and the API's read-back URL (with its cache nonce) too."""
+    _document_id, path = await _pending_with_object(world)
+
+    info = await _info(world, world.uploader, path)
+    assert info.status_code == 200, storage_status(info)
+    assert info.json()["size"] == len(PDF)  # metadata only, never the bytes
+    assert PDF not in info.content
+    got = await _read(world, world.uploader, path)
+    assert got.status_code == 200 and got.content == PDF
+    nonce = await _call(
+        world,
+        world.uploader,
+        "GET",
+        f"/storage/v1/object/authenticated/{BUCKET}/{path}?cacheNonce=0123abcd",
+    )
+    assert nonce.status_code == 200 and nonce.content == PDF
+
+
+async def test_head_on_the_info_url_is_the_info_operation(world: World) -> None:
+    """`sec` L3: storage-api exposes a HEAD for every GET route, so HEAD on the info URL runs
+    as `object.get_authenticated_info` too: headers only, for the uploader only, and only
+    while pending (HEAD on `/object/authenticated` stays refused)."""
+    document_id, path = await _pending_with_object(world)
+    url = f"/storage/v1/object/info/authenticated/{BUCKET}/{path}"
+
+    mine = await _call(world, world.uploader, "HEAD", url)
+    assert mine.status_code == 200 and mine.content == b""
+    # A HEAD error has no body; the secret-key control rules out a malformed request.
+    assert await _as_service(world, "HEAD", url) == 200
+    for stranger in (world.other, world.outsider):
+        assert (await _call(world, stranger, "HEAD", url)).status_code in (400, *REFUSED)
+    await _end(world, document_id, "received")
+    assert (await _call(world, world.uploader, "HEAD", url)).status_code in (400, *REFUSED)
+
+
+async def test_info_without_a_valid_jwt_reads_nothing(world: World) -> None:
+    """`GET /object/info/<bucket>/*` shares the info operation and accepts an invalid
+    JWT (`allowInvalidJwt`): it must fall back to anon, which the policy never admits."""
+    _document_id, path = await _pending_with_object(world)
+    url = f"/storage/v1/object/info/{BUCKET}/{path}"
+    async with httpx.AsyncClient(base_url=world.env.supabase_url, timeout=60) as client:
+        for headers in (
+            {"apikey": world.env.publishable_key},
+            {"apikey": world.env.publishable_key, "Authorization": "Bearer not-a-jwt"},
+        ):
+            response = await client.get(url, headers=headers)
+            assert storage_status(response) in (400, 401, 403, 404)
+            assert PDF not in response.content
 
 
 @pytest.mark.parametrize("outcome", ["received", "failed"])
@@ -167,6 +228,9 @@ async def test_no_read_after_confirm(world: World, outcome: str) -> None:
     await _end(world, document_id, outcome)
 
     assert storage_status(await _read(world, world.uploader, path)) in (400, 403, 404)
+    assert storage_status(await _info(world, world.uploader, path)) in (400, 403, 404)
+    for stranger in (world.other, world.outsider):
+        assert storage_status(await _info(world, stranger, path)) in (400, 403, 404)
 
 
 # A policy refusal: storage-api answers 400 with statusCode 403, or 404 when RLS hides the
@@ -282,7 +346,7 @@ async def test_signed_upload_url_with_upsert_is_refused(world: World, stage: str
     assert storage_status(signed) in REFUSED
 
 
-async def test_list_info_head_copy_refused_for_pending_object(world: World) -> None:
+async def test_list_head_copy_refused_info_allowed_for_pending_object(world: World) -> None:
     _document_id, path = await _pending_with_object(world)
     target = await world.register(world.org_a, world.uploader)
     prefix = path.rsplit("/", 1)[0] + "/"
@@ -298,9 +362,10 @@ async def test_list_info_head_copy_refused_for_pending_object(world: World) -> N
         assert storage_status(listed) in (200, *REFUSED), url
         assert name not in (listed.text if listed.status_code == 200 else ""), url
 
+    # Info is the Smart CDN's first request (16b): allowed to the uploader, metadata only.
     info_url = f"/storage/v1/object/info/authenticated/{BUCKET}/{path}"
     assert await _as_service(world, "GET", info_url) == 200
-    assert storage_status(await _call(world, world.uploader, "GET", info_url)) in REFUSED
+    assert storage_status(await _call(world, world.uploader, "GET", info_url)) == 200
 
     head_url = f"/storage/v1/object/authenticated/{BUCKET}/{path}"
     assert await _as_service(world, "HEAD", head_url) == 200

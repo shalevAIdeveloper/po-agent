@@ -134,6 +134,24 @@ async def _delete_orgs(env: Env, org_ids: list[UUID]) -> None:
         await conn.close()
 
 
+# storage-api v1.112.1 (supabase/storage-api-version) ran this migration; the CLI's default
+# v1.72.1 never does. On the old version the info operation has another name and the 16b
+# tests fail with a 404 that looks like a policy bug (qa, 2026-12-29).
+PINNED_STORAGE_MIGRATION = "objects-current-version-index"
+
+
+async def require_pinned_storage(conn: asyncpg.Connection) -> None:
+    found = await conn.fetchval(
+        "select count(*) from storage.migrations where name = $1", PINNED_STORAGE_MIGRATION
+    )
+    if not found:
+        pytest.fail(
+            "Local storage-api is older than supabase/storage-api-version: pin it and reset"
+            " (docs/runbooks/supabase-project.md, Notes).",
+            pytrace=False,
+        )
+
+
 class Connection:
     def __init__(self, dsn: str) -> None:
         self._dsn = dsn
@@ -165,6 +183,7 @@ async def world(env: Env) -> AsyncIterator[World]:
 
         org_a, org_b = uuid4(), uuid4()
         conn = await cleanup.enter_async_context(Connection(env.admin_db))
+        await require_pinned_storage(conn)
         await conn.execute(
             "insert into public.organizations (id, name, slug) values"
             " ($1, 'Storage IT A', $3), ($2, 'Storage IT B', $4)",

@@ -221,6 +221,30 @@ async def test_read_back_is_streamed_hashed_and_capped() -> None:
     assert request.headers["apikey"] == KEY
 
 
+async def test_read_back_bypasses_the_cdn_cache_with_a_fresh_nonce() -> None:
+    """16b: hosted, Smart CDN caches an authenticated download per user until the JWT
+    expires. A unique query string is the documented bypass (smart-cdn docs, `cacheNonce`):
+    the read-back hashes what storage holds now, and leaves no cache entry anyone reuses."""
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, content=b"%PDF-1.7 data")
+
+    storage = client_with(handler)
+    for _ in range(2):
+        await storage.read_back_sha256(token=TOKEN, org_id=ORG, document_id=DOC, storage_path=PATH)
+    await storage.aclose()
+
+    nonces = []
+    for request in seen:
+        query = request.url.params
+        assert list(query.keys()) == ["cacheNonce"]
+        assert re.fullmatch(r"[0-9a-f]{32}", query["cacheNonce"])
+        nonces.append(query["cacheNonce"])
+    assert nonces[0] != nonces[1]
+
+
 async def test_read_back_over_the_cap_never_matches_a_capped_file() -> None:
     data = b"a" * (MAX_FILE_BYTES + 5000)
     sha = await client_with(respond(200, data)).read_back_sha256(
