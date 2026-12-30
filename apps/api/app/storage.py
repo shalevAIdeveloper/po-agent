@@ -5,8 +5,11 @@ policy decides (owner, pending row, path, size, type); `x-upsert: false` always.
 read-back (D1) uses the same identity through `GET /object/authenticated`, the only
 operation the SELECT policy lets through (owner decision 2026-12-14, R2) with the info that
 the hosted Smart CDN sends first (16b, migration 20261229140006). Each read-back carries a
-fresh `cacheNonce` query string, the CDN's documented cache bypass: it hashes what storage
-holds now, never a cached copy, and leaves no cache entry that a later read could reuse.
+fresh `cacheNonce` query string. Hosted (16b step 7c, 2026-12-30) it makes storage-api
+authorize the read again, but it is not part of the bytes' cache key: the read can leave a
+copy that a plain read with the same JWT hits. A cached copy can only be of the one object
+at the path (insert-only, a path per document), and `confirm_upload` compares the hash with
+the registered one (ADR 0013 "16b fix").
 
 storage-api answers most errors as HTTP 400 with the real status in the body's
 `statusCode`, a string (P2). The body is read at most 4 KiB, parsed and dropped: it can

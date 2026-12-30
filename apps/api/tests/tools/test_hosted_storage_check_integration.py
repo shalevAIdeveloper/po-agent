@@ -145,10 +145,10 @@ def test_every_storage_check_passes_locally(
     names = {c.name for c in checker.results}
     assert "signed upload lifetime is 7200 s" in names
     assert "drift: own pending info (the CDN's first request)" in names
-    assert "drift: own pending object reads back (cache bypassed)" in names
+    assert "drift: own pending object reads back (fresh nonce)" in names
     assert "drift: own pending plain read (may seed the cache)" in names
-    assert "R9 uploader, confirmed object: read refused (cache bypassed)" in names
-    assert "R9 uploader, confirmed object: info refused (cache bypassed)" in names
+    assert "R9 uploader, confirmed object: read refused (fresh nonce)" in names
+    assert "R9 uploader, confirmed object: info refused (fresh nonce)" in names
     assert "R9 uploader (new session), confirmed object: read refused" in names
     assert "drift: the API resume confirms the upload" in names
     assert len(checker.results) >= 20
