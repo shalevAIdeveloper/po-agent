@@ -3,7 +3,10 @@
 The API uploads with the caller's own JWT and the publishable key, so the bucket's INSERT
 policy decides (owner, pending row, path, size, type); `x-upsert: false` always. The
 read-back (D1) uses the same identity through `GET /object/authenticated`, the only
-operation the SELECT policy lets through (owner decision 2026-12-14, R2).
+operation the SELECT policy lets through (owner decision 2026-12-14, R2) with the info that
+the hosted Smart CDN sends first (16b, migration 20261229140006). Each read-back carries a
+fresh `cacheNonce` query string, the CDN's documented cache bypass: it hashes what storage
+holds now, never a cached copy, and leaves no cache entry that a later read could reuse.
 
 storage-api answers most errors as HTTP 400 with the real status in the body's
 `statusCode`, a string (P2). The body is read at most 4 KiB, parsed and dropped: it can
@@ -12,6 +15,7 @@ operation and the real status are logged.
 """
 
 import hashlib
+import secrets
 from typing import Final, Literal
 from uuid import UUID
 
@@ -29,6 +33,7 @@ STORAGE_BUCKET: Final = "documents"
 UNAVAILABLE_RETRY_AFTER_SECONDS: Final = 5
 CONNECT_TIMEOUT_SECONDS: Final = 5.0
 REQUEST_TIMEOUT_SECONDS: Final = 60.0
+CACHE_NONCE_BYTES: Final = 16
 
 Op = Literal["upload", "read_back"]
 
@@ -152,6 +157,7 @@ class StorageClient:
             async with self.http.stream(
                 "GET",
                 f"object/authenticated/{STORAGE_BUCKET}/{path}",
+                params={"cacheNonce": secrets.token_hex(CACHE_NONCE_BYTES)},
                 headers=self._headers(token),
             ) as response:
                 if response.status_code != 200:

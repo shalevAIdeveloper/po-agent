@@ -118,7 +118,15 @@ Migrations create `po_api` **without a password**, so it can't log in until you 
    ```
    - It asks (hidden) for the `po_api` string, then both passwords; after each paste it prints only the length and whether it looks right.
    - One database call, as the deployed API makes it: `register_document` as `authenticated` with user B's own claims (a pending document). Then storage and API calls only.
-   - Pass: every line `PASS`, `Result: N/N passed`, exit 0. The lines cover: lifetime `exp - iat = 7200 s`; upload through the signed URL; own pending object reads back and can't be signed; cross-org writes refused both ways; the outsider can't read, sign, list or open a public URL; the API's resume confirms the upload (`received`, not 409 `upload_incomplete`); after that no member reads the object; the API answers 404 across orgs.
+   - Pass: every line `PASS` (or `CACHED`, below), exit 0. The lines cover: lifetime `exp - iat = 7200 s`; upload through the signed URL; the own pending **info** (the request Smart CDN sends storage-api first, ADR 0013 "16b fix") and the own pending **read-back** (with a cache nonce, as the API sends it) and one plain read, on separate lines; own pending object can't be signed; cross-org writes refused both ways; the outsider can't read, info, sign, list or open a public URL; the API's resume confirms the upload (`received`, not 409 `upload_incomplete`); after that no member reads the object; the API answers 404 across orgs.
+   - `NOT PROVEN`: a refusal whose control failed. Either the own pending info/read-back failed, so every refusal could also be "nothing works", or the resume didn't confirm, so the "confirmed object" lines prove nothing. It fails the run like a `FAIL`: fix the failing control, then re-run in a fresh org.
+   - `CACHED`: only on the uploader's plain read or plain info of its **confirmed** object, and only with the CDN's own proof (`cf-cache-status` HIT or STALE). The tool makes one plain read while the object is pending on purpose, because that is the scenario. It is ADR 0013's residual risk: the uploader's own bytes, served from cache. It doesn't fail the run, but record it.
+     - The same read and info with a nonce must still be `PASS` (refused).
+     - A 200 without that proof is a `FAIL`, and so is any 200 for the outsider.
+     - `CACHED` on the **new session** line (a second sign-in of the uploader, used only after the confirm) means the cache outlives the JWT. Record it for the owner (ADR 0013).
+     - The tool signs the uploader in twice at the start. Both use the one password prompt, which isn't kept.
+   - **Storage logs after the run** (Logs → Storage, the run's minute; record only route, operation, status and `appVersion`, never request ids, IPs or user ids): note `appVersion`, and for the own pending read-back whether a `GET /object/authenticated/...` (operation `storage.object.get_authenticated`) followed the `GET /object/info/authenticated/...` (operation `object.get_authenticated_info`, 200), or only the info (bytes from the CDN cache). If `appVersion` isn't `supabase/storage-api-version`, move the pin in a PR (ADR 0013).
+   - **Smart CDN depends on the plan** (Pro and above). After a plan change, or Smart CDN turned on or off, run this step again.
    - The document it makes stays in "Smoke B", queued. It is extracted (one live call) once extraction is on; `railway.md` §8.2 step 9 waits for it. A second run in the same org stops with "already has the check's file": that's expected, the check needs a fresh pending document (use another org, or skip the re-run).
    - A `FAIL` on the lifetime: stop before the smoke (the upload windows of ADR 0018 assume 2 h). Any other `FAIL`: stop and have it reviewed before extraction is turned on.
 4. **`parses` refusals** (M1-PARSES-HOSTED, after extraction is on): use the document step 3 created in "Smoke B" (its id is on the `pending document registered` line; `railway.md` §8.2 step 9 waits until it is processed). The uploader in the command must be the member of that document's org, so it is the same command. First check that its parse record exists (SQL editor, read-only), otherwise every refusal would pass on a missing object:
@@ -191,6 +199,14 @@ The ref must be one that has a `[remotes.*]` block: for any other ref the base v
 
 ## Notes
 - Never edit a migration that is already in `dev`; add a new one.
+- **Local storage-api version** (ADR 0013 "16b fix"): run the same storage-api as hosted and CI, not the CLI's default. Once per clone, and after every change of `supabase/storage-api-version`, from the repo root:
+  ```powershell
+  New-Item -ItemType Directory -Force supabase/.temp | Out-Null; Set-Content -NoNewline -Encoding ascii supabase/.temp/storage-version (Get-Content supabase/storage-api-version -Raw).Trim()
+  ```
+  ```powershell
+  supabase stop; supabase start; supabase db reset
+  ```
+  The reset is required: a database first started on another storage-api version keeps that version's indexes, and v1.112.1 then fails every upload with `42P10`. Check with `docker ps --format "{{.Image}}"`: the storage-api image tag must equal the file.
 - `admin_add_member` and the audit log come with the migrations; the operator steps are in `invite-pilot-user.md`.
 - Re-running a failed document (`private.admin_rerun_document`): `rerun-document.md`.
 - The API's `DATABASE_URL` must use TLS (no weak `sslmode`), verified against the Supabase CA — enforced since 0.5c: outside local the API requires `DATABASE_CA_CERT` and connects verify-full (ADR 0008, `railway.md` §4).

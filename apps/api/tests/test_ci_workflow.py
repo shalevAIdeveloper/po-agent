@@ -109,6 +109,60 @@ def test_e2e_auth_job_starts_the_worker(workflow: str) -> None:
     assert "ALLOW_LIVE_LLM" not in e2e_job
 
 
+REPO = CI_WORKFLOW.parents[2]
+STORAGE_PIN = REPO / "supabase" / "storage-api-version"
+_PIN_STEP = (
+    "printf '%s' \"$(tr -d '[:space:]' < supabase/storage-api-version)\""
+    " > supabase/.temp/storage-version"
+)
+_PIN_RUN = f"        run: |\n          mkdir -p supabase/.temp\n          {_PIN_STEP}\n"
+_CHECK_RUN = (
+    "        run: |\n"
+    "          version=\"$(tr -d '[:space:]' < supabase/storage-api-version)\"\n"
+    "          images=\"$(docker ps --format '{{.Image}}')\"\n"
+    "          [[ -n \"$version\" && $'\\n'\"$images\"$'\\n' =="
+    " *\"/storage-api:$version\"$'\\n'* ]]\n"
+)
+
+
+def test_storage_api_pin_is_the_documented_hosted_version() -> None:
+    # 16b (explicit CI change): storage-api runs at the hosted version, not the CLI's
+    # default (v1.72.1 for CLI 2.117.0, which hid the v1.112.1 behaviour); ADR 0013 names it.
+    version = STORAGE_PIN.read_text(encoding="utf-8").strip()
+    assert re.fullmatch(r"v\d+\.\d+\.\d+", version)
+    adr = (REPO / "docs" / "decisions" / "0013-worker-identity-queue-storage.md").read_text(
+        encoding="utf-8"
+    )
+    assert f"storage-api pin: `{version}`" in adr
+
+
+@pytest.mark.parametrize(("job", "next_job"), [("e2e-auth", "db"), ("db", "images")])
+def test_every_supabase_start_runs_the_pinned_storage_api(
+    workflow: str, job: str, next_job: str
+) -> None:
+    body = workflow.split(f"\n  {job}:\n", 1)[1].split(f"\n  {next_job}:\n", 1)[0]
+    pin = body.index(_PIN_STEP)
+    start = body.index("supabase start")
+    check = body.index("      - name: storage-api runs the pinned version\n")
+    assert pin < start < check
+    assert body.count("supabase start") == 1
+    # The check step is exactly the check: no `if:`, `|| true`, extra line or fixed version
+    # can turn it into a no-op (qa mutants C01, C03-C05, C11).
+    step = body[check:].split("\n", 1)[1].split("\n      - ", 1)[0].split("\n      # ", 1)[0]
+    step = step.replace("        working-directory: .\n", "", 1)
+    assert step + "\n" == _CHECK_RUN
+    # And the pin step is exactly the pin.
+    pin_step = body.split("      - name: Pin storage-api to the hosted version\n", 1)[1]
+    pin_step = pin_step.split("\n      - ", 1)[0].split("\n      # ", 1)[0]
+    pin_step = pin_step.replace("        working-directory: .\n", "", 1)
+    assert pin_step + "\n" == _PIN_RUN
+
+
+def test_no_other_job_starts_supabase(workflow: str) -> None:
+    assert workflow.count("supabase start") == 2
+    assert workflow.count(_PIN_STEP) == 2
+
+
 def test_every_job_is_covered_by_ci_ok(workflow: str) -> None:
     jobs_section = workflow.split("\njobs:\n", 1)[1]
     # A job header may carry trailing spaces or a comment (`  deploy:  # prod`).

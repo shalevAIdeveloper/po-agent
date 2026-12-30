@@ -2,9 +2,12 @@
 -- own pending object and confirm_upload's SHA-256 check.
 --   1. Storage SELECT policy documents_select_own_pending: only the uploader, only their own
 --      object, only while its document is awaiting_upload, and only for storage-api's direct
---      authenticated GET (storage.operation = 'storage.object.get_authenticated'): signing,
---      listing, info, copy and upsert are refused, so no signed download URL can be minted.
---      Operation names are storage-api v1.72.1's (dist/http/routes/operations.js; plan P1).
+--      authenticated GET and, since 20261229140006 (16b, Smart CDN), its authenticated info
+--      (`object.get_authenticated_info`, the request the hosted CDN sends first), each with
+--      or without a `storage.` prefix: signing, listing, HEAD on /object/authenticated,
+--      copy and upsert are refused, so no signed download URL can be minted (HEAD on the
+--      info URLs carries the info operation: headers only; integration test). Operation names are storage-api v1.112.1's
+--      (dist/http/routes/operations.js), the hosted version (16b).
 --   2. private.confirm_upload(uuid, uuid, text): p_object_sha256 must be 64 lower-case hex
 --      (else P0400); a hash differing from documents.sha256 ends failed / upload_mismatch with
 --      no job, after the existing P0409 and size/type checks. The 2-arg signature is gone.
@@ -13,7 +16,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(51);
+select plan(71);
 
 -- U (1801) uploader and V (1802) reviewer in org A; W (1803) reviewer in org B.
 insert into auth.users (id, email, aud, role) values
@@ -125,6 +128,17 @@ select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(1)), 0::bigint,
 select pg_temp.pgtap_op('storage.object.get_authenticated');
 select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(1)), 1::bigint,
   'U, storage.object.get_authenticated: reads their own pending object');
+-- The hosted Smart CDN turns that GET into GET /object/info/authenticated first (16b step 7):
+-- storage-api names it without the prefix. A `storage.` prefix is stripped on both sides.
+select pg_temp.pgtap_op('object.get_authenticated_info');
+select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(1)), 1::bigint,
+  'U, object.get_authenticated_info (the CDN''s info): reads their own pending object');
+select pg_temp.pgtap_op('storage.object.get_authenticated_info');
+select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(1)), 1::bigint,
+  'U, storage.object.get_authenticated_info (prefixed): reads their own pending object');
+select pg_temp.pgtap_op('object.get_authenticated');
+select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(1)), 1::bigint,
+  'U, object.get_authenticated (unprefixed): reads their own pending object');
 
 -- Every other route storage-api names refuses (R2: no signed URL can be minted).
 select pg_temp.pgtap_op('storage.object.sign');
@@ -139,6 +153,10 @@ select pg_temp.pgtap_op('storage.object.list_v2');
 select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(1)), 0::bigint, 'U, storage.object.list_v2: nothing');
 select pg_temp.pgtap_op('storage.object.info_authenticated');
 select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(1)), 0::bigint, 'U, storage.object.info_authenticated: nothing');
+select pg_temp.pgtap_op('object.head_authenticated_info');
+select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(1)), 0::bigint, 'U, object.head_authenticated_info (HEAD): nothing');
+select pg_temp.pgtap_op('storage.object.info_public');
+select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(1)), 0::bigint, 'U, storage.object.info_public: nothing');
 select pg_temp.pgtap_op('storage.object.copy');
 select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(1)), 0::bigint, 'U, storage.object.copy: nothing');
 select pg_temp.pgtap_op('storage.object.upload');
@@ -149,15 +167,27 @@ select pg_temp.pgtap_op('STORAGE.OBJECT.GET_AUTHENTICATED');
 select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(1)), 0::bigint, 'U, the operation in another case: nothing (exact match)');
 select pg_temp.pgtap_op('storage.object.get_authenticated ');
 select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(1)), 0::bigint, 'U, the operation with a trailing space: nothing');
+select pg_temp.pgtap_op('OBJECT.GET_AUTHENTICATED_INFO');
+select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(1)), 0::bigint, 'U, the info operation in another case: nothing');
+select pg_temp.pgtap_op('object.get_authenticated_info ');
+select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(1)), 0::bigint, 'U, the info operation with a trailing space: nothing');
+-- Only one leading `storage.` is stripped, and only that exact prefix.
+select pg_temp.pgtap_op('storage.storage.object.get_authenticated');
+select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(1)), 0::bigint, 'U, a doubled storage. prefix: nothing');
+select pg_temp.pgtap_op('storageXobject.get_authenticated');
+select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(1)), 0::bigint, 'U, a prefix without the dot: nothing (the dot is literal)');
 
 -- An upsert onto a new own pending path (x-upsert: true, storage.object.upload) needs SELECT
--- for RETURNING: refused again (P1 found it allowed without the operation clause).
+-- for RETURNING: refused again (P1 found it allowed without the operation clause). The
+-- conflict target is storage-api v1.112.1's (dist/storage/database/pg.js, after the
+-- objects-current-version-index migration); v1.72.1 used (name, bucket_id).
 select pg_temp.pgtap_op('storage.object.upload');
 select throws_ok(
   $$ insert into storage.objects (bucket_id, name, owner, owner_id, metadata, version)
      values ('documents', pg_temp.pgtap_path(10), 'feed0000-0000-4000-8000-000000001801',
              'feed0000-0000-4000-8000-000000001801', '{"mimetype": "application/pdf", "contentLength": 5}', 'v1')
-     on conflict (name, bucket_id) do update set metadata = excluded.metadata
+     on conflict (bucket_id, name collate "C") where archived_at is null
+     do update set metadata = excluded.metadata
      returning * $$,
   '42501', null, 'an upsert to a new own pending path (storage.object.upload) is refused'
 );
@@ -187,6 +217,33 @@ select set_config('request.jwt.claims', '{"role":"anon"}', true);
 select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(1)), 0::bigint, 'anon: reads nothing');
 reset role;
 
+-- ===== the same clauses under the CDN's info operation =====
+set local role authenticated;
+select pg_temp.pgtap_op('object.get_authenticated_info');
+select pg_temp.pgtap_as('feed0000-0000-4000-8000-000000001801');
+select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(1), 'pgtap-other'), 0::bigint,
+  'U, info: the same path in another bucket: nothing');
+select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(1) || '/x'), 0::bigint,
+  'U, info: a name with an extra trailing segment: nothing');
+select is(pg_temp.pgtap_reads(upper(pg_temp.pgtap_path(1))), 0::bigint,
+  'U, info: an upper-case name: nothing, and no cast error');
+select results_eq(
+  $$ select name from storage.objects order by name $$,
+  $$ select pg_temp.pgtap_path(n) from generate_series(1, 4) as n order by 1 $$,
+  'U, info: exactly their four pending objects in documents, nothing else'
+);
+
+-- Other callers, under the info operation.
+select pg_temp.pgtap_as('feed0000-0000-4000-8000-000000001802');
+select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(1)), 0::bigint, 'V (same org), info: cannot read U''s pending object');
+select pg_temp.pgtap_as('feed0000-0000-4000-8000-000000001803');
+select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(1)), 0::bigint, 'W (org B), info: cannot read U''s pending object');
+reset role;
+set local role anon;
+select set_config('request.jwt.claims', '{"role":"anon"}', true);
+select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(1)), 0::bigint, 'anon, info: reads nothing');
+reset role;
+
 -- ===== once the document leaves awaiting_upload, nobody reads it =====
 update public.documents set status = 'received' where id = 'feed0000-0000-4000-8000-00000d180102';
 update public.documents set status = 'failed', error_code = 'upload_mismatch'
@@ -205,6 +262,16 @@ select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(4)), 0::bigint,
 select pg_temp.pgtap_as('feed0000-0000-4000-8000-000000001802');
 select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(4)), 0::bigint,
   'V: U''s late object at the row V took over: nothing (owner mismatch)');
+-- The same under the CDN's info: what the CDN may still hold is ADR 0013's residual risk.
+select pg_temp.pgtap_op('object.get_authenticated_info');
+select pg_temp.pgtap_as('feed0000-0000-4000-8000-000000001801');
+select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(2)), 0::bigint, 'U, info: the object of a received document: nothing');
+select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(3)), 0::bigint, 'U, info: the object of a failed document: nothing');
+select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(4)), 0::bigint,
+  'U, info: their late object at a row taken over by V: nothing');
+select pg_temp.pgtap_as('feed0000-0000-4000-8000-000000001802');
+select is(pg_temp.pgtap_reads(pg_temp.pgtap_path(4)), 0::bigint,
+  'V, info: U''s late object at the row V took over: nothing (owner mismatch)');
 select pg_temp.pgtap_op('');
 reset role;
 

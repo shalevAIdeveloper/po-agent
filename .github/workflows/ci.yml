@@ -142,12 +142,25 @@ jobs:
         with: { persist-credentials: false }
       - uses: supabase/setup-cli@1dedf2c611547ede7232d26866dd3c56ab903bbb # v1.7.3
         with: { version: "2.117.0" }
+      # 16b (explicit CI change): storage-api at the hosted version (supabase/storage-api-version,
+      # ADR 0013), not the CLI's default; the CLI reads supabase/.temp/storage-version.
+      - name: Pin storage-api to the hosted version
+        working-directory: .
+        run: |
+          mkdir -p supabase/.temp
+          printf '%s' "$(tr -d '[:space:]' < supabase/storage-api-version)" > supabase/.temp/storage-version
       # Mailpit stays: invite and reset e2e read their links from it. storage-api runs
       # for the documents e2e (M1 PR 15, explicit CI change).
       - working-directory: .
         run: >-
           supabase start
           -x realtime,imgproxy,postgres-meta,studio,edge-runtime,logflare,vector,supavisor
+      - name: storage-api runs the pinned version
+        working-directory: .
+        run: |
+          version="$(tr -d '[:space:]' < supabase/storage-api-version)"
+          images="$(docker ps --format '{{.Image}}')"
+          [[ -n "$version" && $'\n'"$images"$'\n' == *"/storage-api:$version"$'\n'* ]]
       # Local-only, well-known keys of the throwaway stack (not secrets).
       - name: Export local Supabase keys
         working-directory: .
@@ -205,9 +218,20 @@ jobs:
       # are needed for the API integration tests. storage-api (M1 PR 10, explicit CI
       # change): the bucket and policy migrations need its schema, pgTAP 09 its tables,
       # and the upload-policy integration test the real service.
+      # 16b (explicit CI change): at the hosted version (supabase/storage-api-version,
+      # ADR 0013), not the CLI's default; the CLI reads supabase/.temp/storage-version.
+      - name: Pin storage-api to the hosted version
+        run: |
+          mkdir -p supabase/.temp
+          printf '%s' "$(tr -d '[:space:]' < supabase/storage-api-version)" > supabase/.temp/storage-version
       - run: >-
           supabase start
           -x realtime,imgproxy,mailpit,postgres-meta,studio,edge-runtime,logflare,vector,supavisor
+      - name: storage-api runs the pinned version
+        run: |
+          version="$(tr -d '[:space:]' < supabase/storage-api-version)"
+          images="$(docker ps --format '{{.Image}}')"
+          [[ -n "$version" && $'\n'"$images"$'\n' == *"/storage-api:$version"$'\n'* ]]
       # Local-only, well-known keys of the throwaway stack (not secrets).
       - name: Export local Supabase keys for integration tests
         run: |
