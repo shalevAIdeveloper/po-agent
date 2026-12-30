@@ -4,12 +4,14 @@ The API uploads with the caller's own JWT and the publishable key, so the bucket
 policy decides (owner, pending row, path, size, type); `x-upsert: false` always. The
 read-back (D1) uses the same identity through `GET /object/authenticated`, the only
 operation the SELECT policy lets through (owner decision 2026-12-14, R2) with the info that
-the hosted Smart CDN sends first (16b, migration 20261229140006). Each read-back carries a
-fresh `cacheNonce` query string. Hosted (16b step 7c, 2026-12-30) it makes storage-api
-authorize the read again, but it is not part of the bytes' cache key: the read can leave a
-copy that a plain read with the same JWT hits. A cached copy can only be of the one object
-at the path (insert-only, a path per document), and `confirm_upload` compares the hash with
-the registered one (ADR 0013 "16b fix").
+the hosted Smart CDN may send first (16b, migration 20261229140006). Each read-back carries
+a fresh `cacheNonce` query string. Hosted (16b step 7c, 2026-12-30), a nonce read by
+`hosted_storage_check` was a MISS and a plain read with the same JWT then a HIT, so the
+nonce is evidently not part of the bytes' cache key; after confirm, nonce reads were
+refused. This read-back reached storage-api as a direct GET; whether it leaves a copy is
+unknown. A cached copy can only be of the one object at the path (insert-only, a path per
+document), and `confirm_upload` compares the hash with the registered one (ADR 0013 "16b
+fix").
 
 storage-api answers most errors as HTTP 400 with the real status in the body's
 `statusCode`, a string (P2). The body is read at most 4 KiB, parsed and dropped: it can
