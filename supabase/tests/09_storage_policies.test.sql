@@ -226,13 +226,17 @@ select throws_ok(
   '42501', null, 'a non-numeric size is refused'
 );
 
--- upserts need SELECT and UPDATE: there is no UPDATE policy, and the PR 13 SELECT policy
--- passes only storage-api's authenticated GET (F3, T6/T7; pgTAP 18)
+-- upserts need SELECT and UPDATE: there is no UPDATE policy, and the SELECT policy passes
+-- only storage-api's authenticated GET and info (F3, T6/T7; pgTAP 18; 16b). The conflict
+-- target is storage-api v1.112.1's (dist/storage/database/pg.js, after the
+-- objects-current-version-index migration); v1.72.1 used (name, bucket_id), which no
+-- longer matches a unique index (42P10, not the policy's 42501).
 select throws_ok(
   $$ insert into storage.objects (bucket_id, name, owner, owner_id, metadata, version)
      values ('documents', pg_temp.pgtap_path(1), 'feed0000-0000-4000-8000-000000000901',
              'feed0000-0000-4000-8000-000000000901', '{"mimetype": "application/pdf", "contentLength": 5}', 'v2')
-     on conflict (name, bucket_id) do update set metadata = excluded.metadata, version = excluded.version
+     on conflict (bucket_id, name collate "C") where archived_at is null
+     do update set metadata = excluded.metadata, version = excluded.version
      returning * $$,
   '42501', null, 'an upsert onto the existing object is refused'
 );
@@ -240,7 +244,8 @@ select throws_ok(
   $$ insert into storage.objects (bucket_id, name, owner, owner_id, metadata, version)
      values ('documents', pg_temp.pgtap_path(10), 'feed0000-0000-4000-8000-000000000901',
              'feed0000-0000-4000-8000-000000000901', '{"mimetype": "application/pdf", "contentLength": 5}', 'v1')
-     on conflict (name, bucket_id) do update set metadata = excluded.metadata
+     on conflict (bucket_id, name collate "C") where archived_at is null
+     do update set metadata = excluded.metadata
      returning * $$,
   '42501', null, 'an upsert to a new path is refused too (RETURNING needs SELECT)'
 );
