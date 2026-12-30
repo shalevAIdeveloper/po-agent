@@ -51,7 +51,7 @@ PR 11 and PR 16a declare these in `.railway/railway.ts`; `.railway/railway.test.
 | `worker` | `SUPABASE_SECRET_KEY` | `preserve()`, owner, **`dev` only** | `sb_secret_…` of `po-agent-dev` (Storage reads, pilot gate P4). Declared only for `dev`; under `APP_ENV=prod` the worker and the API refuse to start with it |
 | `worker` | `LLM_API_KEY` | `preserve()`, owner, **worker only** | A dedicated key from the dev workspace (spend cap). Never on `api` or `web` |
 | `worker` | `LLM_PROVIDER`, `LLM_EXTRACTION_MODEL`, `LLM_MAPPING_MODEL` | literals | `anthropic` and the model ids of `apps/api/evals/baseline.json` (a test fails if they differ) |
-| `worker` | `EXTRACTION_ENABLED` | literal | `"false"`: the worker makes no query and no call. Turned on only at the end of 16b |
+| `worker` | `EXTRACTION_ENABLED` | literal | `"true"` from 16b step 9 (§8.2). `"false"` is the kill switch: the worker makes no query and no call |
 | `worker` | `LLM_EFFORT`, `LLM_MAX_OUTPUT_TOKENS` | literals (16a) | `medium`, `16000`: the values of `apps/api/evals/run.json`, so the deployed worker matches the eval condition (a test fails if they differ) |
 | `worker` | `EXTRACTION_DAILY_COST_LIMIT_USD` | literal (16a) | `"5"`: the org's daily model spend cap in USD (ADR 0014). Required once extraction is on (else exit 7) |
 | `api` | `SUPABASE_PUBLISHABLE_KEY` | `preserve()`, owner, **set before the merge** | `sb_publishable_…` of the same project (public; preserved so it is never confused with the secret key) |

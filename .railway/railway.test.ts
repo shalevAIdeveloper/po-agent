@@ -125,9 +125,9 @@ describe("worker", () => {
     assert.deepEqual(references.map(([name]) => name), ["DATABASE_CA_CERT"]);
   });
 
-  it("keeps extraction off and uses the anthropic provider", async () => {
+  it("turns extraction on in dev (16b step 9) and uses the anthropic provider", async () => {
     const { variables } = await dev("worker");
-    assert.deepEqual(variables.EXTRACTION_ENABLED, { type: "literal", value: "false" });
+    assert.deepEqual(variables.EXTRACTION_ENABLED, { type: "literal", value: "true" });
     assert.deepEqual(variables.LLM_PROVIDER, { type: "literal", value: "anthropic" });
   });
 

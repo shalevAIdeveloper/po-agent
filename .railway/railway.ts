@@ -87,8 +87,9 @@ function workerEnv(
     LLM_EFFORT: LLM_EXTRACTION_SETTINGS.effort,
     LLM_MAX_OUTPUT_TOKENS: LLM_EXTRACTION_SETTINGS.maxOutputTokens,
     EXTRACTION_DAILY_COST_LIMIT_USD: COST_GUARDS.dailyCostLimitUsd,
-    // Off until the owner turns it on in 16b, after the checklist (M1 plan).
-    EXTRACTION_ENABLED: "false",
+    // On from 16b step 9 (railway.md 8.2; M1 plan). Setting it back to "false" is the
+    // kill switch: the worker then makes no query and no call.
+    EXTRACTION_ENABLED: "true",
   };
 }
 
