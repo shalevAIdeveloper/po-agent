@@ -244,7 +244,7 @@ Not before the merge: the `po_worker` password (the role exists only after `migr
     uv run python -m tools.deployed_smoke --api-url https://<api-domain> --supabase-url https://ynscpsuhflxyklsfhdei.supabase.co --publishable-key <sb_publishable_…> --email <user A email> --org <Smoke A org id> --confirm-host <api-domain> --confirm-host ynscpsuhflxyklsfhdei.supabase.co
     ```
     It asks for user A's password (hidden), prints the plan (six files, about 6–8 live calls, ≤ $0.50) and asks `y/N`. Pass: six lines, each final within 120 s with `schema: valid` (or `failed` with a known code, printed as WARN), exit 0. A duplicate means the org isn't fresh: use a new org. A document that stays at "Being read" (timeout) → read the worker log for `worker.config_error` (`llm_auth`, `llm_config`, `storage_auth`): a configuration error requeues the job without an error on the document, so the web shows no reason (M3-CONFIG-PAUSED). Then **one upload by hand** through the deployed web (the browser path of ADR 0018, which the script can't see): it must reach `extracted` or a known `failed`, not a 403.
-11. **After the smoke:** `supabase-project.md` §4c step 4 (the `parses` checks, on the storage check's document of the run that passed, "Smoke C" in 16b), then the parse-sandbox check (M1-PARSE-NET). `railway ssh` needs an SSH key on your Railway account (§8.1 step 11); without one, decide first between adding a key and pasting the block into the worker's Console tab (a multi-line heredoc there is unverified):
+11. **After the smoke:** `supabase-project.md` §4c step 4 (the `parses` checks, on the storage check's document of the run that passed, "Smoke C" in 16b), then the parse-sandbox check (M1-PARSE-NET). `railway ssh` needs an SSH key on your Railway account (§8.1 step 11); without one, decide first between adding a key and the worker's Console tab (the one-line form below the block; 16b used it):
     ```bash
     railway ssh --service worker --environment dev
     # inside: paste the whole block, nothing else (no env, printenv or set)
@@ -273,6 +273,12 @@ Not before the merge: the `po_worker` password (the role exists only after `migr
     exit
     ```
     It prints only names, ids and booleans (it reads one byte of PID 1's `environ` to test access and never prints it). Pass: `pid1_comm=python pid1_ppid=0`, `child_reads_worker_environ=False`, `child_fork_refused=True`. Validated in the `po-agent-api:ci` image (PR 16a T1): the control run, without the worker's non-dumpable call, read the environ, so the check is not vacuous.
+
+    **In the worker's Console tab** (no SSH key; 16b, 2027-01-01): the Console wraps a paste in bracketed-paste markers (`^[[200~` … `~`), so the block above, or a line pasted as is, fails with `command not found` and nothing runs. Paste one line instead: the block's Python body as base64, with `; ` before it and ` #` after it (the leading marker becomes its own failing command, the trailing one a comment). Console only: in a normal shell the leading `;` is a syntax error. This PowerShell line builds it from the block above and copies it (LF only, no trailing newline; press Enter after pasting):
+    ```powershell
+    $l = Get-Content -Encoding UTF8 C:\dev\po-agent\docs\runbooks\railway.md; $s = [Array]::IndexOf($l, '    python -I - <<''EOF'''); $e = [Array]::IndexOf($l, '    EOF'); $py = ($l[($s+1)..($e-1)] | ForEach-Object { $_.Substring(4) }) -join "`n"; "; echo $([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($py + "`n"))) | base64 -d | python -I - #" | Set-Clipboard
+    ```
+    The same two lines must appear (the Console runs as root, so `my_uid=0`; the child still drops to `app`). The decoded bytes are the block's body: in 16b their SHA-256 was checked against it, and both forms printed the same lines in `po-agent-api:ci`, with and without the non-dumpable call.
 12. **Evidence** in `docs/progress.md` (deployment ids, WAITING for `migrate` or not, the check lines, the smoke's six lines, the sandbox line); close M1-DEPLOY-VARS, M1-STORAGE-DRIFT, M1-PARSES-HOSTED, the M1-PARSE-NET smoke part and R9: **M1 closed**.
 
 ## Notes
