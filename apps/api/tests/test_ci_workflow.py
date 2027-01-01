@@ -184,13 +184,16 @@ def _ci_ok_jq_program(workflow: str) -> str:
     return match.group(1)
 
 
-def test_m1_engine_gets_pull_request_ci_but_no_push_trigger(workflow: str) -> None:
+def test_ci_triggers_only_on_dev_and_main(workflow: str) -> None:
+    # The temporary M1 integration branch `m1/engine` was merged (#57) and deleted; PRs
+    # and pushes run CI for `dev` and `main` only.
     block = workflow.split("\non:\n", 1)[1].split("\n\n", 1)[0]
 
+    assert "m1/engine" not in block
     assert re.search(
         r"^  pull_request:\n(?:    #.*\n)*"
         r"    types: \[opened, synchronize, reopened, edited\]\n"
-        r"    branches: \[dev, main, m1/engine\]$",
+        r"    branches: \[dev, main\]$",
         block,
         re.MULTILINE,
     )
