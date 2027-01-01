@@ -221,10 +221,10 @@ async def test_read_back_is_streamed_hashed_and_capped() -> None:
     assert request.headers["apikey"] == KEY
 
 
-async def test_read_back_bypasses_the_cdn_cache_with_a_fresh_nonce() -> None:
-    """16b: hosted, Smart CDN caches an authenticated download per user until the JWT
-    expires. A unique query string is the documented bypass (smart-cdn docs, `cacheNonce`):
-    the read-back hashes what storage holds now, and leaves no cache entry anyone reuses."""
+async def test_read_back_sends_a_fresh_cache_nonce() -> None:
+    """16b: hosted, Smart CDN caches an authenticated download per JWT. A fresh `cacheNonce`
+    makes storage-api authorize the read again (step 7c, 2026-12-30); it doesn't keep the
+    bytes out of the cache (ADR 0013 "16b fix")."""
     seen: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:

@@ -307,17 +307,17 @@ def _lines(out: str, status: str) -> list[str]:
     return [line for line in out.splitlines() if line.startswith(status + " ")]
 
 
-def test_info_and_get_are_reported_separately_and_the_get_bypasses_the_cache(
+def test_info_and_get_are_reported_separately_and_the_get_sends_a_fresh_nonce(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     world = World({})
     assert run(world)[0] == 0
     out = capsys.readouterr().out
     assert "PASS drift: own pending info (the CDN's first request)" in out
-    assert "PASS drift: own pending object reads back (cache bypassed)" in out
+    assert "PASS drift: own pending object reads back (fresh nonce)" in out
     assert "PASS drift: own pending plain read (may seed the cache)" in out
     assert "PASS R9 uploader (new session), confirmed object: read refused" in out
-    assert "PASS R9 uploader, confirmed object: info refused (cache bypassed)" in out
+    assert "PASS R9 uploader, confirmed object: info refused (fresh nonce)" in out
     assert not _lines(out, "NOT PROVEN") and not _lines(out, "CACHED")
 
     def nonces(prefix: str, token: str) -> list[str | None]:
@@ -441,8 +441,8 @@ def test_uploader_read_after_confirm_with_cache_proof_is_cached(
     for line in cached:
         assert f"served from the CDN cache (cf-cache-status={cache_status})" in line
     assert "2 CACHED" in out.splitlines()[-1]
-    # Past the cache, storage-api still refused.
-    assert "PASS R9 uploader, confirmed object: read refused (cache bypassed)" in out
+    # With a fresh nonce, storage-api authorized the read again and refused it.
+    assert "PASS R9 uploader, confirmed object: read refused (fresh nonce)" in out
 
 
 def test_uploader_info_after_confirm_with_cache_proof_is_cached(
@@ -454,20 +454,21 @@ def test_uploader_info_after_confirm_with_cache_proof_is_cached(
     out = capsys.readouterr().out
     (line,) = _lines(out, "CACHED")
     assert "R9 uploader, confirmed object: info refused" in line
-    assert "PASS R9 uploader, confirmed object: info refused (cache bypassed)" in out
+    assert "PASS R9 uploader, confirmed object: info refused (fresh nonce)" in out
 
 
 @pytest.mark.parametrize(
     "prefix", ["/storage/v1/object/authenticated/", "/storage/v1/object/info/authenticated/"]
 )
-def test_the_cache_bypassed_reads_are_never_excused_by_the_cache(
+def test_the_fresh_nonce_reads_are_never_excused_by_the_cache(
     prefix: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # A HIT past a fresh nonce would mean the nonce doesn't bypass the cache (`sec` M1).
+    # A 200 with a fresh nonce, even a HIT, would mean the nonce no longer makes
+    # storage-api authorize the read again (`sec` M1; ADR 0013 "16b fix").
     hit = _after_confirm(200, {"cf-cache-status": "HIT"})
     assert run(AfterConfirm(hit, "up", prefix=prefix, nonce=True))[0] == 1
     out = capsys.readouterr().out
-    assert any("(cache bypassed)" in line for line in _lines(out, "FAIL"))
+    assert any("(fresh nonce)" in line for line in _lines(out, "FAIL"))
     assert not _lines(out, "CACHED")
 
 

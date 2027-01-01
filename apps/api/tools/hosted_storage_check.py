@@ -14,12 +14,13 @@ what the local pgTAP and integration tests prove locally:
   prints `NOT PROVEN`; if the API's resume doesn't confirm, so do the confirmed-object ones.
   Either fails the run.
 - **The CDN cache after confirm** (ADR 0013): while pending, the uploader also makes one
-  plain read (no nonce), the residual scenario. After confirm, the uploader's plain read
-  and plain info must be refused; a 200 prints `CACHED` only with the CDN's proof
-  (`cf-cache-status` HIT or STALE) and a held control, else it is a FAIL. The same two with
-  a fresh nonce must always be refused, and so must a plain read with a second session of
-  the uploader that was never used before (CACHED there: the cache is per user, not per
-  JWT). The outsider is never excused by the cache.
+  plain read (no nonce), the residual scenario (hosted, the nonce read before it already
+  leaves a copy that read hits: the nonce isn't part of the cache key). After confirm, the
+  uploader's plain read and plain info must be refused; a 200 prints `CACHED` only with
+  the CDN's proof (`cf-cache-status` HIT or STALE) and a held control, else it is a FAIL.
+  The same two with a fresh nonce must always be refused, and so must a plain read with a
+  second session of the uploader that was never used before (CACHED there: the cache is
+  per user, not per JWT). The outsider is never excused by the cache.
 - **Signed-upload lifetime** (PR 10 `sec` L-1): `exp - iat` of a signed upload token, which
   must be 7200 s (only the number is printed, never the token).
 - `--parses-document <id>` (**M1-PARSES-HOSTED**, after extraction is on): no member reads,
@@ -155,7 +156,8 @@ def detail_of(response: httpx.Response) -> str:
 
 
 def cache_nonce() -> dict[str, str]:
-    """A fresh query string: the CDN's documented cache bypass, as the API's read-back."""
+    """A fresh query string, as the API's read-back: storage-api authorizes the request
+    again. It doesn't keep the bytes out of the cache (ADR 0013 "16b fix")."""
     return {"cacheNonce": secrets.token_hex(16)}
 
 
@@ -300,9 +302,9 @@ class Checker:
         """Read, info, sign, list and public URL: every one refused or empty for `member`.
 
         With `cache_excuses` (the uploader after confirm), the plain read and the plain info
-        may be CACHED with the CDN's proof; the same two past the cache (a fresh nonce) must
-        be refused by storage-api itself, whatever the CDN says (a HIT there would mean the
-        nonce doesn't bypass the cache: FAIL)."""
+        may be CACHED with the CDN's proof; the same two with a fresh nonce must be refused,
+        whatever the CDN says (a 200 there would mean the nonce no longer makes storage-api
+        authorize the read again: FAIL)."""
         get_url = f"/storage/v1/object/authenticated/{bucket}/{path}"
         info_url = f"/storage/v1/object/info/authenticated/{bucket}/{path}"
         get = self.call(member, "GET", get_url)
@@ -310,7 +312,7 @@ class Checker:
         if cache_excuses:
             fresh = self.call(member, "GET", get_url, params=cache_nonce())
             self.record(
-                f"{label}: read refused (cache bypassed)",
+                f"{label}: read refused (fresh nonce)",
                 refused(fresh),
                 detail_of(fresh),
                 proven=proven,
@@ -322,7 +324,7 @@ class Checker:
         if cache_excuses:
             fresh_info = self.call(member, "GET", info_url, params=cache_nonce())
             self.record(
-                f"{label}: info refused (cache bypassed)",
+                f"{label}: info refused (fresh nonce)",
                 refused(fresh_info),
                 detail_of(fresh_info),
                 proven=proven,
@@ -404,10 +406,11 @@ class Checker:
             params=cache_nonce(),
         )
         same = own.status_code == 200 and own.content == data
-        self.record("drift: own pending object reads back (cache bypassed)", same, detail_of(own))
+        self.record("drift: own pending object reads back (fresh nonce)", same, detail_of(own))
         # ADR 0013's residual scenario, made on purpose: a plain read (no nonce) while
-        # pending, which the CDN may cache for this uploader. Only because of it may a plain
-        # read after confirm be CACHED; a nonce read after confirm never is.
+        # pending, which the CDN may serve and cache for this uploader (hosted, the nonce
+        # read above already left a copy it hits). Only because of it may a plain read after
+        # confirm be CACHED; a nonce read after confirm never is.
         plain = self.call(uploader, "GET", f"/storage/v1/object/authenticated/{BUCKET}/{path}")
         plain_ok = plain.status_code == 200 and plain.content == data
         self.record(
