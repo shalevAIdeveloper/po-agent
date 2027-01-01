@@ -33,7 +33,8 @@ wrong="mw$core3"
 # Masked in the job log; the leak check below searches the raw output for the hex cores,
 # which catches every encoding of the three passwords.
 if [ -n "${GITHUB_ACTIONS:-}" ]; then
-  for m in "$pw" "$pw_rich" "$pw_rich_url" "$wrong" "$core1" "$core2" "$core3"; do
+  # The runner decodes %25 in a mask value, so the URL form is registered with % as %25.
+  for m in "$pw" "$pw_rich" "${pw_rich_url//%/%25}" "$wrong" "$core1" "$core2" "$core3"; do
     echo "::add-mask::$m"
   done
 fi
@@ -55,8 +56,21 @@ if [ -f supabase/.temp/storage-version ]; then
 fi
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
-admin_url="postgresql://postgres:postgres@127.0.0.1:54322/postgres"
 sql() { psql "$admin_url" -v ON_ERROR_STOP=1 -tAc "$1"; }
+# Since supabase/postgres 17.12 (CLI 3.8.0) `postgres` is not a superuser and can't change
+# its own password ("Only superusers can alter privileged roles"); supabase_admin can, over
+# the container's local socket (pg_hba: trust for supabase_admin). Only the password
+# changes use it: every migrate command and check runs as `postgres`, as on a hosted project.
+db_container="$(docker ps --filter 'name=^supabase_db_' --format '{{.Names}}')"
+[ "$(printf '%s\n' "$db_container" | grep -c .)" = 1 ] || fail "expected exactly one db container"
+# The statement goes in on stdin, so the password changes put no password in any process's
+# arguments. A failed statement is logged by the server (container stdout): never collect
+# the db container's logs from this job.
+set_postgres_password() {
+  case "$1" in *"'"* | *\\*) fail "password must not contain quotes or backslashes" ;; esac
+  printf "alter role postgres with password '%s';\n" "$1" \
+    | docker exec -i "$db_container" psql -U supabase_admin -d postgres -v ON_ERROR_STOP=1 -q -f -
+}
 # run <expect: ok|fail> <label> <command...>: output (and any JSON result) goes to the log.
 run() {
   local expect="$1" label="$2" rc=0; shift 2
@@ -73,7 +87,7 @@ run() {
 }
 pending() { jq -r '.migrations | join(",")' "$work/plan.json"; }
 
-sql "alter role postgres with password '$pw'"
+set_postgres_password "$pw"
 admin_url="$url"
 
 # 1. The stack already has every migration: nothing pending, histories match.
@@ -109,15 +123,13 @@ MIGRATE_DB_URL="$url" run fail "history (local ahead)" "$migrate" history
 rm "$MIGRATE_WORKDIR/supabase/migrations/$bad_file"
 
 # 4. A password with reserved URL characters works, percent-encoded.
-sql "alter role postgres with password '$pw_rich'"
+set_postgres_password "$pw_rich"
 admin_url="$rich_url"
 MIGRATE_DB_URL="$rich_url" run ok "plan (reserved characters in the password)" "$migrate" plan
 MIGRATE_DB_URL="$rich_url" run ok "history (reserved characters in the password)" "$migrate" history
 
 # 4b. The CLI's non-local path, through the db container's bridge address (not loopback).
 #     The CLI is called directly: the script only accepts a local target without a CA.
-db_container="$(docker ps --filter 'name=^supabase_db_' --format '{{.Names}}')"
-[ "$(printf '%s\n' "$db_container" | grep -c .)" = 1 ] || fail "expected exactly one db container"
 # First address only: with several networks the template would join them.
 db_ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' \
   "$db_container" | awk '{print $1}')"
@@ -152,6 +164,9 @@ rm "$MIGRATE_WORKDIR/supabase/migrations/$bad2_file"
 for cmd in plan apply history advisors; do
   MIGRATE_DB_URL="postgresql://postgres:$wrong@127.0.0.1:54322/postgres" \
     run fail "$cmd (wrong password)" "$migrate" "$cmd"
+  # SCRAM must be what refused it (not a trust rule or an unrelated error).
+  grep -q "password authentication failed" "$work/step.log" \
+    || fail "$cmd (wrong password) failed, but not on the password"
 done
 MIGRATE_DB_URL="postgresql://postgres:$pw_rich_url@127.0.0.1:1/postgres" \
   run fail "plan (refused port)" "$migrate" plan
@@ -183,5 +198,5 @@ for core in "$core1" "$core2" "$core3"; do
   esac
 done
 
-sql "alter role postgres with password 'postgres'"
+set_postgres_password postgres
 echo "migrate contract: OK"

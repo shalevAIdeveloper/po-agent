@@ -317,3 +317,25 @@ def test_db_lint_ignores_only_the_image_bug() -> None:
     # The ignored call is Supabase's, never ours.
     for sql in (ROOT / "supabase").rglob("*.sql"):
         assert "grant_pg_net_api_access" not in sql.read_text(encoding="utf-8"), sql.name
+
+
+def test_contract_changes_the_password_as_superuser_over_stdin() -> None:
+    # supabase/postgres 17.12: `postgres` is not a superuser and can't alter its own role.
+    # The password goes to psql on stdin (not in any process's arguments), and only the
+    # password changes run as supabase_admin; every migrate command uses `postgres`.
+    body = CONTRACT.split("set -euo pipefail", 1)[1]
+    assert 'printf "alter role postgres with password \'%s\';\\n" "$1" \\\n' in body
+    assert 'docker exec -i "$db_container" psql -U supabase_admin' in body
+    code = "\n".join(line for line in body.splitlines() if not line.lstrip().startswith("#"))
+    assert code.count("alter role") == 1
+    assert code.count("supabase_admin") == 1
+    calls = re.findall(r"^set_postgres_password (\S+)$", body, re.MULTILINE)
+    assert calls == ['"$pw"', '"$pw_rich"', "postgres"]
+    assert body.rstrip().endswith('set_postgres_password postgres\necho "migrate contract: OK"')
+    # sec: a quote would turn into a psql syntax error that echoes the statement.
+    assert 'case "$1" in *"\'"* | *\\\\*) fail "password must not contain quotes' in body
+    assert body.index('case "$1" in') < body.index('printf "alter role')
+    # Wrong-password steps must fail on SCRAM, not for another reason.
+    assert 'grep -q "password authentication failed" "$work/step.log"' in body
+    assert 'admin_url="postgresql://postgres:postgres@' not in body
+    assert '"${pw_rich_url//%/%25}"' in body
