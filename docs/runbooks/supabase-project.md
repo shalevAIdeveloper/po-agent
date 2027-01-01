@@ -34,6 +34,22 @@ The workflow checks:
 - local and remote migration histories match;
 - `db advisors` reports no errors.
 
+The commands live in `.github/scripts/supabase-migrate.sh` (Supabase CLI **3.8.0** since M2 PR 1; `--remote=<url>`, `--yes` on the apply only). The CI `db` job runs the same script against the local stack on every PR that touches `supabase/`, `apps/api/`, `.github/workflows/` or `.github/scripts/` (`migrate-contract.sh`): flags, JSON shapes, one transaction per migration file, TLS verify-full refusing an untrusted server, and no password in the output on success or failure (also with reserved URL characters). It also runs the CLI against the db container's bridge address, which the CLI treats as non-local: an apply without `--yes` must be refused with nothing changed, and a failing file must still leave nothing. TLS to the real hosted pooler is checked only by the dry run and 0-pending apply on `dev` after a CLI upgrade.
+
+The CLI is the release binary for 3.8.0, checked against a sha256 in `.github/scripts/install-supabase-cli.sh` (no npm install; the same binary in `db`, `e2e-auth` and `migrate`). The script connects to the hosted database with **TLS verify-full** against the Supabase CA, whatever `sslmode` the secret carries. It needs the GitHub environment **variable `SUPABASE_DB_CA_CERT`**: the certificate text from Dashboard → Database → SSL Configuration → Download certificate (the same text as Railway's `DATABASE_CA_CERT`; public, so a variable, not a secret). Without it the workflow stops at "Environment is configured". Only `SUPABASE_TELEMETRY_DISABLED`, `SUPABASE_ENV` and `SUPABASE_INTERNAL_IMAGE_REGISTRY` may be set among `SUPABASE_*` variables; the script stops on any other (v3 reads e.g. `SUPABASE_YES` as a flag).
+
+**No PR with migrations merges into `dev` before the owner's first two v3 runs** (dry run, then apply with 0 pending) have passed: otherwise that merge would be the first hosted v3 apply.
+
+**Never during a Supabase maintenance window.** Don't merge a PR with migrations into `dev` (its push applies them) and don't run the workflow while Supabase has announced maintenance for the project's region. **Announced: 2027-01-05, 14:00–17:00** (owner, 2027-01-01). **The time zone is not recorded yet:** take it from Supabase's notice and write the window here in UTC; until then, keep the whole of 2027-01-05 free of migrate runs and migration merges. Nothing enforces the window: it is on whoever merges or runs. Check [status.supabase.com](https://status.supabase.com) before a run.
+
+**How a failed apply behaves** (checked in the CLI 3.8.0 source, `apps/cli/src/command-internal/migration-apply.ts`, and by the contract test): each migration file is sent as one batch with a single Sync, i.e. one transaction, and its history row is in the same batch. A file that fails leaves nothing of itself and no history row; files before it in the same run **stay applied** (each file commits on its own). `apps/api/tests/test_migrations_transactional.py` refuses the statements that would break this (`… CONCURRENTLY`, `VACUUM`, `ALTER SYSTEM`, `CLUSTER`, top-level `BEGIN`/`COMMIT`, the `pg-delta: transaction=false` header, and `CREATE/DROP DATABASE|TABLESPACE`, `… SUBSCRIPTION`, `REINDEX SYSTEM|DATABASE`, which commit at once when first in the batch).
+
+**Rolling back a CLI upgrade** (e.g. 3.8.0 breaks `migrate` after the merge):
+1. Nothing to undo in the database if the failure is in a dry run, or in an apply with 0 pending (a no-op). A failed apply of a real migration leaves the failing file unapplied (above); earlier files of that run are applied and recorded, and the code that needs them may already be deploying (M1-GATE-MIGRATE).
+2. A PR with `git revert <the upgrade's merge commit>` into `dev` puts back the old pins (CLI 2.117.0 via `setup-cli` v1.7.3, `checkout`) and the old script form; the owner merges. It changes only `.github/`, docs and tests, so no service redeploys. The `SUPABASE_DB_CA_CERT` variable can stay (the old workflow ignores it).
+3. Then Actions → migrate → Run workflow on `dev`: dry run first, then apply, with the old CLI.
+4. Never `supabase migration repair` without a reviewed plan: the history decides what the next run applies.
+
 Never run `supabase db push --include-roles` against a hosted project: it would push the local `po_api` password from `supabase/roles.sql`.
 
 ## 4. The API role `po_api` (A2)
@@ -156,6 +172,7 @@ cd C:\dev\po-agent                     # on an up-to-date `dev` that contains th
 supabase config diff --project-ref ynscpsuhflxyklsfhdei --exit-code
                                        # paste the output for review before anything is pushed
 ```
+With CLI v3 (CI uses 3.8.0 since M2 PR 1; the owner's local CLI stays 2.117.0 until they upgrade it) the same check is `supabase config diff --remote=ynscpsuhflxyklsfhdei --exit-code`, and no `SUPABASE_*` variable may be set in that terminal: v3 lets them override `config.toml` and the `[remotes.dev]` block.
 The ref must be one that has a `[remotes.*]` block: for any other ref the base values (localhost, 1s) are compared (first output line: `Comparing against project … using [remotes.dev]` — if it doesn't say `[remotes.dev]`, stop).
 
 **dev: the diff is a check, not a push (decided 2026-11-12).** `config push` works per resource (auth, pooler, storage, …) and would also offer to push local pooler and storage defaults (Enter = yes). So Auth differences are fixed **by hand in the dashboard**, and `config diff` is re-run until only the accepted differences below remain. Exit code 2 is expected because of them.

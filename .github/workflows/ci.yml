@@ -37,16 +37,17 @@ jobs:
       images: ${{ steps.f.outputs.images }}
     steps:
       # Full history: on push, paths-filter diffs commits locally and cannot fetch without creds.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false, fetch-depth: 0 }
       - id: f
         uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         with:
           filters: |
             # apps/web + ignore files: tests/test_railway_upload.py checks the upload filter
-            api: ['apps/api/**', 'supabase/**', '.github/workflows/**', 'apps/web/**', '**/.railwayignore', '**/.gitignore']
+            api: ['apps/api/**', 'supabase/**', '.github/workflows/**', '.github/scripts/**', 'apps/web/**', '**/.railwayignore', '**/.gitignore']
             web: ['apps/web/**', 'apps/api/openapi.json', '.github/workflows/**']
-            db: ['supabase/**', 'apps/api/**', '.github/workflows/**']
+            # scripts: the migrate contract test runs .github/scripts/supabase-migrate.sh (M2 PR 1).
+            db: ['supabase/**', 'apps/api/**', '.github/workflows/**', '.github/scripts/**']
             # Workflows (G2) and the API's dependencies (a parser bump can change the request
             # text and so every recorded fingerprint) also trigger the replay (M1 PR 8).
             evals: ['apps/api/app/prompts/**', 'apps/api/app/extraction/**', 'apps/api/app/llm/**', 'apps/api/evals/**', 'apps/api/pyproject.toml', 'apps/api/uv.lock', '.github/workflows/**']
@@ -58,7 +59,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults: { run: { working-directory: apps/api } }
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with: { version: "0.13.7" }
@@ -81,7 +82,7 @@ jobs:
       NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: sb_publishable_placeholder
       NEXT_TELEMETRY_DISABLED: "1"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
         with: { package_json_file: apps/web/package.json }
@@ -135,11 +136,18 @@ jobs:
       # M1 PR 15 (explicit CI change): Playwright also starts the worker, with
       # LLM_PROVIDER=fake and the e2e script (no LLM key in this job).
       E2E_WORKER: "1"
+      # Supabase CLI v3 sends usage telemetry unless this is set (M2 PR 1).
+      SUPABASE_TELEMETRY_DISABLED: "1"
+      # setup-cli exported this for CLI >= 1.28 (images from GHCR, not Docker Hub); kept
+      # after replacing it with the pinned binary (M2 PR 1).
+      SUPABASE_INTERNAL_IMAGE_REGISTRY: ghcr.io
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - uses: supabase/setup-cli@1dedf2c611547ede7232d26866dd3c56ab903bbb # v1.7.3
-        with: { version: "2.117.0" }
+      # Pinned release binary checked by sha256 (M2 PR 1; same as db and migrate.yml).
+      - name: Install the pinned Supabase CLI
+        working-directory: .
+        run: .github/scripts/install-supabase-cli.sh
       # 16b (explicit CI change): storage-api at the hosted version (supabase/storage-api-version,
       # ADR 0013), not the CLI's default; the CLI reads supabase/.temp/storage-version.
       - name: Pin storage-api to the hosted version
@@ -205,12 +213,18 @@ jobs:
     needs: changes
     if: needs.changes.outputs.db == 'true'
     runs-on: ubuntu-latest
+    env:
+      # Supabase CLI v3 sends usage telemetry unless this is set (M2 PR 1).
+      SUPABASE_TELEMETRY_DISABLED: "1"
+      # setup-cli exported this for CLI >= 1.28 (images from GHCR, not Docker Hub); kept
+      # after replacing it with the pinned binary (M2 PR 1).
+      SUPABASE_INTERNAL_IMAGE_REGISTRY: ghcr.io
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      # Same CLI version as local dev; the v3 upgrade is a separate PR.
-      - uses: supabase/setup-cli@1dedf2c611547ede7232d26866dd3c56ab903bbb # v1.7.3
-        with: { version: "2.117.0" }
+      # Pinned release binary checked by sha256 (M2 PR 1; same as e2e-auth and migrate.yml).
+      - name: Install the pinned Supabase CLI
+        run: .github/scripts/install-supabase-cli.sh
       # Postgres + Auth (GoTrue behind Kong) + PostgREST + Storage: applies roles.sql and
       # all migrations to a fresh database; Auth and the Data API (the admin tool's RPC)
       # are needed for the API integration tests. storage-api (M1 PR 10, explicit CI
@@ -240,8 +254,18 @@ jobs:
             echo "INTEGRATION_SUPABASE_PUBLISHABLE_KEY=$(get PUBLISHABLE_KEY)"
             echo "INTEGRATION_SUPABASE_SECRET_KEY=$(get SECRET_KEY)"
           } >> "$GITHUB_ENV"
-      - run: supabase db lint --local --level warning --fail-on warning
-      - run: supabase db advisors --local --type all --fail-on warn
+      # CLI v3 targets the local stack by default (`--local` is a no-op there and warns).
+      # M2 PR 1 (explicit CI change): CLI 3.8.0 starts supabase/postgres:17.12.0.012, whose
+      # own extensions.apply_pg_net_grants (owner supabase_admin; absent in 17.6.1.167)
+      # calls extensions.grant_pg_net_api_access, which the image doesn't define. Exactly
+      # that one message is ignored; every schema is still linted and any other error,
+      # 42883 included, still fails (tests/test_migrate_workflow.py). Remove the --ignore
+      # when the image is fixed.
+      - name: Lint database functions
+        run: >-
+          supabase db lint --level warning --fail-on warning
+          --ignore '42883:function extensions.grant_pg_net_api_access(name, regprocedure[]) does not exist'
+      - run: supabase db advisors --type all --fail-on warn
       # pgTAP: RLS, grants, cross-org isolation (supabase/tests)
       - run: supabase test db
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
@@ -257,6 +281,12 @@ jobs:
         run: |
           uv sync --frozen
           uv run pytest -m integration -q -rs
+      # M2 PR 1 (explicit CI change, adds a check): migrate.yml's exact commands against
+      # the local stack: flags, consent, JSON shapes, one transaction per migration file,
+      # and no password in the output on success or failure. Last step: it changes the
+      # local postgres password.
+      - name: Migrate contract (supabase-migrate.sh against the local stack)
+        run: .github/scripts/migrate-contract.sh
 
   # Deploy images (0.5c, ADR 0008): Railway builds the same Dockerfiles after merge, so
   # a broken image must fail here first. Also typechecks and tests the Railway IaC file.
@@ -265,7 +295,7 @@ jobs:
     if: needs.changes.outputs.images == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - name: Build images and check how they start
         run: bash .github/scripts/smoke-images.sh
@@ -296,7 +326,7 @@ jobs:
     # gates them against the committed baseline (M1 PR 9). The live eval is a separate,
     # manual workflow (M1 PR 8), not part of ci-ok.
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with: { version: "0.13.7" }
