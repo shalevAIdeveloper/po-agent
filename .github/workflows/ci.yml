@@ -255,7 +255,16 @@ jobs:
             echo "INTEGRATION_SUPABASE_SECRET_KEY=$(get SECRET_KEY)"
           } >> "$GITHUB_ENV"
       # CLI v3 targets the local stack by default (`--local` is a no-op there and warns).
-      - run: supabase db lint --level warning --fail-on warning
+      # M2 PR 1 (explicit CI change): CLI 3.8.0 starts supabase/postgres:17.12.0.012, whose
+      # own extensions.apply_pg_net_grants (owner supabase_admin; absent in 17.6.1.167)
+      # calls extensions.grant_pg_net_api_access, which the image doesn't define. Exactly
+      # that one message is ignored; every schema is still linted and any other error,
+      # 42883 included, still fails (tests/test_migrate_workflow.py). Remove the --ignore
+      # when the image is fixed.
+      - name: Lint database functions
+        run: >-
+          supabase db lint --level warning --fail-on warning
+          --ignore '42883:function extensions.grant_pg_net_api_access(name, regprocedure[]) does not exist'
       - run: supabase db advisors --type all --fail-on warn
       # pgTAP: RLS, grants, cross-org isolation (supabase/tests)
       - run: supabase test db

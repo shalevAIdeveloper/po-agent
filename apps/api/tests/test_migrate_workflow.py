@@ -300,3 +300,20 @@ def test_contract_failures_are_the_expected_ones() -> None:
     assert '|| fail "non-local: a failed migration left its table"' in CONTRACT
     assert "command -v psql > /dev/null ||" in CONTRACT
     assert '[ "$(pending)" = "" ] || fail' in CONTRACT
+
+
+def test_db_lint_ignores_only_the_image_bug() -> None:
+    # CLI 3.8.0's postgres image (17.12.0.012) ships extensions.apply_pg_net_grants calling
+    # a function the image lacks. Only that exact message may be ignored: no bare SQLSTATE,
+    # no schema filter, fail-on warning kept.
+    db_job = CI.split("\n  db:\n", 1)[1].split("\n  images:\n", 1)[0]
+    lint = db_job.split("- name: Lint database functions\n", 1)[1].split("\n      - ", 1)[0]
+    assert "--level warning --fail-on warning" in lint
+    assert re.findall(r"--ignore '([^']*)'", lint) == [
+        "42883:function extensions.grant_pg_net_api_access(name, regprocedure[]) does not exist"
+    ]
+    assert lint.count("--ignore") == 1
+    assert "--schema" not in lint and " -s " not in lint
+    # The ignored call is Supabase's, never ours.
+    for sql in (ROOT / "supabase").rglob("*.sql"):
+        assert "grant_pg_net_api_access" not in sql.read_text(encoding="utf-8"), sql.name

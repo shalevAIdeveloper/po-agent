@@ -116,9 +116,12 @@ MIGRATE_DB_URL="$rich_url" run ok "history (reserved characters in the password)
 
 # 4b. The CLI's non-local path, through the db container's bridge address (not loopback).
 #     The CLI is called directly: the script only accepts a local target without a CA.
-db_ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
-  "$(docker ps --filter name=supabase_db_ --format '{{.Names}}' | head -n1)")"
-[ -n "$db_ip" ] || fail "no bridge address for the db container"
+db_container="$(docker ps --filter 'name=^supabase_db_' --format '{{.Names}}')"
+[ "$(printf '%s\n' "$db_container" | grep -c .)" = 1 ] || fail "expected exactly one db container"
+# First address only: with several networks the template would join them.
+db_ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' \
+  "$db_container" | awk '{print $1}')"
+[[ "$db_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "no bridge address for the db container"
 remote_url="postgresql://postgres:$pw_rich_url@$db_ip:5432/postgres"
 push_remote() {
   supabase db push --workdir "$MIGRATE_WORKDIR" --remote="$remote_url" --output-format json "$@"
